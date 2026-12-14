@@ -1,0 +1,21 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# SwiftPM / macOS
+macos/.build/
+macos/.swiftpm/
+*.xcodeproj
+*.xcworkspace
+*.xcuserdata
+.DS_Store
+
+# Web / Node
+node_modules/
+dist/
+
+# Secrets & local runtime
+.env
+.env.*
+*.sock
+*.pid

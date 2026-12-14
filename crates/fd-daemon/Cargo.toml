@@ -1,0 +1,17 @@
+[package]
+name = "fd-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fd-audio.workspace = true
+fd-driver-mock.workspace = true
+fd-executor.workspace = true
+fd-memory.workspace = true
+fd-models.workspace = true
+fd-protocol.workspace = true
+fd-safety.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

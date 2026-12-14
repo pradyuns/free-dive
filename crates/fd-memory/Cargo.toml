@@ -1,0 +1,9 @@
+[package]
+name = "fd-memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fd-protocol.workspace = true
+serde.workspace = true
