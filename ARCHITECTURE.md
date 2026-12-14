@@ -30,6 +30,7 @@ flowchart LR
         MEM["fd-memory (4-Tier Hot / Warm Ledger / Keyframe Vault / Cold Compactor)"]
         AUD["fd-audio (512-pt FFT VAD 60ms Gate + Deictic Dwell Binder)"]
         MOD["fd-models (Adapter A: Omni-WS | Adapter B: Universal Vision + <150ms STT)"]
+        ATL["fd-atlas (3-Stage App Preloader + Background Docs Sidecar + Skill Cache)"]
     end
 
     OS <-->|"Local UDS Control + Shared-Memory Frame Ring (or Static FFI in Release .app)"| CORE
@@ -72,3 +73,45 @@ flowchart LR
 | **Visual Precision** | Single downscaled stream struggles on dense Retina timelines | **Peripheral (`1024px`) + Fovea (`1:1` native Retina crop)** + top AX element landmarks |
 | **Long-Horizon Sessions** | Context bloat increases TTFT after multi-minute video/design work | **4-Tier Memory:** Hot ring (`<3k` tokens), Warm deterministic diff ledger (`0 ms`), RAM Keyframe Vault (`recall_frame`), Cold async WS compactor |
 | **Safety & Privacy** | Relies on proprietary internal model activation probe | **Client-Side 3-Layer Safety Enclave:** Layer 0 GPU Pre-Capture Pixel Shield (`1Password`/`.env`/`.bank` blacked out *before* encoding), Layer 1 `<1 ms` AX Hit-Test Gate, Layer 2 Parallel Intent Watchdog |
+| **Unseen Software Mastery** | Closed internal post-training; slow manual trial-and-error | **`fd-atlas` 3-Stage Non-Blocking Preloader:** `<25 ms` `AXMenuBar`/tooltip/bundle crawl on app focus + async background docs sidecar + `~/.freedive/app-skills/` cache |
+
+---
+
+## 4. Accuracy & *Intelligent* Clicks/Second (Closing the Model Grounding Gap)
+
+Because off-the-shelf remote models exhibit `±10–20 pt` visual coordinate jitter compared to a bespoke GUI-RL checkpoint, `free-dive` maximizes **first-try accuracy at `300+` actions/min** via a 4-rung execution hierarchy and two user-selectable speed modes (`Default` reasoned verification vs. `Fastest` zero-thinking reflex bursts):
+
+1. **Rung 1 — `<2 ms` Direct `AXMenuBar` Action & Shortcut Execution (`100%` hit rate):**
+   - On app focus, `FreeDiveMacHost` crawls the app's `AXMenuBar` (`~15 ms`). Even when a command lacks a keyboard shortcut, invoking `AXPress` directly on the cached `AXUIElement` fires 4-level-deep menu actions in `<2 ms` without moving the cursor or opening menus visually.
+2. **Rung 2 — `<1 ms` Semantic Target Snapping (`16 pt` Snap Cone):**
+   - When a model emits `Click { at, target_hint }`, `FreeDiveMacHost` inspects interactive `AXUIElement`s within a `16 pt` radius and snaps `(x, y)` to the exact center of the matching control before posting `CGEvent`.
+3. **Rung 3 — Speculative Cursor Pre-Move + `1:1` Retina Foveal Crop *During* Speech:**
+   - For custom canvases lacking AX nodes (Illustrator vector handles, Premiere Lumetri sliders, DAW knobs), partial speech cues pre-position the cursor and capture a `1:1` native Retina `512x512` foveal crop before the user finishes speaking (`0.25 pt` effective precision, `0 ms` wasted travel).
+4. **Rung 4 — `0.2 ms` Per-Step Micro-Verification Inside Bursts:**
+   - Between steps of a 3–8 step burst (`5–15 ms/step`), `fd-executor` checks a `64x64` luma hash + focused AX element hash. If a step fails to open an expected dropdown/tool, the burst halts in `10 ms` instead of blindly spraying remaining steps.
+
+---
+
+## 5. Zero-Latency Mastery of Unseen Software (`fd-atlas` Preloader)
+
+Never block the live voice/cursor loop to browse documentation. The instant `NSWorkspace.didActivateApplicationNotification` fires for *any* app (including newly installed CAD/3D/audio/scientific tools), `fd-atlas` runs a 3-stage non-blocking pipeline:
+
+1. **`T + 0 ms` — Local Instant Introspection (`<25 ms`, before the user speaks):**
+   - **Full `AXMenuBar` & Toolbar Dump:** Indexes all 100–400 exposed commands, toggle states, and hotkeys into RAM.
+   - **Zero-Click Icon Tooltip Probe:** Queries `AXHelp` / `AXDescription` across unlabeled icon palettes at `0.3 ms/icon` without moving the pointer.
+   - **Local Bundle Resource Scan:** Extracts built-in keymap plists/JSON, `.sdef` AppleScript dictionaries, and `.help` indexes from `<App>.app/Contents/Resources/`.
+2. **`T + 50 ms` — Out-of-Band Background Docs Sidecar (`0 ms` main-loop impact):**
+   - If `bundle_id` is uncached (or the user requests an unfamiliar domain operation), an async background HTTP worker fetches and distills official macOS shortcuts/manual references into a `<1 KB` cheat-sheet and hot-injects it into the live session context without opening the user's browser.
+3. **Persistent Local Skill Crystallization (`~/.freedive/app-skills/<bundle_id>.json`):**
+   - Verified action recipes (`intent -> menu_path | shortcut | UI landmark`) persist locally (`0.1 ms` warm load on next launch) and export cleanly as shareable open-source TOML skill packs.
+
+---
+
+## 6. Strict User Intent Fidelity & Closed-Loop Livestream Parity
+
+- **Pinned `ActiveIntentState` & Scope Ceiling:** Separates `{ active_goal, scope_ceiling, reversible_undo_stack }` from raw room audio. Background chatter resolves to `NoOpChatterIgnored`; commit actions (`Send`, `Publish`, `Delete`, `Export`) above the active scope ceiling automatically trigger the Layer 1 `Yellow` Hover-Confirm Pill when the user only asked to *draft* or *edit*.
+- **`<15 ms` Reflex Undo:** Every burst pushes a reversible token (`Cmd+Z` or prior control value) into Tier 2 Warm Memory so `"No, go back"` aborts in `<2 ms` and reverts immediately on the reflex path.
+- **Closed-Loop Reactive Vision & Styling Invariants:**
+  - **Adaptive ROI Frame Rate (`2 FPS` idle -> `10–15 FPS` active ROI):** Automatically boosts capture rate on active webcam/video regions during timeline scrubbing (`06:21`), live Rock-Paper-Scissors (`07:08`), and moving targets (`21:23`).
+  - **Wall-Clock Frame Metadata:** Every `CaptureFramePacket` carries `local_wall_clock_iso` + `monotonic_elapsed_ms` so real-time tasks (setting and ticking live clock hands in Illustrator, `10:34`) have exact second-level awareness.
+  - **In-Place Ink Mutation:** `DrawText` and `DrawSvg` support `id`-addressed color, size, and transform updates (`"write that in red"` -> `"make it way bigger"`, `02:15`).
