@@ -101,11 +101,12 @@ fn assert_no_secrets(ctx: &str) {
 fn twelve_minute_session_with_rollovers_stays_bounded() {
     let mut mem = FourTierMemory::new(HOT_FRAMES, WARM_ENTRIES, VAULT_KEYFRAMES, VAULT_BYTES)
         .with_byte_limits(HOT_BYTES, WARM_BYTES, COLD_BYTES, GOAL_BYTES);
-    mem.begin_session("session-a");
-    mem.set_active_goal("session-a", GOAL).unwrap();
+    let session = mem.begin_session();
+    let stranger = FourTierMemory::default().begin_session();
+    let (mut seed, mut generation, mut frame_id, mut actions) = (7u64, 1u64, 0u64, 0u64);
+    mem.set_active_goal(session, generation, GOAL).unwrap();
 
     let mut provider = MockProvider::default();
-    let (mut seed, mut generation, mut frame_id, mut actions) = (7u64, 1u64, 0u64, 0u64);
     let (mut push_times, mut recall_times) = (Vec::new(), Vec::new());
     let (mut peak_bytes, mut last_keyframe, mut gen1_keyframe) = (0usize, None, None);
 
@@ -117,19 +118,28 @@ fn twelve_minute_session_with_rollovers_stays_bounded() {
             generation += 1;
             mem.advance_policy_generation(generation);
             assert_eq!(
-                mem.push_hot_frame("session-a", late, true),
+                mem.push_hot_frame(session, late, true),
                 Err(ContextError::Stale)
             );
-            assert!(mem.hot_frames().is_empty());
+            assert!(mem.hot_frames(session, generation).unwrap().is_empty());
             let old = gen1_keyframe.expect("keyframes archived before the change");
             assert_eq!(
-                mem.recall_frame("session-a", generation - 1, old),
+                mem.recall_frame(session, generation - 1, old),
                 Err(ContextError::Stale)
             );
             assert_eq!(
-                mem.recall_frame("session-a", generation, old),
+                mem.recall_frame(session, generation, old),
                 Err(ContextError::NotFound)
             );
+            // The goal was checked under the old policy, so the host rechecks it before it
+            // reaches a provider again.
+            assert!(
+                !mem.rollover_context(session, generation)
+                    .unwrap()
+                    .contains(GOAL)
+            );
+            mem.revalidate_goal(session, generation, |goal| goal == GOAL)
+                .unwrap();
             last_keyframe = None;
         }
 
@@ -137,7 +147,7 @@ fn twelve_minute_session_with_rollovers_stays_bounded() {
         let packet = frame(frame_id, now_ms, generation, &mut seed);
         let archive = frame_id % 10 == 0;
         let started = Instant::now();
-        mem.push_hot_frame("session-a", packet, archive).unwrap();
+        mem.push_hot_frame(session, packet, archive).unwrap();
         push_times.push(started.elapsed());
         if archive {
             last_keyframe = Some(frame_id);
@@ -150,7 +160,7 @@ fn twelve_minute_session_with_rollovers_stays_bounded() {
             actions += 1;
             let (tool, action_summary, user_utterance) = action(actions);
             mem.record_warm_event(
-                "session-a",
+                session,
                 generation,
                 WarmLedgerEntry {
                     elapsed_ms: now_ms,
@@ -168,11 +178,11 @@ fn twelve_minute_session_with_rollovers_stays_bounded() {
             && let Some(id) = last_keyframe
         {
             let started = Instant::now();
-            let recalled = mem.recall_frame("session-a", generation, id);
+            let recalled = mem.recall_frame(session, generation, id);
             recall_times.push(started.elapsed());
             assert!(recalled.is_ok());
             assert_eq!(
-                mem.recall_frame("session-b", generation, id),
+                mem.recall_frame(stranger, generation, id),
                 Err(ContextError::OutOfSession)
             );
         }
@@ -186,7 +196,7 @@ fn twelve_minute_session_with_rollovers_stays_bounded() {
                 .expect("no competing compaction");
         }
         if rollover {
-            provider.reconnect(mem.rollover_context());
+            provider.reconnect(mem.rollover_context(session, generation).unwrap());
         }
 
         peak_bytes = peak_bytes.max(mem.bytes_held());
@@ -194,15 +204,21 @@ fn twelve_minute_session_with_rollovers_stays_bounded() {
             mem.bytes_held() <= BYTE_CAP,
             "byte cap exceeded at {now_ms} ms"
         );
-        assert!(mem.hot_frames().len() <= HOT_FRAMES);
-        let hot: usize = mem
-            .hot_frames()
+        let hot_frames = mem.hot_frames(session, generation).unwrap();
+        assert!(hot_frames.len() <= HOT_FRAMES);
+        let hot: usize = hot_frames
             .iter()
             .map(|f| f.overview_jpeg.len() + f.fovea_crop_jpeg.as_ref().map_or(0, Vec::len))
             .sum();
         assert!(hot <= HOT_BYTES);
-        assert!(mem.render_warm_context().lines().count() <= WARM_ENTRIES);
-        assert!(mem.cold_summary().len() <= COLD_BYTES);
+        assert!(
+            mem.render_warm_context(session, generation)
+                .unwrap()
+                .lines()
+                .count()
+                <= WARM_ENTRIES
+        );
+        assert!(mem.cold_summary(session, generation).unwrap().len() <= COLD_BYTES);
 
         now_ms += TICK_MS;
     }
@@ -218,7 +234,7 @@ fn twelve_minute_session_with_rollovers_stays_bounded() {
     mem.clear_session();
     assert_eq!(mem.bytes_held(), 0);
     assert_eq!(
-        mem.recall_frame("session-a", generation, frame_id),
+        mem.recall_frame(session, generation, frame_id),
         Err(ContextError::OutOfSession)
     );
 
