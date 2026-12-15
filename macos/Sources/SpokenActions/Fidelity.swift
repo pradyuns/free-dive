@@ -51,6 +51,33 @@ import AppKit
     } catch is CancellationError {}
     guard !driver.revalidate(), ui.sends == 0 else { throw Failure("cancel left approval armed") }
 
+    // Same recipient and payload still require a new approval.
+    try armBen()
+    let repeated = try await driver.simulateApproval {
+        _ = driver.apply("Send a message to Ben saying first", scope: "review")
+    }
+    guard repeated == .stale, driver.revalidate(), ui.sends == 0,
+          ui.current == Message(thread: "ben", body: "first")
+    else { throw Failure("identical replacement inherited approval") }
+
+    try armBen()
+    let revision = ui.revision
+    let edited = try await driver.simulateApproval { ui.editor.stringValue = "first!" }
+    guard edited == .stale, ui.revision == revision, !driver.revalidate(), ui.sends == 0
+    else { throw Failure("in-place edit during approval escaped readback") }
+
+    try armBen()
+    let switched = try await driver.simulateApproval { _ = ui.open("alice") }
+    guard switched == .stale, ui.current.thread == "alice", !driver.revalidate(), ui.sends == 0
+    else { throw Failure("thread switch during approval dispatched") }
+
+    try armBen()
+    guard let send = ui.resolve("send", as: NSButton.self) else { throw Failure("missing Send") }
+    let hidden = try await driver.simulateApproval { send.isHidden = true }
+    send.isHidden = false
+    guard hidden == .stale, !driver.revalidate(), ui.sends == 0
+    else { throw Failure("hidden Send retained approval") }
+
     for (text, scope) in [("cancel", "cancel"), ("uh", "unknown")] {
         try armBen()
         let result = try await driver.simulateApproval { _ = driver.apply(text, scope: scope) }
