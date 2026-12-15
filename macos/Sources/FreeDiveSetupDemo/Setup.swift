@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 // Closed demo inventory. Raw endpoint URLs, provider errors and keys never enter view state.
 enum Scope: String, CaseIterable {
@@ -35,65 +36,108 @@ enum Health: String, CaseIterable {
     }
 }
 
-struct Setup {
-    private(set) var scope: Scope?
+enum Activation { case quick, continuous }
+
+@MainActor @Observable
+final class Setup {
+    private let store: UserDefaults?
+    private static let key = "FreeDive.SetupDemo.preferences.v1"
+    private(set) var scope: Scope? = .mail // verified foreground fixture
     private(set) var provider = Provider.stream
     private(set) var voice = false
+    private(set) var settings = true
+    private(set) var configured = false
     private(set) var available = Set<Health>()
     private(set) var faults = Set<Health>()
     private(set) var id = UUID()
-    private(set) var running = false
+    private(set) var mode: Activation?
     private(set) var cost: UInt64?
-    private(set) var restarted = false
+    private var held = false
+    var shortcutAvailable = true
+
+    init(store: UserDefaults? = nil) {
+        self.store = store
+        guard let values = store?.dictionary(forKey: Self.key),
+              let name = values["provider"] as? String, let profile = Provider(rawValue: name),
+              let enabled = values["voice"] as? Bool else { return }
+        provider = profile
+        voice = enabled
+        configured = true
+        settings = false
+        // This demo assumes a healthy Mac at launch. Never persist TCC state.
+        available = Set(required)
+    }
 
     var required: [Health] { [.screen, .access] + (voice ? [.microphone] : []) }
     var missing: [Health] { required.filter { !available.contains($0) } }
     var issue: Health? { Health.allCases.first(where: faults.contains) }
-    var ready: Bool { scope != nil && missing.isEmpty && faults.isEmpty }
+    var ready: Bool { !settings && configured && scope != nil && missing.isEmpty && faults.isEmpty }
+    var running: Bool { mode != nil }
     var microphoneOn: Bool { running && voice }
     var disclosure: String {
-        guard let scope else { return "Choose one window to see what your provider will receive." }
-        let input = !voice ? "typed instructions" : provider == .stream ? "microphone audio" : "a locally generated transcript"
+        let input = !voice ? "typed instructions" : provider == .stream ? "microphone audio" : "a local transcript"
         let name = provider == .stream ? "Cove" : "Reef"
-        return "\(name) receives \(input) and masked images of the selected \(scope.rawValue) window."
+        return "\(name) receives \(input) and masked images of the active window while Free Dive is on."
     }
 
-    mutating func stop() {
+    func openSettings() {
+        guard !running, faults.isEmpty else { return }
+        settings = true
+    }
+    func setVoice(_ enabled: Bool) { if settings { voice = enabled } }
+    func choose(_ choice: Provider) { if settings { provider = choice } }
+    func save() {
+        guard settings, missing.isEmpty, faults.isEmpty else { return }
+        store?.set(["provider": provider.rawValue, "voice": voice], forKey: Self.key)
+        configured = true
+        settings = false
+    }
+
+    func stop() {
         id = UUID()
-        running = false
+        mode = nil
         cost = nil
-        restarted = false
     }
-    mutating func select(_ window: Scope) { stop(); scope = window }
-    mutating func setVoice(_ enabled: Bool) { stop(); voice = enabled }
-    mutating func choose(_ choice: Provider) { stop(); provider = choice }
-
-    mutating func start() {
+    func start() {
         guard ready, !running else { return }
         id = UUID()
-        running = true
-        restarted = false
+        mode = .continuous
     }
-
-    mutating func receive(costMicros: UInt64?, session: UUID) {
+    func press() {
+        guard !held else { return }
+        held = true
+        guard shortcutAvailable, ready, !running else { return }
+        id = UUID()
+        mode = .quick
+    }
+    func release() {
+        held = false
+        if mode == .quick { stop() }
+    }
+    func focus(_ eligible: Scope?) {
+        guard scope != eligible else { return }
+        scope = eligible
+        id = UUID() // invalidate old target evidence
+        if eligible == nil { stop() }
+    }
+    func receive(costMicros: UInt64?, session: UUID) {
         guard running, session == id else { return }
         cost = costMicros
     }
 
     // Only the demo can synthesize permission and health observations.
-    mutating func grantRequired() {
-        guard !running, faults.isEmpty, scope != nil else { return }
+    func grantRequired() {
+        guard settings, faults.isEmpty else { return }
         available.formUnion(required)
     }
-    mutating func simulate(_ issue: Health) {
+    func simulate(_ issue: Health) {
         if issue == .microphone && !voice { return }
         stop()
         faults.insert(issue)
         available.remove(issue)
     }
-    mutating func clear(_ fault: Health) {
+    func clear(_ fault: Health) {
         guard faults.remove(fault) != nil else { return }
         if required.contains(fault) { available.insert(fault) }
-        restarted = faults.isEmpty
     }
 }

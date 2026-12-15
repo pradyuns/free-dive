@@ -8,7 +8,13 @@
 
 ```mermaid
 flowchart TD
-    Start["Start a session"] --> Scope["Choose app and provider<br/>Enable mic if wanted"]
+    Setup["One-time Mac setup<br/>Provider, voice and permissions"] --> Idle["Ready · Capture off"]
+    Idle --> Quick["Hold shortcut"]
+    Idle --> Live["Click Start"]
+    Quick --> Scope["Check active window and permissions"]
+    Live --> Scope
+    Listen --> End["Release shortcut in quick mode<br/>or Stop in either mode"]
+    End --> Idle
     Scope --> Listen["Listening · Say a command"]
     Listen --> Work["Acting · Show progress on screen"]
     Work --> Step{"What will this step do?"}
@@ -21,10 +27,14 @@ flowchart TD
     Check -->|No| Stop
     Run -->|More work| Work
     Run -->|Done| Done["Show verified result"]
-    Handoff -->|User resumes| Work
+    Handoff -->|Fresh start| Scope
+    Done -->|Still live| Listen
 ```
 
-1. **Start deliberately.** On first use, explain what the selected provider receives before capture begins. Request screen and Accessibility access when needed, and microphone access only for voice. Show the selected app, provider and a visible stop control. Revoked permissions pause the session.
+1. **Set up once.** Choose a provider and optional voice input in the Mac app. Explain what leaves the device before requesting permissions. Remember preferences in Settings. Recheck permissions silently on later starts. Never restore an active session or approval.
+   - **Quick use.** Hold the shortcut to activate Free Dive from another app. Release to end quick capture. The demo uses Control–Option–Space.
+   - **Continuous use.** Click Start once to stay live across commands. Click Stop to end. Releasing the shortcut does not end this mode. Keep the active app, microphone state and Stop control visible.
+   - **Automatic scope.** Use the current eligible app without a picker. Revalidate permissions, document identity and privacy before sharing a changed window. Discard stale actions. Pause on unknown or protected context. Starting never authorizes a commitment.
 2. **Give one instruction.** The status orb shows listening, then acting. A brief caption reflects the goal, such as “Drafting a reply to Sam.” The assistant responds visually. It never speaks back.
 3. **Watch or steer.** The cursor and click-through annotations show progress without stealing focus. Scrolling, changing fields, editing text and opening review pages need no confirmation. If the user says “actually, make it shorter,” stop the old plan and use the current draft.
 4. **Review only a commitment.** A native panel names the exact effect. Pause all automated input. Accept a fresh physical Tab press targeted to the active panel or a deliberate click on its approval button. Consume that input locally. Regular Tab moves between fields. A held key, repeat, generated keystroke, spoken “yes,” model output or elapsed time can never approve.
@@ -43,7 +53,7 @@ Treat pointing during “click here” as guidance when no drag is in progress. 
 
 | State | Example on-screen text | What happens next |
 |---|---|---|
-| Listening | “Listening · Mail” | The selected app and microphone state stay visible. |
+| Listening | “Listening · Mail” | The active app and microphone state stay visible. |
 | Acting | “Drafting a reply to Sam” | Keep working without stealing focus. Let the user interrupt. |
 | Waiting for approval | “Send to Sam Chen · 1 attachment” with preview, **Tab to approve** and **Esc to cancel** | No automatic input while the panel is active. Show enough information to distinguish two people with the same name. |
 | Private step | “Paused for sign-in · Resume when ready” | The user works privately. Never show the secret in the overlay. |
