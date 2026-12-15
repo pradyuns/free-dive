@@ -24,6 +24,11 @@ if args == ["--goals"] {
     print(String(decoding: data, as: UTF8.self))
     exit(0)
 }
+// Input probes have their own event loop and never launch the regular benchmark.
+if args.count == 1, let mode = InputProbeMode(rawValue: args[0]) {
+    mode.run(seed: seed)
+    exit(0)
+}
 if args == ["--self-test"] {
     checkFixtures()
     exit(0)

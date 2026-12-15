@@ -29,7 +29,15 @@ flowchart TD
 3. **Watch or steer.** The cursor and click-through annotations show progress without stealing focus. Scrolling, changing fields, editing text and opening review pages need no confirmation. If the user says “actually, make it shorter,” stop the old plan and use the current draft.
 4. **Review only a commitment.** A native panel names the exact effect. Pause all automated input. Accept a fresh physical Tab press targeted to the active panel or a deliberate click on its approval button. Consume that input locally. Regular Tab moves between fields. A held key, repeat, generated keystroke, spoken “yes,” model output or elapsed time can never approve.
 5. **Verify and finish.** Recheck the target and details, dispatch the approved action once and look for evidence of success. Show “Sent to Sam” only after verification. If the app times out, show “Couldn’t verify. Check before retrying.” Never automatically repeat a send, deletion or charge.
-6. **Stay in control.** Escape, a spoken stop or physical takeover stops further automation and invalidates pending approval. Preserve unsent work. End Session stops mic and screen capture and clears pending requests. Restarting cannot reuse an approval.
+6. **Stay in control.** Yield, pause and cancel all invalidate pending approval and preserve unsent work. End Session stops mic and screen capture and clears pending requests. Restarting cannot reuse an approval.
+
+| Interruption | What Free Dive should do |
+| --- | --- |
+| Yield | Give the user control on deliberate mouse or keyboard input. Release any active drag. Keep listening. Resume reversible work only after a fresh observation confirms the same target and intent. Otherwise wait for direction. |
+| Pause | On “wait,” keep the task and wait for explicit resumption. Recheck the screen before continuing. |
+| Cancel | On Escape or “stop,” discard pending actions. Never restart the cancelled task automatically. |
+
+Treat pointing during “click here” as guidance when no drag is in progress. See the [synthetic Mac input probe](../macos/INPUT.md) for the tested cases and limitations.
 
 ## What the user sees
 
