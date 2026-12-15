@@ -315,7 +315,8 @@ fn moving_cursor_is_never_interpolated_into_a_target() {
 fn jittery_dwell_binds_to_a_recorded_sample_not_an_invented_mean() {
     let cancel = AtomicBool::new(false);
     let mut tl = SpeechTimeline::new(&cancel);
-    let recorded: Vec<LogicalPoint> = (0..10)
+    // Recorded through 1520 ms, past the word window's end at 1510 ms.
+    let recorded: Vec<LogicalPoint> = (0..12)
         .map(|i| LogicalPoint::new(300.0 + [0.0, 1.5, -1.0, 2.0][i % 4], 400.0 - (i % 3) as f64))
         .collect();
     for (i, p) in recorded.iter().enumerate() {
@@ -568,4 +569,145 @@ fn speech_onset_invalidates_an_armed_approval_before_the_gate_clears() {
         driver.host_ui_commands.lock().unwrap().last(),
         Some(HostUiCommand::DismissNativeConfirmation { .. })
     ));
+}
+
+#[test]
+fn delayed_bind_never_turns_a_hop_at_word_onset_into_a_target() {
+    let cancel = AtomicBool::new(false);
+    let mut tl = SpeechTimeline::new(&cancel);
+    // "here" at 2 s; cursor on A through +30 ms, then on B: dwells on both are a coin toss.
+    a_then_b(&mut tl, 2030, 2500);
+    assert_eq!(
+        tl.bind_deictic(1900, 2000, 2500),
+        Err(TimelineError::NoUnambiguousDwell)
+    );
+    // Binding later, after eviction has shortened A's dwell, must not pick B.
+    for t in (2510..=8000).step_by(10) {
+        tl.push_cursor(t, B);
+        assert_eq!(
+            tl.bind_deictic(1900, 2000, 2500),
+            Err(TimelineError::NoUnambiguousDwell),
+            "newest sample {t} ms"
+        );
+    }
+}
+
+#[test]
+fn waiting_never_turns_an_abstention_into_a_target_for_any_hop_time() {
+    for move_offset in (-60_i64..=60).step_by(10) {
+        let cancel = AtomicBool::new(false);
+        let mut tl = SpeechTimeline::new(&cancel);
+        a_then_b(&mut tl, (2000 + move_offset) as u64, 2500);
+        let first = tl.bind_deictic(1900, 2000, 2500);
+        let mut abstained = first.is_err();
+        for t in (2510..=8000).step_by(10) {
+            tl.push_cursor(t, B);
+            let now = tl.bind_deictic(1900, 2000, 2500);
+            if abstained || now.is_err() {
+                abstained = true;
+                assert_eq!(
+                    now,
+                    Err(TimelineError::NoUnambiguousDwell),
+                    "hop {move_offset} ms, newest sample {t} ms"
+                );
+            } else {
+                assert_eq!(now, first, "hop {move_offset} ms, newest sample {t} ms");
+            }
+        }
+        assert!(abstained, "hop {move_offset} ms never aged out");
+    }
+}
+
+#[test]
+fn bind_abstains_until_cursor_history_reaches_the_window_end() {
+    let cancel = AtomicBool::new(false);
+    let mut tl = SpeechTimeline::new(&cancel);
+    // At 2080 ms B's dwell is still forming; it competes with A once recorded through 2100 ms.
+    a_then_b(&mut tl, 2030, 2080);
+    assert_eq!(
+        tl.bind_deictic(1900, 2000, 2050),
+        Err(TimelineError::NoUnambiguousDwell)
+    );
+    for t in (2100..=2200).step_by(20) {
+        tl.push_cursor(t, B);
+        assert_eq!(
+            tl.bind_deictic(1900, 2000, 2050),
+            Err(TimelineError::NoUnambiguousDwell),
+            "newest sample {t} ms"
+        );
+    }
+}
+
+#[test]
+fn out_of_order_cursor_samples_cannot_create_a_dwell() {
+    let cancel = AtomicBool::new(false);
+    let mut tl = SpeechTimeline::new(&cancel);
+    for t in [1100, 1000, 1020] {
+        tl.push_cursor(t, A);
+    }
+    tl.push_cursor(1200, B);
+    assert_eq!(
+        tl.bind_deictic(950, 1000, 1150),
+        Err(TimelineError::NoUnambiguousDwell)
+    );
+}
+
+#[test]
+fn late_cursor_samples_are_dropped_not_inserted() {
+    let cancel = AtomicBool::new(false);
+    let mut tl = SpeechTimeline::new(&cancel);
+    tl.push_cursor(1200, B);
+    // Delivered late, these would form a dwell on A at the word if inserted in time order.
+    for t in (1000..=1100).step_by(20) {
+        tl.push_cursor(t, A);
+    }
+    tl.push_cursor(1200, A);
+    assert_eq!(
+        tl.bind_deictic(950, 1000, 1150),
+        Err(TimelineError::NoUnambiguousDwell)
+    );
+}
+
+#[test]
+fn duplicated_pcm_frames_cannot_open_the_gate() {
+    let voiced = render(40, |t| 0.05 * vowel(t, 150.0));
+    let cancel = AtomicBool::new(false);
+    let mut tl = SpeechTimeline::new(&cancel);
+    let mut rng = Rng(37);
+    let mut events = feed(&mut tl, 0, &render(1000, |_| room(&mut rng)));
+    // Two voiced frames, each delivered twice: 40 ms of audio is not the gate's 80 ms.
+    for (i, frame) in voiced.as_chunks::<FRAME_SAMPLES>().0.iter().enumerate() {
+        let start = 1000 + i as u64 * FRAME_MS;
+        events.extend(tl.push_pcm_frame(start, frame));
+        events.extend(tl.push_pcm_frame(start, frame));
+    }
+    assert_eq!(events, vec![]);
+    assert!(!cancel.load(Ordering::Acquire));
+}
+
+#[test]
+fn late_pcm_frames_are_dropped_without_events() {
+    let cancel = AtomicBool::new(false);
+    let mut tl = SpeechTimeline::new(&cancel);
+    utterance(&mut tl, 0, 600);
+    tl.clear_interruption().unwrap();
+    // A buffer replayed with timestamps inside the finished utterance.
+    let replay = render(600, |t| speech(t, 0.05, 0.0));
+    assert_eq!(feed(&mut tl, 1000, &replay), vec![]);
+    assert!(!cancel.load(Ordering::Acquire));
+}
+
+#[test]
+fn timestamps_near_u64_max_never_panic() {
+    let cancel = AtomicBool::new(false);
+    let mut tl = SpeechTimeline::new(&cancel);
+    let max = u64::MAX;
+    for t in (max - 400..=max).step_by(20) {
+        tl.push_cursor(t, if t < max - 100 { A } else { B });
+    }
+    assert_eq!(tl.bind_deictic(max - 300, max - 250, max - 50), Ok(A));
+    assert_eq!(tl.bind_deictic(max, max, max), Ok(B));
+    let silence = [0.0; FRAME_SAMPLES];
+    assert_eq!(tl.push_pcm_frame(max - 5, &silence), None);
+    assert_eq!(tl.push_pcm_frame(max, &silence), None);
 }

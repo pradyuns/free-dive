@@ -7,7 +7,15 @@
 //! - **One capture-time clock.** PCM frame starts and cursor sample times come from the same
 //!   monotonic millisecond clock, stamped when the audio was captured or the cursor was read,
 //!   not when the host delivered them. Any skew between the two moves the bound point by the
-//!   same amount. Frames arrive in order; a jump in `start_ms` is treated as dropped audio.
+//!   same amount. The clock must never step back; each stream is checked on arrival:
+//!   - a cursor sample not newer than the newest one is dropped, so a late sample can never
+//!     change a bind that history already decided;
+//!   - a PCM frame starting more than half a frame (10 ms) before the previous frame's end is a
+//!     duplicate or late delivery and is dropped; one starting more than 10 ms after it marks
+//!     dropped audio.
+//!
+//!   A clock that steps back would make both streams, speech interruption included, ignore
+//!   input until it passes the last accepted time.
 //! - **Physical cursor motion only.** Moves the executor injects (tagged synthetic, see
 //!   `fd_safety::SyntheticInputLedger`) are never pushed as cursor samples, otherwise the
 //!   agent's own pointer would answer "here".
@@ -112,8 +120,11 @@ pub struct CursorSample {
 /// Aligns deictic speech ("click *right here*") with monotonic cursor history.
 /// Requires an actual contiguous dwell (`>= 60 ms`, inter-sample gap `<= 40 ms`, span `<= 2.5 pt`);
 /// never accepts a single sparse sample, a slow glide or an interpolated midpoint. Dwells more
-/// than 12 pt apart are different targets. History is kept for 5 s; an utterance whose start
-/// was evicted (a long command or a late bind) abstains rather than binding what remains.
+/// than 12 pt apart are different targets. Sample times must strictly increase (see the host
+/// contract). History is kept for 5 s. A bind abstains unless its evidence window, the
+/// utterance plus 250 ms before to 110 ms after the word, is fully recorded and still retained.
+/// So the answer for a command is fixed from the first sample past the window until the
+/// window's start ages out, then it abstains for good.
 pub struct DeicticPointerTimeline {
     samples: VecDeque<CursorSample>,
     retention_ms: u64,
@@ -130,6 +141,13 @@ impl Default for DeicticPointerTimeline {
 
 impl DeicticPointerTimeline {
     pub fn push_sample(&mut self, time_ms: u64, point: LogicalPoint) {
+        if self
+            .samples
+            .back()
+            .is_some_and(|last| time_ms <= last.time_ms)
+        {
+            return;
+        }
         while let Some(front) = self.samples.front() {
             if time_ms.saturating_sub(front.time_ms) > self.retention_ms {
                 self.samples.pop_front();
@@ -146,6 +164,20 @@ impl DeicticPointerTimeline {
         word_start_ms: u64,
         utterance_end_ms: u64,
     ) -> Option<LogicalPoint> {
+        // A dwell starting up to 50 ms after the word gets its full 60 ms to compete, so an
+        // arrival at onset is weighed against the dwell it left instead of losing by truncation.
+        let win_start = word_start_ms.saturating_sub(250);
+        let win_end = word_start_ms.saturating_add(50 + 60);
+
+        // Retained history is [newest - retention, newest]. A window reaching outside it may
+        // have lost, or not yet received, a rival dwell, so neither path may bind from it.
+        let newest = self.samples.back()?.time_ms;
+        if utterance_start_ms.min(win_start) < newest.saturating_sub(self.retention_ms)
+            || utterance_end_ms.max(win_end) > newest
+        {
+            return None;
+        }
+
         let utterance_pts: Vec<CursorSample> = self
             .samples
             .iter()
@@ -156,18 +188,14 @@ impl DeicticPointerTimeline {
         // Only a cursor recorded still from start to end binds without looking at the word.
         let covered = utterance_pts
             .first()
-            .is_some_and(|s| s.time_ms <= utterance_start_ms + 40)
+            .is_some_and(|s| s.time_ms <= utterance_start_ms.saturating_add(40))
             && utterance_pts
                 .last()
-                .is_some_and(|s| s.time_ms + 40 >= utterance_end_ms);
+                .is_some_and(|s| s.time_ms.saturating_add(40) >= utterance_end_ms);
         if covered && has_contiguous_dwell(&utterance_pts, 6.0, 60, 40) {
             return utterance_pts.last().map(|s| s.point);
         }
 
-        // A dwell starting up to 50 ms after the word gets its full 60 ms to compete, so an
-        // arrival at onset is weighed against the dwell it left instead of losing by truncation.
-        let win_start = word_start_ms.saturating_sub(250);
-        let win_end = word_start_ms + 50 + 60;
         let candidates: Vec<CursorSample> = self
             .samples
             .iter()
@@ -188,10 +216,12 @@ impl DeicticPointerTimeline {
                     break;
                 }
             }
-            let duration = cluster.last().unwrap().time_ms - cluster.first().unwrap().time_ms;
-            if cluster.len() >= 2 && duration >= 60 {
-                let mid_time =
-                    (cluster.first().unwrap().time_ms + cluster.last().unwrap().time_ms) / 2;
+            let (first, last) = (
+                cluster.first().unwrap().time_ms,
+                cluster.last().unwrap().time_ms,
+            );
+            if cluster.len() >= 2 && last.saturating_sub(first) >= 60 {
+                let mid_time = first.midpoint(last);
                 let dist_ms = mid_time.abs_diff(word_start_ms);
                 if dist_ms <= 120 {
                     dwells.push((dist_ms, cluster.last().unwrap().point));
@@ -219,8 +249,9 @@ pub enum SpeechEvent {
 pub enum TimelineError {
     /// The user spoke again after this command's utterance ended.
     StaleCommand,
-    /// No recorded dwell, dwells on two targets, or the utterance's cursor history is no longer
-    /// complete; never guess a point. The host asks the user to clarify.
+    /// No recorded dwell, dwells on two targets, or cursor history that does not span the
+    /// evidence window (not yet recorded or already evicted); never guess a point. The host asks
+    /// the user to clarify.
     NoUnambiguousDwell,
     UtteranceInProgress,
 }
@@ -262,17 +293,25 @@ impl<'a> SpeechTimeline<'a> {
         start_ms: u64,
         frame: &[f32; FRAME_SAMPLES],
     ) -> Option<SpeechEvent> {
+        // A duplicate or late frame counted again could pass the four-frame gate on 40 ms of
+        // audio, and would stamp events in the past.
+        if self
+            .next_frame_ms
+            .is_some_and(|next| start_ms.saturating_add(FRAME_MS / 2) < next)
+        {
+            return None;
+        }
         // Dropped audio breaks the run of gated frames and ends any open utterance.
         let gap = self
             .next_frame_ms
-            .is_some_and(|next| start_ms > next + FRAME_MS / 2);
-        self.next_frame_ms = Some(start_ms + FRAME_MS);
+            .is_some_and(|next| start_ms > next.saturating_add(FRAME_MS / 2));
+        self.next_frame_ms = Some(start_ms.saturating_add(FRAME_MS));
         if gap {
             self.gate.consecutive_speech_frames = 0;
         }
         if self.gate.push_features(&FrameFeatures::extract(frame)) {
             self.frames_since_speech = 0;
-            self.last_speech_end_ms = start_ms + FRAME_MS;
+            self.last_speech_end_ms = start_ms.saturating_add(FRAME_MS);
             if !self.speaking {
                 self.speaking = true;
                 let onset = start_ms.saturating_sub(FRAME_MS * u64::from(GATE_FRAMES - 1));
@@ -402,6 +441,8 @@ mod tests {
         }
         tl.push_sample(1040, LogicalPoint::new(500.0, 650.0));
         tl.push_sample(1100, LogicalPoint::new(720.0, 800.0));
+        // The host polls the parked cursor, so history reaches the utterance end.
+        tl.push_sample(1120, LogicalPoint::new(720.0, 800.0));
 
         let bound = tl.resolve_deictic_point(850, 1000, 1120);
         assert_eq!(bound, Some(LogicalPoint::new(300.0, 400.0)));
