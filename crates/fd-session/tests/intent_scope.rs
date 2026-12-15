@@ -9,6 +9,7 @@ use fd_protocol::geometry::LogicalPoint;
 use fd_protocol::models::ModelOutputEvent;
 use fd_protocol::overlay::HostUiCommand;
 use fd_protocol::safety::ActionEffect;
+use fd_safety::SyntheticInputLedger;
 use fd_safety::intent::{Heard, IntentMonitor, IntentVerdict, TextSource};
 use fd_session::{ScopedDriver, Session, SessionError, TaskScope};
 use std::sync::atomic::AtomicBool;
@@ -301,4 +302,109 @@ fn speech_onset_retires_send_before_recipient_correction_is_transcribed() {
         );
         host.approve_once(3, 2);
     });
+}
+
+// Test-only bridge for a single tripwire source. Device provenance is simulated.
+// Publish the latch before servicing either a queued approval or cancellation.
+impl Host<'_> {
+    fn publish_motion(&self, ledger: &SyntheticInputLedger) {
+        *self.mock.next_tripwire.lock().unwrap() = ledger
+            .takeover_requested()
+            .then_some(AbortReason::PhysicalMouseTakeover);
+    }
+
+    fn replay_motion(&self, physical: bool) -> SyntheticInputLedger {
+        let mut ledger = SyntheticInputLedger::new();
+        let target = |ms: u32| LogicalPoint::new(500. + f64::from(ms), 100.);
+        // Moving posts every 12 ms with untagged echoes 16 ms later. Start
+        // the 500 pt/s device sweep after the first two posts.
+        for ms in 0_u32..=64 {
+            let t = f64::from(ms) / 1000.;
+            if ms.is_multiple_of(12) {
+                ledger.record_synthetic(t, target(ms));
+            }
+            if ms >= 16 && (ms - 16).is_multiple_of(12) {
+                assert!(!ledger.observe_monitor_event(t, target(ms - 16), false));
+            }
+            if physical && ms > 24 && ms.is_multiple_of(4) {
+                assert_eq!(ledger.observe_trusted_physical_delta(t, 2., 0.), ms == 64);
+            }
+            self.publish_motion(&ledger);
+            if ms == 60 {
+                // Nine samples total exactly 18 pt, still below the tripwire.
+                assert_eq!(*self.mock.next_tripwire.lock().unwrap(), None);
+                assert!(self.session.current_turn().is_some());
+                self.counts(1, 0);
+            }
+        }
+        ledger
+    }
+
+    fn assert_stale(&mut self, token: &str, prompts: usize) {
+        assert_eq!(
+            self.session.resolve_confirmation(token, true),
+            Err(SessionError::Stale)
+        );
+        self.counts(prompts, 0);
+    }
+}
+
+#[test]
+fn synthetic_warps_alone_preserve_the_pending_approval() {
+    for (label, recipient, now, _) in CASES {
+        with_host(label, recipient, |host| {
+            host.transcript(1, now);
+            assert_eq!(host.propose(now), Some(AbortReason::ConfirmationRequired));
+            let ledger = host.replay_motion(false);
+            assert!(!ledger.takeover_requested());
+            host.approve_once(2, 1);
+        });
+    }
+}
+
+#[test]
+fn takeover_retires_approval_even_if_the_panel_callback_wins_the_race() {
+    enum Callback {
+        AtThreshold,
+        AfterQuiet,
+        AfterCancellation,
+    }
+    use Callback::*;
+    for (label, recipient, now, _) in CASES {
+        for timing in [AtThreshold, AfterQuiet, AfterCancellation] {
+            with_host(label, recipient, |host| {
+                host.transcript(1, now);
+                assert_eq!(host.propose(now), Some(AbortReason::ConfirmationRequired));
+                let old = host.prompts().pop().unwrap();
+                let mut ledger = host.replay_motion(true);
+                if matches!(timing, AfterQuiet) {
+                    // No callback or cancellation until well past the inactivity interval.
+                    assert!(ledger.observe_trusted_physical_delta(1., 0., 0.));
+                    host.publish_motion(&ledger);
+                }
+                if !matches!(timing, AfterCancellation) {
+                    // The executor must poll the tripwire during revalidation.
+                    assert_eq!(
+                        host.session.resolve_confirmation(&old, true),
+                        Err(SessionError::Aborted(AbortReason::PhysicalMouseTakeover))
+                    );
+                } else if host.mock.next_tripwire.lock().unwrap().is_some() {
+                    host.session.cancel().unwrap();
+                }
+                assert_eq!(host.session.current_turn(), None);
+                assert!(matches!(host.mock.host_ui_commands.lock().unwrap().last(),
+                    Some(HostUiCommand::DismissNativeConfirmation { approval_token }) if approval_token == &old));
+                host.assert_stale(&old, 1);
+
+                ledger.reset_takeover();
+                host.publish_motion(&ledger);
+                host.assert_stale(&old, 1);
+
+                host.transcript(2, now);
+                assert_eq!(host.propose(now), Some(AbortReason::ConfirmationRequired));
+                host.assert_stale(&old, 2);
+                host.approve_once(3, 2);
+            });
+        }
+    }
 }
