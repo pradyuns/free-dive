@@ -163,7 +163,8 @@ impl<'a> BurstExecutor<'a> {
         self.dispatch(&pending.step, pending.group, &fresh)
     }
 
-    /// The host calls this on every speech onset, before the interruption can be cleared:
+    /// The host calls this on every speech onset and every frame of unheard (out-of-order) audio,
+    /// before the interruption can be cleared:
     /// a spoken correction must leave no earlier approval usable. No-op without a prompt.
     pub fn cancel_confirmation(&mut self) -> Result<(), AbortReason> {
         match self.pending.take() {

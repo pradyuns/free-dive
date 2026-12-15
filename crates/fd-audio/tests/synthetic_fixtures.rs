@@ -247,7 +247,9 @@ fn spoken_yes_cancels_a_pending_approval_and_never_grants_it() {
     for event in utterance(&mut tl, 0, 300) {
         // Exhaustive on purpose: adding an approval-shaped variant must break this test.
         match event {
-            SpeechEvent::Onset { .. } | SpeechEvent::Ended { .. } => {}
+            SpeechEvent::Onset { .. }
+            | SpeechEvent::Ended { .. }
+            | SpeechEvent::AudioOutOfOrder { .. } => {}
         }
     }
     // Even a host approval racing the spoken "yes" is refused while voice holds the cancel.
@@ -723,15 +725,22 @@ fn duplicated_pcm_frames_cannot_open_the_gate() {
     assert!(!cancel.load(Ordering::Acquire));
 }
 
+fn only_out_of_order(events: &[SpeechEvent], frames: usize) -> bool {
+    events.len() == frames
+        && events
+            .iter()
+            .all(|e| matches!(e, SpeechEvent::AudioOutOfOrder { .. }))
+}
+
 #[test]
-fn replayed_pcm_raises_no_events_and_holds_the_cancel_flag() {
+fn replayed_pcm_reports_only_unheard_audio_and_holds_the_cancel_flag() {
     let cancel = AtomicBool::new(false);
     let mut tl = SpeechTimeline::new(&cancel);
     utterance(&mut tl, 0, 600);
     tl.clear_interruption().unwrap();
     // A buffer replayed with timestamps inside the finished utterance.
     let replay = render(600, |t| speech(t, 0.05, 0.0));
-    assert_eq!(feed(&mut tl, 1000, &replay), vec![]);
+    assert!(only_out_of_order(&feed(&mut tl, 1000, &replay), 30));
     assert!(cancel.load(Ordering::Acquire));
     assert_eq!(tl.clear_interruption(), Err(TimelineError::AudioOutOfOrder));
     feed(&mut tl, 2600, &render(20, |_| 0.0));
@@ -747,11 +756,48 @@ fn one_frame_stamped_ahead_cannot_silence_barge_in() {
     feed(&mut tl, 5000, &render(20, |_| room(&mut rng)));
     // Speech on the real clock is now behind accepted audio and can't be heard: hold the cancel.
     let command = render(900, |t| speech(t, 0.05, 0.0) + room(&mut rng));
-    assert_eq!(feed(&mut tl, 1000, &command), vec![]);
+    assert!(only_out_of_order(&feed(&mut tl, 1000, &command), 45));
     assert!(cancel.load(Ordering::Acquire));
     assert_eq!(tl.clear_interruption(), Err(TimelineError::AudioOutOfOrder));
     feed(&mut tl, 5020, &render(20, |_| room(&mut rng)));
     assert_eq!(tl.clear_interruption(), Ok(()));
+}
+
+#[test]
+fn unheard_correction_invalidates_an_armed_approval_before_the_gate_clears() {
+    let driver = MockOsDriver::default();
+    let cancel = AtomicBool::new(false);
+    let mut exec = BurstExecutor::new(&driver, &cancel);
+    let mut tl = SpeechTimeline::new(&cancel);
+    let mut rng = Rng(43);
+    feed(&mut tl, 0, &render(1000, |_| room(&mut rng)));
+    let send = one_step(ActionStep::Shortcut {
+        modifiers: vec![KeyModifier::Cmd],
+        key: ShortcutKey::Enter,
+    });
+    exec.execute_burst(&send, "send the email");
+    let Some(HostUiCommand::PresentNativeConfirmation { approval_token, .. }) =
+        driver.host_ui_commands.lock().unwrap().last().cloned()
+    else {
+        panic!("missing native prompt")
+    };
+
+    // A spoken correction stamped in the past is dropped unheard: no Onset, only AudioOutOfOrder.
+    let correction = render(600, |t| speech(t, 0.05, 0.0) + room(&mut rng));
+    for event in feed(&mut tl, 300, &correction) {
+        // Host contract: cancel on every Onset and every AudioOutOfOrder.
+        if let SpeechEvent::Onset { .. } | SpeechEvent::AudioOutOfOrder { .. } = event {
+            exec.cancel_confirmation().unwrap();
+        }
+    }
+    feed(&mut tl, 1000, &render(20, |_| room(&mut rng)));
+    tl.clear_interruption().unwrap();
+    assert!(exec.resolve_confirmation(&approval_token, true).is_err());
+    assert!(driver.injected_steps.lock().unwrap().is_empty());
+    assert!(matches!(
+        driver.host_ui_commands.lock().unwrap().last(),
+        Some(HostUiCommand::DismissNativeConfirmation { .. })
+    ));
 }
 
 #[test]

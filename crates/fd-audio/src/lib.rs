@@ -17,15 +17,21 @@
 //!     jitter must stay within ±5 ms. One starting later marks dropped audio. One starting
 //!     earlier is dropped: a copy of the previous frame silently; anything older (out of order,
 //!     or a clock step back) also holds the cancel flag until frames are in order again,
-//!     because voice cannot interrupt meanwhile.
+//!     because voice cannot interrupt meanwhile, and returns
+//!     [`SpeechEvent::AudioOutOfOrder`].
 //!
 //!   After a clock step back the cancel flag therefore stays set, and cursor samples are dropped,
-//!   until the clock passes the last accepted time.
+//!   until the clock passes the last accepted time. To recover sooner, for example after one
+//!   frame stamped far ahead, the host drops the timeline and creates a new one on the same
+//!   cancel flag, then clears it.
 //! - **Physical cursor motion only.** Moves the executor injects (tagged synthetic, see
 //!   `fd_safety::SyntheticInputLedger`) are never pushed as cursor samples, otherwise the
 //!   agent's own pointer would answer "here".
-//! - **Onset cancels the pending approval.** On every [`SpeechEvent::Onset`] the host calls
-//!   `BurstExecutor::cancel_confirmation` before it may clear the interruption.
+//! - **Onset and unheard audio cancel the pending approval.** On every [`SpeechEvent::Onset`]
+//!   and every [`SpeechEvent::AudioOutOfOrder`], the host calls
+//!   `BurstExecutor::cancel_confirmation` before it retries, clears the interruption or
+//!   recreates the timeline. Speech in out-of-order audio is never heard, so it raises no
+//!   `Onset`; without this a correction could leave an earlier approval usable.
 //! - **Clearing is not resuming.** [`SpeechTimeline::clear_interruption`] only lowers the cancel
 //!   flag once the utterance has ended, so later bursts may run. It never restarts the burst
 //!   speech aborted: the executor does not replay the rest of a burst, and continuing a paused
@@ -271,6 +277,9 @@ pub enum SpeechEvent {
     Onset { time_ms: u64 },
     /// End of the last gated frame, reported after the hangover.
     Ended { time_ms: u64 },
+    /// A frame stamped before audio already accepted was dropped unheard, so any speech in it
+    /// is lost. Returned for every such frame; the cancel flag is held.
+    AudioOutOfOrder { time_ms: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,6 +348,7 @@ impl<'a> SpeechTimeline<'a> {
             if early_ms > FRAME_MS + FRAME_MS / 2 {
                 self.audio_behind = true;
                 self.cancel.store(true, Ordering::Release);
+                return Some(SpeechEvent::AudioOutOfOrder { time_ms: start_ms });
             }
             return None;
         }
