@@ -14,6 +14,9 @@ const GATE_FRAMES: u8 = 4;
 // Noise floor = 10th percentile of the last 1.5 s. Pauses between words reach it; steady
 // video audio and the rare shared gap in multi-talker babble do not (a plain minimum would).
 const NOISE_FLOOR_FRAMES: usize = 75;
+// While the gate is open the talker's own voice would drag the floor up and cut a long command
+// short, so the floor freezes; a source that holds the gate open past 8 s is not a command.
+const MAX_FROZEN_FRAMES: u32 = 400;
 // 300 ms of non-speech ends an utterance; shorter gaps are pauses between syllables or words.
 const HANGOVER_FRAMES: u32 = 15;
 // Two dwells this close in time to the deictic word are a coin toss, so neither binds.
@@ -30,6 +33,7 @@ pub struct VadPersistenceGate {
     required_frames: u8,
     speech_threshold_dbfs: f32,
     recent_levels_dbfs: VecDeque<f32>,
+    frozen_frames: u32,
 }
 
 impl Default for VadPersistenceGate {
@@ -39,6 +43,7 @@ impl Default for VadPersistenceGate {
             required_frames: GATE_FRAMES,
             speech_threshold_dbfs: -50.0,
             recent_levels_dbfs: VecDeque::with_capacity(NOISE_FLOOR_FRAMES),
+            frozen_frames: 0,
         }
     }
 }
@@ -64,13 +69,17 @@ impl VadPersistenceGate {
 
     /// Adapts the threshold to the recent noise floor, then gates the frame.
     pub fn push_features(&mut self, features: &FrameFeatures) -> bool {
-        if self.recent_levels_dbfs.len() == NOISE_FLOOR_FRAMES {
-            self.recent_levels_dbfs.pop_front();
+        let open = self.consecutive_speech_frames >= self.required_frames;
+        self.frozen_frames = if open { self.frozen_frames + 1 } else { 0 };
+        if self.frozen_frames == 0 || self.frozen_frames > MAX_FROZEN_FRAMES {
+            if self.recent_levels_dbfs.len() == NOISE_FLOOR_FRAMES {
+                self.recent_levels_dbfs.pop_front();
+            }
+            self.recent_levels_dbfs.push_back(features.rms_dbfs);
+            let mut levels: Vec<f32> = self.recent_levels_dbfs.iter().copied().collect();
+            levels.sort_by(f32::total_cmp);
+            self.set_ambient_noise_floor(levels[levels.len() / 10]);
         }
-        self.recent_levels_dbfs.push_back(features.rms_dbfs);
-        let mut levels: Vec<f32> = self.recent_levels_dbfs.iter().copied().collect();
-        levels.sort_by(f32::total_cmp);
-        self.set_ambient_noise_floor(levels[levels.len() / 10]);
         self.process_frame(
             features.rms_dbfs,
             features.formant_dominates_rumble,

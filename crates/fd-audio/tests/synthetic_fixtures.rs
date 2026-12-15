@@ -355,3 +355,43 @@ fn deictic_command_from_before_a_barge_in_is_rejected_even_with_a_dwell() {
         Err(TimelineError::StaleCommand)
     );
 }
+
+/// 1 s room tone, `held_ms` of one vowel with no pauses, then 1 s room tone.
+fn held_vowel(tl: &mut SpeechTimeline, held_ms: u64) -> Vec<SpeechEvent> {
+    let mut rng = Rng(11);
+    let mut events = feed(tl, 0, &render(1000, |_| room(&mut rng)));
+    events.extend(feed(
+        tl,
+        1000,
+        &render(held_ms, |t| 0.05 * vowel(t, 150.0) + room(&mut rng)),
+    ));
+    events.extend(feed(tl, 1000 + held_ms, &render(1000, |_| room(&mut rng))));
+    events
+}
+
+#[test]
+fn a_long_unbroken_command_is_one_utterance_until_it_stops() {
+    let cancel = AtomicBool::new(false);
+    let mut tl = SpeechTimeline::new(&cancel);
+    let events = held_vowel(&mut tl, 4000);
+    let ends: Vec<u64> = events
+        .iter()
+        .filter_map(|e| match e {
+            SpeechEvent::Ended { time_ms } => Some(*time_ms),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, vec![5000], "{events:?}");
+}
+
+#[test]
+fn a_source_holding_the_gate_past_eight_seconds_becomes_background() {
+    let cancel = AtomicBool::new(false);
+    let mut tl = SpeechTimeline::new(&cancel);
+    let events = held_vowel(&mut tl, 12_000);
+    let ended = events.iter().find_map(|e| match e {
+        SpeechEvent::Ended { time_ms } => Some(*time_ms),
+        _ => None,
+    });
+    assert!(ended.is_some_and(|t| t < 13_000), "{events:?}");
+}
