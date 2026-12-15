@@ -17,8 +17,7 @@
 //!   proposals from an older generation and revalidates each target against its latest frame.
 
 use crate::{
-    ModelSession, ModelSessionError, VisionSttConfig, decode_ink_tool_call,
-    desktop_tool_declarations, valid_id,
+    DESKTOP_TOOLS, ModelSession, ModelSessionError, VisionSttConfig, decode_ink_tool_call, valid_id,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -29,7 +28,7 @@ use fd_protocol::models::{ModelAdapterKind, ModelOutputEvent};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 pub const HAIKU_5_5: &str = "claude-haiku-5-5";
@@ -155,15 +154,14 @@ impl Usage {
     }
 }
 
-fn anthropic_tools() -> Vec<Value> {
-    let tools = desktop_tool_declarations();
-    tools
+static ANTHROPIC_TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
+    DESKTOP_TOOLS
         .as_array()
-        .into_iter()
-        .flatten()
+        .expect("tool declarations are an array")
+        .iter()
         .map(|t| json!({"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}))
         .collect()
-}
+});
 
 /// Checks the endpoint and settings before the first command. `model` is the
 /// `GET /v1/models/{id}` response.
@@ -192,7 +190,7 @@ pub fn validate_startup(config: &VisionSttConfig, model: &Value) -> Result<(), M
     if !matches!(config.prompt_cache_ttl_secs, 0 | CACHE_TTL_SECS) {
         return fail("prompt_cache_ttl_secs must be 0 or 300".into());
     }
-    for tool in anthropic_tools() {
+    for tool in ANTHROPIC_TOOLS.iter() {
         let named = tool["name"].as_str().is_some_and(|n| valid_id(n, 64));
         if !named || tool["input_schema"]["type"] != "object" || !tool["description"].is_string() {
             return fail(format!("malformed tool declaration {}", tool["name"]));
@@ -500,7 +498,7 @@ impl ClaudeSession {
             "max_tokens": MAX_TOKENS,
             "stream": true,
             "system": SYSTEM_PROMPT,
-            "tools": anthropic_tools(),
+            "tools": *ANTHROPIC_TOOLS,
             "tool_choice": {"type": "auto"},
             "thinking": {"type": "disabled"},
             "output_config": {"effort": "low"},
@@ -1092,6 +1090,18 @@ mod tests {
         s.push_frame(&frame(1, 1)).unwrap();
         let (_, body) = s.begin_turn("Click Save.").unwrap();
         assert!(!body.to_string().contains("cache_control"));
+    }
+
+    #[test]
+    fn repeated_turns_share_only_the_tool_definitions() {
+        let mut s = session();
+        let (_, mut first) = s.begin_turn("First transcript").unwrap();
+        let expected = first["tools"].clone();
+        first["tools"][0]["name"] = json!("changed");
+        let (_, next) = s.begin_turn("Second transcript").unwrap();
+        assert_eq!(next["tools"], expected);
+        assert!(!mentions(&next, "First transcript"));
+        assert!(mentions(&next, "Second transcript"));
     }
 
     #[test]

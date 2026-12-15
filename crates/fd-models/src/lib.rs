@@ -12,6 +12,7 @@ use fd_protocol::models::{ModelAdapterKind, ModelOutputEvent};
 use fd_protocol::overlay::{ChecklistItem, InkColor, InkCommand, VectorShape};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -76,9 +77,16 @@ fn valid_id(id: &str, max: usize) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
+// Only immutable schemas are shared. Callers still own their mutable JSON.
+static DESKTOP_TOOLS: LazyLock<Value> = LazyLock::new(build_desktop_tools);
+
 /// Canonical tool declarations aligned 1:1 with `InkCommand`, `SpeculativeActionBurst`, and `RecallKeyframe`.
 /// Raw `<svg>` or HTML markup is structurally excluded; `HostUiCommand` is never exposed to models.
 pub fn desktop_tool_declarations() -> Value {
+    DESKTOP_TOOLS.clone()
+}
+
+fn build_desktop_tools() -> Value {
     json!([
         {
             "name": "draw_text",
@@ -529,6 +537,13 @@ mod tests {
         ] {
             assert!(decode_ink_tool_call("clear_ink", args, bounds).is_err());
         }
+    }
+
+    #[test]
+    fn callers_can_edit_declarations_without_changing_later_requests() {
+        let mut tools = desktop_tool_declarations();
+        tools[0]["parameters"]["type"] = json!("changed");
+        assert_eq!(desktop_tool_declarations(), build_desktop_tools());
     }
 
     #[test]

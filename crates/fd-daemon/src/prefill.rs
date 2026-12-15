@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -220,9 +221,25 @@ pub struct Request<'a> {
     pub stream: bool,
 }
 
+fn provider_tools(convert: fn(&Value) -> Value) -> Vec<Value> {
+    desktop_tool_declarations()
+        .as_array()
+        .expect("tool declarations are an array")
+        .iter()
+        .map(convert)
+        .collect()
+}
+
+static ANTHROPIC_TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
+    provider_tools(
+        |t| json!({"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}),
+    )
+});
+
+static OPENROUTER_TOOLS: LazyLock<Vec<Value>> =
+    LazyLock::new(|| provider_tools(|t| json!({"type": "function", "function": t})));
+
 pub fn request_body(provider: &Provider, r: &Request) -> Value {
-    let tools = desktop_tool_declarations();
-    let tools = tools.as_array().expect("tool declarations are an array");
     match provider {
         Provider::Anthropic { model } => {
             let mut image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": r.frame_b64}});
@@ -235,15 +252,11 @@ pub fn request_body(provider: &Provider, r: &Request) -> Value {
             } else {
                 "disabled"
             };
-            let tools: Vec<Value> = tools
-                .iter()
-                .map(|t| json!({"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}))
-                .collect();
             let mut body = json!({
                 "model": model,
                 "max_tokens": r.max_tokens,
                 "system": system_prompt(r.session),
-                "tools": tools,
+                "tools": *ANTHROPIC_TOOLS,
                 "tool_choice": {"type": "auto"},
                 "thinking": {"type": thinking},
                 "output_config": {"effort": "low"},
@@ -257,17 +270,13 @@ pub fn request_body(provider: &Provider, r: &Request) -> Value {
         Provider::OpenRouter {
             model, endpoint, ..
         } => {
-            let tools: Vec<Value> = tools
-                .iter()
-                .map(|t| json!({"type": "function", "function": t}))
-                .collect();
             json!({
                 "model": model,
                 "provider": {"order": [endpoint], "allow_fallbacks": false},
                 "reasoning": {"enabled": false},
                 "max_tokens": r.max_tokens,
                 "stream": r.stream,
-                "tools": tools,
+                "tools": *OPENROUTER_TOOLS,
                 "tool_choice": "auto",
                 "messages": [
                     {"role": "system", "content": system_prompt(r.session)},
@@ -1618,6 +1627,26 @@ mod tests {
         let or = request_body(&openrouter(), &req(true));
         assert_eq!(or["provider"]["order"][0], "together");
         assert_eq!(or["tools"][0]["type"], "function");
+        assert_eq!(or["reasoning"], json!({"enabled": false}));
+        assert_eq!(warm["tools"], cold["tools"]);
+        let declarations = desktop_tool_declarations();
+        let tools = declarations.as_array().unwrap();
+        assert_eq!(warm["tools"].as_array().unwrap().len(), tools.len());
+        assert_eq!(or["tools"].as_array().unwrap().len(), tools.len());
+        for (i, tool) in tools.iter().enumerate() {
+            assert_eq!(
+                or["tools"][i],
+                json!({"type": "function", "function": tool})
+            );
+            assert_eq!(
+                warm["tools"][i],
+                json!({
+                    "name": tool["name"],
+                    "description": tool["description"],
+                    "input_schema": tool["parameters"],
+                })
+            );
+        }
         assert_eq!(
             request_body(&anthropic(), &req(true))["system"],
             request_body(&anthropic(), &req(false))["system"]
