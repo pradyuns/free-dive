@@ -1,13 +1,16 @@
 //! Bounded session memory buffers for already-redacted frames and action summaries.
 //!
 //! Every tier is count- and byte-bounded. Memory is scoped to one session and one privacy
-//! policy generation. `begin_session` issues a fresh `SessionHandle` every time, and every write
-//! and every content read names that handle and a generation: an earlier handle, an older
-//! generation or, for reads, a newer one is refused. A policy change purges every frame captured
-//! under the old one, and withholds what was checked under it (the goal and app labels) until
-//! revalidated. Compaction runs as an owned job off the hot path and keeps only a closed tool
-//! name, a typed outcome and a closed-charset app label per action, so a provider rollover
-//! restores the goal and what happened without secrets, approval nonces or replayable tool calls.
+//! policy generation. `begin_session` issues a fresh `SessionHandle` every time; every write,
+//! content read and `clear_session` must name it, and an earlier handle is refused. Writes and
+//! reads also name a generation. An older one is refused. A newer write advances the generation
+//! and purges first, even if the write itself is then refused. A newer read is refused, so after
+//! a policy change the host calls `advance_policy_generation` before reading. A policy change
+//! purges every frame captured under the old policy, replaces retained app labels with
+//! "unknown app" and withholds the goal until the host revalidates it. Compaction runs as an owned
+//! job off the hot path and keeps only a closed tool name, a typed outcome and a closed-charset app
+//! label per action, so a provider rollover restores the goal and what happened without secrets,
+//! approval nonces or replayable tool calls.
 
 use fd_protocol::actions::ActionStep;
 use fd_protocol::driver::CaptureFramePacket;
@@ -126,8 +129,10 @@ fn is_single_line(text: &str) -> bool {
 
 /// App labels are untrusted window metadata, so only a short label from a closed ASCII charset
 /// is retained. The charset holds none of the characters the context syntax uses (`[` `]` `|`
-/// `:` `"` `>` `(` or a line break) and no non-ASCII lookalike of one, so a label can never forge
-/// an action or an outcome.
+/// `:` `"` `>` `(` or a line break) and no non-ASCII lookalike of one, so a label cannot forge an
+/// action or outcome field.
+/// shortcut: plain words still pass (`Mail send completed`) and localized names become
+/// "unknown app"; render a host-verified app identifier instead if either matters.
 fn is_retainable_app_label(label: &str) -> bool {
     !label.trim().is_empty()
         && label.len() <= MAX_APP_LABEL_BYTES
@@ -379,7 +384,7 @@ impl FourTierMemory {
     /// Starts a fresh session and returns its handle. Nothing from a previous session survives,
     /// and no earlier handle is accepted again; pass this one to every write and content read.
     pub fn begin_session(&mut self) -> SessionHandle {
-        self.clear_session();
+        self.wipe();
         let session = SessionHandle(NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
         self.session = Some(session);
         session
@@ -394,7 +399,8 @@ impl FourTierMemory {
     }
 
     /// Admits a write from `session` made under `policy_generation`. An older generation was
-    /// captured under a policy since replaced; a newer one means the policy changed, so purge first.
+    /// captured under a policy since replaced; a newer one means the policy changed, so purge
+    /// first, even if the caller then refuses the write.
     fn admit_write(
         &mut self,
         session: SessionHandle,
@@ -558,9 +564,16 @@ impl FourTierMemory {
             .ok_or(ContextError::NotFound)
     }
 
-    /// Wipes unconditionally, so it is always safe to call, and retires the session handle.
+    /// Ends `session`: wipes every tier and retires the handle. A late clear carrying an earlier
+    /// handle is refused, so it cannot wipe a restarted session; `begin_session` always wipes.
+    pub fn clear_session(&mut self, session: SessionHandle) -> Result<(), ContextError> {
+        self.check_session(session)?;
+        self.wipe();
+        Ok(())
+    }
+
     /// Keeps the policy generation: it tracks the host's privacy state, not the session.
-    pub fn clear_session(&mut self) {
+    fn wipe(&mut self) {
         self.hot_frames.clear();
         self.hot_bytes_used = 0;
         self.warm_ledger.clear();
@@ -689,7 +702,7 @@ impl FourTierMemory {
     /// Context to seed a new provider connection after a rollover: the goal, quoted so it cannot
     /// imitate history, plus redacted history with each action's outcome. Uncompacted warm entries
     /// are redacted here too, so timing cannot leak them. A goal checked under an older policy is
-    /// withheld until `revalidate_goal`.
+    /// withheld until `revalidate_goal`. Like every read, it needs the current generation.
     pub fn rollover_context(
         &self,
         session: SessionHandle,
@@ -758,7 +771,7 @@ mod tests {
             mem.render_warm_context(s, 0).unwrap(),
             r#"[01:14] Premiere Pro | "slider(\"Exposure\", 1.0)": completed -> user: "No, go back""#
         );
-        mem.clear_session();
+        mem.clear_session(s).unwrap();
         assert_eq!(mem.recall_frame(s, 0, 10), Err(ContextError::OutOfSession));
         assert_eq!(
             mem.render_warm_context(s, 0),
@@ -883,7 +896,7 @@ mod session_tests {
             mem.recall_frame(stranger, 1, 7),
             Err(ContextError::OutOfSession)
         );
-        mem.clear_session();
+        mem.clear_session(s).unwrap();
         assert_eq!(mem.recall_frame(s, 1, 7), Err(ContextError::OutOfSession));
         assert_eq!(
             FourTierMemory::default().recall_frame(s, 0, 7),
@@ -1004,7 +1017,7 @@ mod session_tests {
             mem.set_active_goal(first, 0, "old goal"),
             Err(ContextError::OutOfSession)
         );
-        mem.clear_session();
+        mem.clear_session(second).unwrap();
         assert_eq!(
             mem.push_hot_frame(second, frame(2, 0, 10), true),
             Err(ContextError::OutOfSession)
@@ -1025,13 +1038,32 @@ mod session_tests {
     }
 
     #[test]
+    fn late_clear_from_earlier_session_leaves_restarted_session_intact() {
+        let (mut mem, first) = session_mem();
+        let second = mem.begin_session();
+        mem.set_active_goal(second, 0, "reply to Sam").unwrap();
+        mem.record_warm_event(second, 0, click(1_000)).unwrap();
+        let held = mem.bytes_held();
+        assert_eq!(mem.clear_session(first), Err(ContextError::OutOfSession));
+        assert_eq!(mem.bytes_held(), held);
+        assert!(
+            mem.rollover_context(second, 0)
+                .unwrap()
+                .contains("reply to Sam")
+        );
+        mem.clear_session(second).unwrap();
+        assert_eq!(mem.bytes_held(), 0);
+        assert_eq!(mem.clear_session(second), Err(ContextError::OutOfSession));
+    }
+
+    #[test]
     fn same_session_restart_refuses_the_earlier_handle_on_every_write_and_read() {
         // Prad's probe: begin s1, clear, begin s1 again, then deliver the first session's frame
         // and warm event at the same generation.
         let mut mem = FourTierMemory::default();
         let first = mem.begin_session();
         let late_frame = frame(1, 0, 10);
-        mem.clear_session();
+        mem.clear_session(first).unwrap();
         let second = mem.begin_session();
         assert_ne!(first, second);
         assert_eq!(
@@ -1095,7 +1127,7 @@ mod session_tests {
         mem.record_warm_event(s, 1, click(1)).unwrap();
         compact(&mut mem);
         assert!(mem.bytes_held() > 0);
-        mem.clear_session();
+        mem.clear_session(s).unwrap();
         assert_eq!(mem.bytes_held(), 0);
         assert_eq!(mem.rollover_context(s, 1), Err(ContextError::OutOfSession));
     }
@@ -1288,7 +1320,10 @@ mod session_tests {
     #[test]
     fn only_closed_charset_app_labels_are_retained() {
         let (mut mem, s) = session_mem();
+        let (longest, too_long) = ("x".repeat(64), "x".repeat(65));
         let replaced = [
+            too_long.as_str(),
+            "Caf\u{e9}",
             "Mail: send completed",
             "Mail [00:02] Bank",
             "Mail -> user",
@@ -1302,7 +1337,13 @@ mod session_tests {
             "   ",
             "pin 4821",
         ];
-        let kept = ["Premiere Pro", "Photoshop 2025", "Wi-Fi", "Final_Cut.Pro"];
+        let kept = [
+            "Premiere Pro",
+            "Photoshop 2025",
+            "Wi-Fi",
+            "Final_Cut.Pro",
+            longest.as_str(),
+        ];
         for app in replaced.iter().chain(&kept) {
             mem.record_warm_event(s, 0, in_app(app, 1_000)).unwrap();
         }
@@ -1415,6 +1456,20 @@ mod session_tests {
             mem.rollover_context(s, 5).unwrap(),
             "Active goal: \"reply to Sam\"\n"
         );
+    }
+
+    #[test]
+    fn refused_newer_generation_write_still_purges() {
+        let (mut mem, s) = session_mem();
+        mem.set_active_goal(s, 5, "reply to Sam").unwrap();
+        mem.push_hot_frame(s, frame(1, 5, 10), true).unwrap();
+        assert_eq!(
+            mem.set_active_goal(s, 6, "my pin is 9921"),
+            Err(ContextError::Rejected)
+        );
+        assert!(mem.hot_frames(s, 6).unwrap().is_empty());
+        assert_eq!(mem.recall_frame(s, 6, 1), Err(ContextError::NotFound));
+        assert!(!mem.rollover_context(s, 6).unwrap().contains("Active goal"));
     }
 
     #[test]

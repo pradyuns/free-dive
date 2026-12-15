@@ -231,7 +231,7 @@ fn twelve_minute_session_with_rollovers_stays_bounded() {
     }
 
     let bytes_before_end = mem.bytes_held();
-    mem.clear_session();
+    mem.clear_session(session).unwrap();
     assert_eq!(mem.bytes_held(), 0);
     assert_eq!(
         mem.recall_frame(session, generation, frame_id),

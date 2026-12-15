@@ -74,7 +74,8 @@ async fn main() {
     info!(
         hot_frames = memory
             .hot_frames(session, policy_generation)
-            .map_or(0, |frames| frames.len()),
+            .expect("read smoke frames")
+            .len(),
         registered_tools = tools.as_array().map(Vec::len).unwrap_or(0),
         "free-dive headless mock harness smoke check passed"
     );
