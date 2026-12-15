@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import FreeDiveMacCore
 
+checkListeningSession()
 try await checkCapturePolicy()
 
 let transform = MacCoordinateTransform(primaryDisplayHeight: 982.0)
