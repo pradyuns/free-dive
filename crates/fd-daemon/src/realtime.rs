@@ -375,6 +375,8 @@ pub struct Trial {
     stopped: Vec<Turn>,
     #[cfg(test)]
     frame_ticks: usize,
+    #[cfg(test)]
+    frame_period: Option<Duration>,
     last_frame: Option<u64>,
     responses: HashMap<String, Response>,
     decided: bool,
@@ -407,6 +409,8 @@ impl Trial {
             stopped: Vec::new(),
             #[cfg(test)]
             frame_ticks: 0,
+            #[cfg(test)]
+            frame_period: None,
             last_frame: None,
             responses: HashMap::new(),
             decided: false,
@@ -1269,6 +1273,8 @@ async fn stream(
             _ = frames.tick(), if trial.ready => {
                 #[cfg(test)]
                 {
+                    // Observe the actual timer without depending on scheduler jitter.
+                    trial.frame_period = Some(frames.period());
                     trial.frame_ticks += 1;
                 }
                 if let Some(id) = feed.tick(cadence.suppress, &image, |item| send(&mut ws, item)).await? {
@@ -1919,7 +1925,7 @@ mod tests {
     #[tokio::test]
     async fn cli_frame_modes_default() {
         assert_eq!(FrameCadence::from_args(&[]).unwrap().interval_ms, 1000);
-        check_cli_frames(&[], 1, "every-tick").await;
+        check_cli_frames(&["--frame-ms", "50"], 1, "every-tick").await;
     }
 
     #[tokio::test]
@@ -1960,6 +1966,7 @@ mod tests {
             |_, _| Ok(vec![1234i16; 10 * CHUNK]),
             |trial| {
                 assert!(trial.done());
+                assert_eq!(trial.frame_period, Some(Duration::from_millis(50)));
                 ticks = trial.frame_ticks;
             },
         )
