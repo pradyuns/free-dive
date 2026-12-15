@@ -55,6 +55,12 @@ pub enum EventKind {
     PrefillSent {},
     /// The frame changed after warm-up, so the warmed prefix was rejected.
     PrefixStale {},
+    /// The warm-up call returned, with or without usage.
+    PrefillDone {},
+    /// The completion was sent. `ready` is true only if the warm-up had already returned.
+    PrefixReady {
+        ready: bool,
+    },
     /// One provider call. `call` is `warm`, `complete` or `stt`. Null means not reported.
     Usage {
         call: UsageCall,

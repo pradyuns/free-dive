@@ -513,6 +513,9 @@ pub struct CacheReport {
     pub commands: usize,
     pub attempted: usize,
     pub stale: usize,
+    /// Fresh prefixes whose completion was sent before the warm-up returned. Never counted
+    /// as eligible or confirmed. `None` when the trace did not record readiness.
+    pub overlapped: Option<usize>,
     /// Warm-ups whose prefix met the provider minimum. `None` when usage did not say.
     pub eligible: Option<usize>,
     /// Fresh prefixes the completion read back from cache. `None` when usage did not say.
@@ -536,6 +539,7 @@ pub fn cache_report(events: &[BenchEvent]) -> CacheReport {
     }
     let mut r = CacheReport {
         commands: runs.len(),
+        overlapped: Some(0),
         eligible: Some(0),
         confirmed: Some(0),
         ..Default::default()
@@ -577,6 +581,14 @@ pub fn cache_report(events: &[BenchEvent]) -> CacheReport {
             r.stale += 1;
             continue;
         }
+        let ready = run.iter().find_map(|e| match e.event {
+            EventKind::PrefixReady { ready } => Some(ready),
+            _ => None,
+        });
+        bump(&mut r.overlapped, ready.map(|ready| !ready));
+        if ready == Some(false) {
+            continue;
+        }
         let read = |u: Option<(Option<u64>, Option<u64>)>| u.and_then(|u| u.1).map(|t| t > 0);
         let eligible = match usage(UsageCall::Warm, 0) {
             Some((w, rd)) if w.unwrap_or(0) + rd.unwrap_or(0) > 0 => Some(true),
@@ -605,9 +617,10 @@ fn print_cache(r: &CacheReport) {
         String::new()
     };
     println!(
-        "prefill attempted={} stale={} eligible={} confirmed_hits={} hits_per_attempt={} wasted_calls={}",
+        "prefill attempted={} stale={} overlapped={} eligible={} confirmed_hits={} hits_per_attempt={} wasted_calls={}",
         r.attempted,
         r.stale,
+        opt(r.overlapped),
         opt(r.eligible),
         opt(r.confirmed),
         match r.confirmed {
@@ -704,11 +717,29 @@ pub fn print_report(events: &[BenchEvent]) {
                 .filter(|e| frame_moves(e.seed) == stale)
                 .cloned()
                 .collect();
-            if !part.is_empty() {
-                println!("-- {stratum}");
-                print!("{}", bench::summarize(&part));
-                print_cache(&cache_report(&part));
+            if part.is_empty() {
+                continue;
             }
+            println!("-- {stratum}");
+            print!("{}", bench::summarize(&part));
+            let overlapped: Vec<&str> = part
+                .iter()
+                .filter(|e| e.event == EventKind::PrefixReady { ready: false })
+                .map(|e| e.run_id.as_str())
+                .collect();
+            if !overlapped.is_empty() {
+                let ready: Vec<BenchEvent> = part
+                    .iter()
+                    .filter(|e| !overlapped.contains(&e.run_id.as_str()))
+                    .cloned()
+                    .collect();
+                println!(
+                    "-- {stratum}, prefix ready at send only ({} overlapped runs excluded)",
+                    overlapped.len()
+                );
+                print!("{}", bench::summarize(&ready));
+            }
+            print_cache(&cache_report(&part));
         }
     }
 }
@@ -770,8 +801,9 @@ impl Live {
     }
 
     /// Warms the prefix and returns usage only, so speculative output cannot become an action.
-    async fn warm(self, body: Value) -> Usage {
-        match self.post(&body).await {
+    /// Also returns when the call ended, on the trial's clock.
+    async fn warm(self, body: Value, origin: Instant) -> (Usage, u64) {
+        let usage = match self.post(&body).await {
             Ok(r) => match r.json::<Value>().await {
                 Ok(v) => parse_usage(&self.provider, &v["usage"]),
                 Err(_) => Usage::default(),
@@ -780,7 +812,8 @@ impl Live {
                 eprintln!("warm-up failed: {e}");
                 Usage::default()
             }
-        }
+        };
+        (usage, origin.elapsed().as_nanos() as u64)
     }
 
     /// Streams one completion. Transport and HTTP errors land in `error`, so the call is
@@ -1004,7 +1037,7 @@ async fn vision_trial(
             trace.emit(0, Some(1), EventKind::PrefillSent {});
             warm = Some((
                 PrefixKey::new(session, FRAME_A),
-                tokio::spawn(live.clone().warm(body)),
+                tokio::spawn(live.clone().warm(body, trace.origin)),
             ));
         }
         prepared = Some(b64);
@@ -1040,9 +1073,13 @@ async fn vision_trial(
         },
     );
     let label = case.target.expect("command cases have targets");
+    let sent_ns = trace.now();
     let step0 = complete_step(live, &mut trace, 0, frame_id, &body, targets, label).await;
     if let Some((_, handle)) = warm {
-        let usage = handle.await.map_err(|e| e.to_string())?;
+        let (usage, done_ns) = handle.await.map_err(|e| e.to_string())?;
+        let ready = done_ns <= sent_ns;
+        trace.at(sent_ns, 0, Some(frame_id), EventKind::PrefixReady { ready });
+        trace.at(done_ns, 0, Some(1), EventKind::PrefillDone {});
         trace.emit(0, Some(1), usage.event(UsageCall::Warm));
     }
     step0?;
@@ -1805,6 +1842,7 @@ event: message_delta",
                 commands: 4,
                 attempted: 3,
                 stale: 1,
+                overlapped: None,
                 eligible: Some(2),
                 confirmed: Some(1),
                 calls: 8,
@@ -1813,6 +1851,52 @@ event: message_delta",
             }
         );
         assert_eq!(r.wasted(), Some(2));
+    }
+
+    #[test]
+    fn completion_sent_before_the_warm_up_returned_is_overlapped_not_warmed() {
+        let run = |id: &str, ready: bool| {
+            vec![
+                ev(id, 0, EventKind::PrefillSent {}),
+                ev(id, 0, EventKind::PrefixReady { ready }),
+                ev(id, 0, EventKind::PrefillDone {}),
+                ev(id, 0, usage(UsageCall::Warm, Some(3900), Some(0), Some(5))),
+                // The completion read the cache either way; only readiness tells them apart.
+                ev(
+                    id,
+                    0,
+                    usage(UsageCall::Complete, Some(0), Some(3900), Some(5)),
+                ),
+            ]
+        };
+        let events = [run("warm", true), run("overlap", false)].concat();
+        let r = cache_report(&events);
+        assert_eq!(
+            (r.attempted, r.overlapped, r.confirmed),
+            (2, Some(1), Some(1))
+        );
+        // Traces from before readiness was recorded cannot say.
+        let old: Vec<BenchEvent> = run("old", true)
+            .into_iter()
+            .filter(|e| !matches!(e.event, EventKind::PrefixReady { .. }))
+            .collect();
+        assert_eq!(cache_report(&old).overlapped, None);
+    }
+
+    #[test]
+    fn warm_up_timing_events_are_closed() {
+        for event in [
+            EventKind::PrefillDone {},
+            EventKind::PrefixReady { ready: false },
+        ] {
+            let line = serde_json::to_string(&ev("a", 0, event)).unwrap();
+            assert_eq!(bench::parse_jsonl(&line).unwrap().len(), 1);
+            let extra = line
+                .replace(r#""}}"#, r#"","text":"x"}}"#)
+                .replace(r#"e}}"#, r#"e,"text":"x"}}"#);
+            assert_ne!(extra, line);
+            assert!(bench::parse_jsonl(&extra).is_err(), "accepted {extra}");
+        }
     }
 
     #[test]
