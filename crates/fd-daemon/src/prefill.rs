@@ -373,6 +373,8 @@ pub struct StreamState {
     tool_index: Option<u64>,
     pub usage: Usage,
     pub error: Option<String>,
+    /// The provider said the response is finished: a stop or finish reason arrived.
+    pub done: bool,
 }
 
 impl StreamState {
@@ -397,7 +399,14 @@ impl StreamState {
         }
         match provider {
             Provider::Anthropic { model } => match e["type"].as_str() {
-                Some("message_start") => self.usage = parse_usage(provider, &e["message"]["usage"]),
+                // Output tokens, and so cost, are final only in `message_delta`.
+                Some("message_start") => {
+                    self.usage = Usage {
+                        output: None,
+                        cost_micro_usd: None,
+                        ..parse_usage(provider, &e["message"]["usage"])
+                    }
+                }
                 Some("content_block_start") if e["content_block"]["type"] == "tool_use" => {
                     self.tool_calls += 1;
                     if self.tool_name.is_none() {
@@ -414,12 +423,14 @@ impl StreamState {
                     }
                 }
                 Some("message_delta") => {
+                    self.done |= e["delta"]["stop_reason"].is_string();
                     self.usage.output = e["usage"]["output_tokens"].as_u64();
                     self.usage.cost_micro_usd = anthropic_cost(model, &self.usage);
                 }
                 _ => {}
             },
             Provider::OpenRouter { .. } => {
+                self.done |= e["choices"][0]["finish_reason"].is_string();
                 let delta = &e["choices"][0]["delta"];
                 let spoke = delta["content"].as_str().is_some_and(|s| !s.is_empty())
                     || delta["reasoning"].as_str().is_some_and(|s| !s.is_empty())
@@ -768,16 +779,30 @@ impl Live {
         }
     }
 
-    async fn complete(&self, body: &Value, origin: Instant) -> Result<StreamState, String> {
-        let mut resp = self.post(body).await?;
+    /// Streams one completion. Transport and HTTP errors land in `error`, so the call is
+    /// still recorded.
+    async fn complete(&self, body: &Value, origin: Instant) -> StreamState {
         let mut state = StreamState::default();
-        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-            state.push(&self.provider, &chunk, origin.elapsed().as_nanos() as u64);
+        let mut resp = match self.post(body).await {
+            Ok(resp) => resp,
+            Err(e) => {
+                state.error = Some(e);
+                return state;
+            }
+        };
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    state.push(&self.provider, &chunk, origin.elapsed().as_nanos() as u64)
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    state.error = Some(e.to_string());
+                    break;
+                }
+            }
         }
-        match state.error.take() {
-            Some(e) => Err(e),
-            None => Ok(state),
-        }
+        state
     }
 }
 
@@ -852,16 +877,41 @@ async fn complete_step(
     targets: &[Target],
     label: &str,
 ) -> Result<bool, String> {
-    let out = live.complete(body, trace.origin).await?;
+    let out = live.complete(body, trace.origin).await;
+    let mille = matches!(live.provider, Provider::OpenRouter { mille: true, .. });
+    record_step(trace, step, frame_id, &out, mille, targets, label)
+}
+
+/// Records one completion and dispatches an on-target click to the mock driver. Every call
+/// leaves a usage event; its cost is null when final usage never arrived.
+fn record_step(
+    trace: &mut Trace<'_>,
+    step: u32,
+    frame_id: u64,
+    out: &StreamState,
+    mille: bool,
+    targets: &[Target],
+    label: &str,
+) -> Result<bool, String> {
     if let Some(t) = out.first_token_ns {
         trace.at(t, step, Some(frame_id), EventKind::FirstToken {});
     }
     trace.emit(step, Some(frame_id), out.usage.event(UsageCall::Complete));
-    let mille = matches!(live.provider, Provider::OpenRouter { mille: true, .. });
-    let (burst, at) = match validate_click(&out, mille) {
+    if out.error.is_some() || !out.done {
+        let reason = FailureCode::IncompleteResponse;
+        trace.emit(step, Some(frame_id), EventKind::StepFailed { reason });
+        let error = out
+            .error
+            .as_deref()
+            .unwrap_or("stream ended without a stop reason");
+        return Err(format!("step {step}: {error}"));
+    }
+    let (burst, at) = match validate_click(out, mille) {
         Ok(ok) => ok,
         Err(e) => {
             eprintln!("{} step {step}: {e}", trace.run_id);
+            let reason = FailureCode::InvalidToolCall;
+            trace.emit(step, Some(frame_id), EventKind::StepFailed { reason });
             return Ok(false);
         }
     };
@@ -1470,6 +1520,90 @@ event: message_delta",
         }
         assert_eq!(s.tool_calls, 2);
         assert!(validate_click(&s, false).is_err());
+    }
+
+    /// Records one step-0 completion parsed from `sse`, after a speech end.
+    fn record(provider: &Provider, sse: &str) -> Vec<BenchEvent> {
+        let mut out = StreamState::default();
+        out.push(provider, sse.as_bytes(), 1);
+        let mut events = vec![ev("r", 0, EventKind::SpeechEnd {})];
+        let mut trace = Trace {
+            events: &mut events,
+            run_id: "r".into(),
+            task: "prefill:test".into(),
+            seed: 0,
+            origin: Instant::now(),
+        };
+        let _ = record_step(&mut trace, 0, 1, &out, false, &TARGETS_A, "Save");
+        events
+    }
+
+    fn complete_costs(events: &[BenchEvent]) -> Vec<Option<u64>> {
+        events
+            .iter()
+            .filter_map(|e| match e.event {
+                EventKind::Usage {
+                    call: UsageCall::Complete,
+                    cost_micro_usd,
+                    ..
+                } => Some(cost_micro_usd),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn failed(events: &[BenchEvent], reason: FailureCode) -> bool {
+        events
+            .iter()
+            .any(|e| e.event == EventKind::StepFailed { reason })
+    }
+
+    #[test]
+    fn complete_anthropic_stream_is_a_success_with_known_cost() {
+        let events = record(&anthropic(), ANTHROPIC_SSE);
+        assert_eq!(complete_costs(&events), vec![Some(64)]);
+        assert_eq!(bench::summarize(&events).first_try_successes, 1);
+    }
+
+    #[test]
+    fn stream_cut_before_message_delta_is_not_a_success_and_has_unknown_cost() {
+        let cut = &ANTHROPIC_SSE[..ANTHROPIC_SSE.find("event: message_delta").unwrap()];
+        let events = record(&anthropic(), cut);
+        assert_eq!(complete_costs(&events), vec![None], "partial cost credited");
+        assert!(failed(&events, FailureCode::IncompleteResponse));
+        assert_eq!(bench::summarize(&events).first_try_successes, 0);
+    }
+
+    #[test]
+    fn stream_error_after_message_start_keeps_the_call_with_unknown_cost() {
+        let start = &ANTHROPIC_SSE[..ANTHROPIC_SSE.find("event: content_block_start").unwrap()];
+        let sse = format!(
+            "{start}event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"overloaded_error\"}}}}\n\n"
+        );
+        let events = record(&anthropic(), &sse);
+        assert_eq!(complete_costs(&events), vec![None]);
+        assert!(failed(&events, FailureCode::IncompleteResponse));
+    }
+
+    #[test]
+    fn openrouter_stream_without_finish_reason_is_not_a_success() {
+        let click = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"execute_action_burst","arguments":"{\"burst_id\":\"b\",\"steps\":[{\"kind\":\"click\",\"at\":{\"x\":680,\"y\":422},\"button\":\"left\",\"count\":1}]}"}}]}}]}"#;
+        let finish = r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"cost":0.0001}}"#;
+        let cut = record(&openrouter(), &format!("{click}\n"));
+        assert_eq!(complete_costs(&cut), vec![None]);
+        assert!(failed(&cut, FailureCode::IncompleteResponse));
+        let done = record(&openrouter(), &format!("{click}\n{finish}\n"));
+        assert_eq!(complete_costs(&done), vec![Some(100)]);
+        assert_eq!(bench::summarize(&done).first_try_successes, 1);
+    }
+
+    #[test]
+    fn invalid_tool_call_is_recorded_as_a_failed_step() {
+        let right = ANTHROPIC_SSE.replace(r#"\"button\":\"left\""#, r#"\"button\":\"right\""#);
+        assert_ne!(right, ANTHROPIC_SSE);
+        let events = record(&anthropic(), &right);
+        assert!(failed(&events, FailureCode::InvalidToolCall));
+        assert_eq!(bench::summarize(&events).first_try_successes, 0);
     }
 
     #[test]

@@ -90,6 +90,10 @@ pub enum FailureCode {
     UnchangedBoard,
     /// The step completed with the wrong content.
     ContentMismatch,
+    /// The model's response was not exactly one valid tool call for the step.
+    InvalidToolCall,
+    /// The provider call failed or ended without terminal completion evidence.
+    IncompleteResponse,
 }
 
 impl From<&AbortReason> for FailureCode {
