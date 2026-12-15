@@ -184,6 +184,9 @@ package final class MacTargetResolver {
               recheck(evidence) else { return .notStarted }
         let started = epoch
         func current() -> Bool { !interrupted() && started == epoch }
+        func targetsUnchanged() -> Bool {
+            current() && observe(evidence.command) == evidence.observation && current()
+        }
         func event(_ type: CGEventType, _ point: CGPoint) -> CGEvent? {
             guard let e = CGEvent(mouseEventSource: nil, mouseType: type,
                                   mouseCursorPosition: point, mouseButton: .left) else { return nil }
@@ -199,16 +202,14 @@ package final class MacTargetResolver {
             return .uncertain
         }
         for index in 1...12 {
-            guard inventory() == evidence.observation.scope, current() else { return cleanup() }
+            guard targetsUnchanged() else { return cleanup() }
             let t = CGFloat(index) / 12
             let point = CGPoint(x: start.x * (1 - t) + end.x * t, y: start.y * (1 - t) + end.y * t)
             guard let move = event(.leftMouseDragged, point) else { return cleanup() }
             up.location = point
             record(move)
         }
-        guard current(), observe(evidence.command) == evidence.observation, current() else {
-            return cleanup()
-        }
+        guard targetsUnchanged() else { return cleanup() }
         record(up)
         return current() ? .completed : .uncertain
     }

@@ -103,35 +103,51 @@ func checkMacTargets() {
     }
     precondition(zeroTagResult == .notStarted, "Drag with a zero synthetic input tag must be refused")
 
-    enum Drift { case invalidation, inventory, destination }
-    for drift in [Drift.invalidation, .inventory, .destination] {
+    enum Drift { case invalidation, inventory, source, destination, finalDestination }
+    for drift in [Drift.invalidation, .inventory, .destination, .source, .finalDestination] {
         let attempt = resolver.resolve(drag)!
         var moves = 0
-        var releases = 0
+        var releases: [CGPoint] = []
+        var lastPoint = start
         let result = resolver.simulateDrag(attempt, tag: 99, interrupted: { false }) { event in
             if event.type == .leftMouseDragged {
                 moves += 1
+                lastPoint = event.location
                 switch drift {
                 case .invalidation where moves == 2: resolver.invalidate()
                 case .inventory where moves == 2: scope.attached.insert(13)
-                case .destination where event.location == end: destination.identity += 1
+                case .source where moves == 3: control.identity += 1
+                case .destination where moves == 3: destination.identity += 1
+                case .finalDestination where moves == 12: destination.identity += 1
                 default: break
                 }
             }
             if event.type == .leftMouseUp {
-                releases += 1
+                releases.append(event.location)
             }
         }
-        precondition(result == .uncertain && releases == 1 && moves == (drift == .destination ? 12 : 2),
-                     "Drag continued after invalidation or destination replacement")
+        let expectedMoves = switch drift {
+        case .invalidation, .inventory: 2
+        case .source, .destination: 3
+        case .finalDestination: 12
+        }
+        precondition(result == .uncertain && releases == [lastPoint] && moves == expectedMoves,
+                     "\(drift) drift: \(moves) moves, releases \(releases)")
+        control.identity = 40
         scope.attached = [12]
         destination.identity = 41
+        precondition(resolver.simulateDrag(attempt, tag: 99, interrupted: { false }) { _ in
+            preconditionFailure("Replayed drag after drift")
+        } == .notStarted)
     }
     for stop in [0, 1, 5, 13, 14, 99] {
         let evidence = resolver.resolve(drag)!
         var events: [CGEventType] = []
+        var lastPoint = start
         let finished = resolver.simulateDrag(evidence, tag: 99, interrupted: { events.count >= stop }) { event in
             precondition(SyntheticEventTagging.isTagged(event, magicTag: 99))
+            if event.type == .leftMouseUp { precondition(event.location == lastPoint) }
+            else { lastPoint = event.location }
             events.append(event.type)
         }
         precondition(finished == (stop == 0 ? .notStarted : stop == 99 ? .completed : .uncertain))

@@ -12,7 +12,9 @@ CHA-17 currently runs against synthetic controls. Run `swift run --package-path 
 
 ## Interrupted drags
 
-The rehearsal returns `.notStarted` before mouse-down. After mouse-down it records exactly one mouse-up, including on takeover, inventory drift or destination replacement. Any interruption then means `.uncertain`. Stop the burst, verify the effect and require a fresh decision. Never automatically retry. Even `.completed` only describes the event sequence.
+The rehearsal returns `.notStarted` before mouse-down. Before every move and the intended release, it rechecks the pinned scope, both endpoint controls and the command binding. After mouse-down it records exactly one mouse-up at the last point reached, including on takeover or drift. If no move occurred, cleanup releases at the source. Any interruption then means `.uncertain`. Stop the burst, verify the effect and require a fresh decision. Never automatically retry. Even `.completed` only describes the event sequence.
+
+The host must latch interruption for the rest of the attempt and call `invalidate()` on every focus change, even if focus returns before the next check. Polling current focus alone can miss a transient change.
 
 Keep live drags disabled until the host has a tested cancellation and single-release procedure for that app and interaction, including immediate takeover, intermediate points and a changed destination. Never replay the trace as live input. Mouse-up can click the source or drop onto another window. Neither Escape nor returning to the source guarantees cancellation. Revalidate the intended drop immediately before release and treat failed validation as an interruption.
 
