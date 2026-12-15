@@ -57,7 +57,7 @@ Each option has one figure from speech end to a tool call. The kind of figure di
 The estimates add three medians measured separately:
 1. An assumed 0.5 s end-of-speech wait.
 2. Batch speech-to-text on the command cases: 339–408 ms for Deepgram Nova-3 or 610–659 ms for Whisper large-v3-turbo on Groq.
-3. Vision to validated call for the first action, paired cases: Haiku 970 ms, Sonnet 1,230 ms, Nemotron 572 ms.
+3. Vision to validated call for the first action, paired cases after speech ends: Haiku 970 ms (N = 6), Sonnet 1,230 ms (N = 4), Nemotron 572 ms (N = 6). Each median counts only that provider's successful steps, so the providers aren't measured on a common set of seeds. Treat the ordering as provisional until CHA-10 runs matched trials.
 
 ### Cost on the same workload
 
