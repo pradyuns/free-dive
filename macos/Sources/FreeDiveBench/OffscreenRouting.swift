@@ -1,7 +1,7 @@
 import AppKit
 
 // Only calibration sees a TargetTrial. Evaluation supplies a command and pixels.
-private struct Templates {
+struct Templates {
     let names: [String]
     let glyphs: [Glyph]
 
@@ -35,7 +35,7 @@ private struct Templates {
 }
 
 // Keep only play-area samples for this window. Never expose history to the matcher.
-private final class FrameHistory {
+final class FrameHistory {
     var seen = Set<Data>()
 }
 
@@ -66,11 +66,11 @@ private func readGlyphs(_ probe: CaptureProbe, round: Int, command: String,
     }
 }
 
-private enum Arm: String { case hybrid, veto, visual, parity }
-private enum Route: String { case ax, fallback, visual }
-private enum Outcome: String { case verified, wrong, abstained }
+enum Arm: String { case hybrid, veto, visual, parity }
+enum Route: String { case ax, fallback, visual }
+enum Outcome: String { case verified, wrong, abstained }
 
-private struct Control: Equatable {
+struct Control: Equatable {
     let button: NSButton
     let label: String
     let frame: CGRect
@@ -79,7 +79,7 @@ private struct Control: Equatable {
 }
 
 @MainActor
-private func controls(_ window: BenchmarkWindow, beforeLayout: () -> Void = {}) -> [Control] {
+func controls(_ window: BenchmarkWindow, beforeLayout: () -> Void = {}) -> [Control] {
     guard !window.isVisible, let view = window.contentView else { return [] }
     beforeLayout()
     view.layoutSubtreeIfNeeded()
@@ -91,15 +91,15 @@ private func controls(_ window: BenchmarkWindow, beforeLayout: () -> Void = {}) 
     }
 }
 
-// Only inspect the selected control. Image-only buttons have a hidden backing title.
+// Image-only buttons have a hidden backing title. Never use it as evidence.
 @MainActor
-private func secondaryEvidence(_ button: NSButton) -> [String] {
+func secondaryEvidence(_ button: NSButton) -> [String] {
     let title = button.imagePosition == .imageOnly ? nil : button.accessibilityTitle()
     return [title, button.accessibilityHelp(), button.toolTip].compactMap { $0 }.filter { !$0.isEmpty }
 }
 
 @MainActor
-private func attempt(_ probe: CaptureProbe, round: Int, command: String, arm: Arm,
+func attempt(_ probe: CaptureProbe, round: Int, command: String, arm: Arm,
                      templates: Templates, trace: SessionTrace, options: SessionOptions,
                      rendered: (UInt64, UInt64) -> Void = { _, _ in },
                      history: FrameHistory = FrameHistory(),

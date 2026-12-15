@@ -146,3 +146,40 @@ Before glyph matching, the runner checks contrast and rejects repeated play-area
 Command time includes label setup, readback and layout bookkeeping through hit verification. Batch and first-command clocks start together before the initial control lookup forces layout. The reader checks the recorded layout timestamp and tests mutations that move either or both clocks past layout. The trace must bracket rendering before dispatch on visual and fallback steps and omit it on AX steps. First and later report nearest-rank p50/p95 for 30 first buttons and 270 subsequent commands per arm. Hybrid also splits latency by route. Verified throughput uses summed ten-command wall times including label changes, replay bookkeeping and trace writes. Window creation, session preparation, calibration, negative controls and final reporting are excluded.
 
 These are warm, in-process AppKit measurements on synthetic development layouts. Results depend on OS rendering, load and cache state. They exclude live capture, cross-process AX, general vision, model and speech latency, physical input and display refresh. These results establish no live safety guarantee. This experiment is separate from M0 and signed session acceptance.
+
+## Partial accessibility labels
+
+Use the native arm64 release build and the routing checks above. Then run from the repository root.
+
+```sh
+python3 macos/Tests/partial_routing.py "$bench"
+```
+
+The script first requires a separate parity run. For every scoped draw it compares dimensions and every grayscale byte with the same rectangle from a fresh full render. It then launches the paired run. Neither invocation shows the window or emits labels, instructions, frames or pixels.
+
+Each ten-command window rotates a permutation of the 18 control slots, clearing 4, 9 or 14 labels per command independently of the request. The harness checks label readback and compares the commands, frames and surviving labels between arms. Seeds 42–71 alternate which arm goes first. The baseline uses the existing veto route, including full-window fallback. The scoped route uses a unique exact AX label for text only when the visible titles are unique and consistent. It draws the three text rows for absent text labels and the icon strip for **every** icon request, including labeled icons. The extra icon check costs time when few labels are missing.
+
+Calibration determines the requested family. The matcher receives only samples from a fresh 2× draw of that family's fixed bands. It requires exactly one match for each of the nine templates using all 288 samples per glyph. This depends on deterministic AppKit rendering. A font or symbol change that breaks exact matching stops the trial. Only after classification does the runner check each point against control geometry, labels and secondary evidence. Titles, help and tooltips can veto a choice. They never fill in a missing label. Image-only backing titles, identifiers, score and layout answers are unavailable to the matcher.
+
+The scoped path allocates a new bitmap per draw, checks offscreen state and privacy policy around drawing, and only accepts the exact image returned for that request. It rechecks the round, instruction, policy, window and control evidence before local dispatch. Replacing a draw with another image fails even when the pixels look alike. This tests synchronous fixture rendering and cannot detect stale content inside AppKit itself.
+
+The reader checks isolated swaps, duplicate glyphs, stale controls, replay and icon conflicts before reporting rates. Both routes can be fooled by swapping two unlabeled text titles or swapping both icons together with both sets of matching false metadata. When only the predicted icon has matching false metadata, the scoped route detects the disagreement on its peer. Wrong clicks in these controls are counted separately. Timed runs require a verified hit on every command. Any miss or abstention stops the run without a rate.
+
+Layout time covers the initial layout and control readback. First-command and batch clocks start before that lookup. Command times include label changes and verification, and wall throughput includes trace writes. Percentiles use nearest rank. These warm synthetic timings exclude setup, calibration, parity, adversarial controls, live capture, model inference and physical input.
+
+### Example results on arm64
+
+Two paired runs on the same machine gave scoped/veto throughput ratios of 1.02× and 1.14× at 4 missing labels, 1.78× and 1.90× at 9, and 2.37× and 2.51× at 14. Treat the small gain at 4 as inconclusive. Each arm verified 900/900 timed commands per run with zero wrong clicks and zero abstentions. The requested label was absent on 58, 142 and 228 of the 300 commands respectively. The scoped arm used 179, 228 and 267 regional renders and zero full-window renders during timing.
+
+The repeat run below gives p50/p95 milliseconds and verified actions per wall second. The first column counts missing labels per layout.
+
+| Missing | Route | Layout | First | Later | Verified/s |
+|---|---|---:|---:|---:|---:|
+| 4 | Veto | 8.82/12.31 | 9.60/36.50 | 0.50/24.23 | 175.70 |
+| 4 | Scoped | 8.63/13.73 | 9.92/22.51 | 3.99/8.75 | 201.12 |
+| 9 | Veto | 8.83/11.59 | 12.09/36.35 | 0.70/23.95 | 87.23 |
+| 9 | Scoped | 8.64/10.77 | 12.62/24.61 | 4.44/9.18 | 165.29 |
+| 14 | Veto | 8.31/12.73 | 32.58/35.97 | 19.99/23.73 | 57.65 |
+| 14 | Scoped | 8.61/11.62 | 20.68/26.00 | 4.81/9.32 | 144.66 |
+
+At 9 missing labels, the median for commands with an absent target label fell from 20.69 to 7.43 ms. The median with the label present rose from 0.54 to 3.84 ms. Among 28 separate adversarial cases per arm, veto verified 4, clicked incorrectly 3 times and abstained 21 times. Scoped verified 1, clicked incorrectly twice and abstained 25 times. Three previously successful clicks were withheld because a peer's help disagreed or labeled icon images were swapped. Both arms rejected replay, stale rounds, moved, hidden, disabled, relabeled and changed controls.

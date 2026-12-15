@@ -77,16 +77,17 @@ final class CaptureProbe {
         }
     }
 
-    private func bitmap(_ view: NSView) throws -> CGImage {
+    private func bitmap(_ view: NSView, region: CGRect? = nil) throws -> CGImage {
         view.layoutSubtreeIfNeeded()
-        let bitmap = live ? view.bitmapImageRepForCachingDisplay(in: view.bounds) :
-            NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width) * 2,
-                             pixelsHigh: Int(view.bounds.height) * 2, bitsPerSample: 8,
+        let bounds = region ?? view.bounds
+        let bitmap = live ? view.bitmapImageRepForCachingDisplay(in: bounds) :
+            NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(bounds.width) * 2,
+                             pixelsHigh: Int(bounds.height) * 2, bitsPerSample: 8,
                              samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
                              colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
         guard let rep = bitmap else { throw ProbeFailure.bitmap }
-        if !live { rep.size = view.bounds.size }
-        view.cacheDisplay(in: view.bounds, to: rep)
+        if !live { rep.size = bounds.size }
+        view.cacheDisplay(in: bounds, to: rep)
         guard let image = rep.cgImage else { throw ProbeFailure.bitmap }
         return image
     }
@@ -97,6 +98,23 @@ final class CaptureProbe {
         guard !live, policy.allowsCapture, policy.vault == nil else { throw ProbeFailure.sensitivity }
         let image = try bitmap(canvas)
         guard snapshot() == policy else { throw ProbeFailure.staleFrame }
+        return image
+    }
+
+    func targetPolicy() throws -> CapturePolicy {
+        let policy = snapshot()
+        guard !live, !window.isVisible, policy.allowsCapture, policy.vault == nil
+        else { throw ProbeFailure.sensitivity }
+        return policy
+    }
+
+    // Only the synthetic target field may be drawn into a smaller offscreen buffer.
+    func targetImage(in region: CGRect) throws -> CGImage {
+        let policy = try targetPolicy()
+        guard !region.isEmpty, region == region.integral, TargetTrial.playArea.contains(region),
+              canvas.bounds.contains(region) else { throw ProbeFailure.sensitivity }
+        let image = try bitmap(canvas, region: region)
+        guard !window.isVisible, snapshot() == policy else { throw ProbeFailure.staleFrame }
         return image
     }
 
