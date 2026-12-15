@@ -2,7 +2,7 @@
 //! speaks OpenAI Realtime events for every model. Live runs only via `fd-daemon realtime`.
 //! Results and settings: `docs/m0/CHA-6-results.md`.
 
-use crate::bench::{self, BenchEvent, EventKind, action_name};
+use crate::bench::{self, BenchEvent, EventKind, FailureCode, action_kind};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use fd_driver_mock::MockOsDriver;
@@ -460,8 +460,13 @@ impl Trial {
             }
             "response.done" => self.on_response_done(&v["response"], &response_id, t_ns),
             "openrouter.session.cost" => {
-                // f64 only at the boundary: dollars to integer micro-USD.
-                let micro_usd = (v["cost_dollars"].as_f64().unwrap_or(0.) * 1e6).round() as u64;
+                // A missing cost leaves the token-priced fallback in place instead of recording $0.
+                let Some(micro_usd) = v["cost_dollars"]
+                    .as_number()
+                    .and_then(|n| usd_to_micros(&n.to_string()))
+                else {
+                    return;
+                };
                 let duration_ms = v["duration_ms"].as_u64().unwrap_or(0);
                 self.reported_micro_usd = Some(micro_usd);
                 self.emit(
@@ -509,7 +514,7 @@ impl Trial {
             Ok(b) if (1..=8).contains(&b.steps.len()) => b,
             _ => return self.emit(t_ns, frame, reject(RejectReason::Invalid)),
         };
-        let action = action_name(&burst.steps[0]);
+        let action = action_kind(&burst.steps[0]);
         self.emit(t_ns, frame, EventKind::ToolValidated { action });
         let rect = target_rect(self.target);
         let Some(at) = burst.steps.iter().find_map(|s| match s {
@@ -537,7 +542,10 @@ impl Trial {
         let report = BurstExecutor::new(&driver, &barge_in).execute_burst(&burst, &self.task);
         let now = t_ns + 1; // mock dispatch is synchronous; keep events ordered
         match report.aborted {
-            Some(reason) => self.emit(now, frame, EventKind::StepFailed { reason }),
+            Some(reason) => {
+                let reason = FailureCode::from(&reason);
+                self.emit(now, frame, EventKind::StepFailed { reason })
+            }
             None => {
                 self.emit(now, frame, EventKind::Dispatched {});
                 let effect = driver.capture_frame(None, &[]).ok().map(|f| f.frame_id);
@@ -552,7 +560,7 @@ impl Trial {
         }
         if response["usage"].is_object() {
             let usage = usage_event(&response["usage"], &self.price);
-            if let EventKind::Usage { micro_usd, .. } = usage {
+            if let EventKind::RealtimeUsage { micro_usd, .. } = usage {
                 self.token_micro_usd += micro_usd;
             }
             self.emit(t_ns, None, usage);
@@ -564,6 +572,26 @@ impl Trial {
         }
         let r = self.responses.get(response_id);
         self.done |= self.decided || r.is_some_and(|r| r.is_final && !r.superseded);
+    }
+}
+
+/// Converts a decimal USD amount, as JSON prints it, to micro-USD without floats.
+// shortcut: same helper as prefill::usd_to_micros in the CHA-7 PR; keep one once both land.
+fn usd_to_micros(text: &str) -> Option<u64> {
+    let (mantissa, exp) = match text.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().ok()?),
+        None => (text, 0),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits: u128 = format!("{int}{frac}").parse().ok()?;
+    let shift = exp - frac.len() as i32 + 6;
+    if shift >= 0 {
+        u64::try_from(digits.checked_mul(10u128.checked_pow(shift as u32)?)?).ok()
+    } else {
+        let Some(div) = 10u128.checked_pow(shift.unsigned_abs()) else {
+            return Some(0);
+        };
+        u64::try_from((digits + div / 2) / div).ok()
     }
 }
 
@@ -597,7 +625,7 @@ pub fn usage_event(usage: &Value, price: &Price) -> EventKind {
         + cost(c_image, price.image_cached)
         + cost(o_text, price.text_out)
         + audio_out_micro_usd;
-    EventKind::Usage {
+    EventKind::RealtimeUsage {
         input_text_tokens: text,
         input_audio_tokens: audio,
         input_image_tokens: image,
@@ -733,7 +761,7 @@ pub fn summarize(events: &[BenchEvent]) -> Summary {
                 }
                 EventKind::ResponseCancelled {} => s.cancelled += 1,
                 EventKind::Observed {} => s.frames += 1,
-                EventKind::Usage {
+                EventKind::RealtimeUsage {
                     micro_usd,
                     audio_out_micro_usd,
                     output_audio_tokens,
@@ -1110,6 +1138,29 @@ mod tests {
     }
 
     #[test]
+    fn session_cost_parses_without_floats_and_missing_cost_falls_back() {
+        let cost = |v: Value| {
+            let mut trial = Trial::new("c".into(), 0, &CASES[0], &MODELS[0]);
+            feed(&mut trial, &[(1, v)]);
+            trial.reported_micro_usd
+        };
+        let with =
+            json!({"type": "openrouter.session.cost", "cost_dollars": 0.005525, "duration_ms": 9});
+        assert_eq!(cost(with), Some(5525));
+        let without = json!({"type": "openrouter.session.cost", "duration_ms": 9});
+        assert_eq!(cost(without), None);
+    }
+
+    #[test]
+    fn usd_to_micros_handles_decimals_exponents_and_rounding() {
+        assert_eq!(usd_to_micros("0.005525"), Some(5525));
+        assert_eq!(usd_to_micros("12"), Some(12_000_000));
+        assert_eq!(usd_to_micros("2.5e-6"), Some(3));
+        assert_eq!(usd_to_micros("1e-9"), Some(0));
+        assert_eq!(usd_to_micros("abc"), None);
+    }
+
+    #[test]
     fn recorded_gemini_session_scores_thousandths_and_takes_the_reported_cost() {
         // Session 0 of the 1 fps run. The cost line was rebuilt from that run's trace because the
         // raw log did not yet cover events read after close.
@@ -1131,7 +1182,7 @@ mod tests {
             !trial
                 .events
                 .iter()
-                .any(|e| matches!(e.event, EventKind::Usage { .. }))
+                .any(|e| matches!(e.event, EventKind::RealtimeUsage { .. }))
         );
         let (rec, tool) = (
             s.recognition.unwrap().median_ns,
@@ -1249,7 +1300,7 @@ mod tests {
     #[test]
     fn audio_output_tokens_are_priced_separately() {
         let usage = json!({"output_token_details": {"text_tokens": 0, "audio_tokens": 1000}});
-        let EventKind::Usage {
+        let EventKind::RealtimeUsage {
             micro_usd,
             audio_out_micro_usd,
             ..

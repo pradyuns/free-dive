@@ -15,7 +15,7 @@
 {"run_id":"openai_gpt-realtime-2.1-click-0","seed":0,"task":"click","step":0,"attempt":0,"frame_id":7,"t_ns":7171759083,"event":{"type":"tool_validated","action":"click"}}
 {"run_id":"openai_gpt-realtime-2.1-click-0","seed":0,"task":"click","step":0,"attempt":0,"frame_id":7,"t_ns":7171759084,"event":{"type":"dispatched"}}
 {"run_id":"openai_gpt-realtime-2.1-click-0","seed":0,"task":"click","step":0,"attempt":0,"frame_id":1,"t_ns":7171759085,"event":{"type":"effect_observed"}}
-{"run_id":"openai_gpt-realtime-2.1-click-0","seed":0,"task":"click","step":0,"attempt":0,"frame_id":null,"t_ns":7179931875,"event":{"type":"usage","input_text_tokens":2984,"input_audio_tokens":18,"input_image_tokens":1938,"cached_input_tokens":0,"output_text_tokens":65,"output_audio_tokens":0,"micro_usd":23762,"audio_out_micro_usd":0}}
+{"run_id":"openai_gpt-realtime-2.1-click-0","seed":0,"task":"click","step":0,"attempt":0,"frame_id":null,"t_ns":7179931875,"event":{"type":"realtime_usage","input_text_tokens":2984,"input_audio_tokens":18,"input_image_tokens":1938,"cached_input_tokens":0,"output_text_tokens":65,"output_audio_tokens":0,"micro_usd":23762,"audio_out_micro_usd":0}}
 {"run_id":"openai_gpt-realtime-2.1-click-0","seed":0,"task":"click","step":0,"attempt":0,"frame_id":null,"t_ns":7180021292,"event":{"type":"session_cost","micro_usd":23762,"duration_ms":3251}}
 {"run_id":"openai_gpt-realtime-2.1-click-100","seed":100,"task":"click","step":0,"attempt":0,"frame_id":null,"t_ns":3117510709,"event":{"type":"session_ready"}}
 {"run_id":"openai_gpt-realtime-2.1-click-100","seed":100,"task":"click","step":0,"attempt":0,"frame_id":1,"t_ns":3119727334,"event":{"type":"observed"}}
@@ -37,7 +37,7 @@
 {"run_id":"openai_gpt-realtime-2.1-click-100","seed":100,"task":"click","step":0,"attempt":0,"frame_id":6,"t_ns":6769706959,"event":{"type":"tool_validated","action":"click"}}
 {"run_id":"openai_gpt-realtime-2.1-click-100","seed":100,"task":"click","step":0,"attempt":0,"frame_id":6,"t_ns":6769706960,"event":{"type":"dispatched"}}
 {"run_id":"openai_gpt-realtime-2.1-click-100","seed":100,"task":"click","step":0,"attempt":0,"frame_id":1,"t_ns":6769706961,"event":{"type":"effect_observed"}}
-{"run_id":"openai_gpt-realtime-2.1-click-100","seed":100,"task":"click","step":0,"attempt":0,"frame_id":null,"t_ns":6770083959,"event":{"type":"usage","input_text_tokens":2954,"input_audio_tokens":16,"input_image_tokens":1615,"cached_input_tokens":0,"output_text_tokens":148,"output_audio_tokens":0,"micro_usd":23955,"audio_out_micro_usd":0}}
+{"run_id":"openai_gpt-realtime-2.1-click-100","seed":100,"task":"click","step":0,"attempt":0,"frame_id":null,"t_ns":6770083959,"event":{"type":"realtime_usage","input_text_tokens":2954,"input_audio_tokens":16,"input_image_tokens":1615,"cached_input_tokens":0,"output_text_tokens":148,"output_audio_tokens":0,"micro_usd":23955,"audio_out_micro_usd":0}}
 {"run_id":"openai_gpt-realtime-2.1-click-100","seed":100,"task":"click","step":0,"attempt":0,"frame_id":null,"t_ns":6770161042,"event":{"type":"session_cost","micro_usd":23955,"duration_ms":4081}}
 {"run_id":"openai_gpt-realtime-2.1-click-200","seed":200,"task":"click","step":0,"attempt":0,"frame_id":null,"t_ns":4715750208,"event":{"type":"session_ready"}}
 {"run_id":"openai_gpt-realtime-2.1-click-200","seed":200,"task":"click","step":0,"attempt":0,"frame_id":1,"t_ns":4719388166,"event":{"type":"observed"}}
@@ -57,7 +57,7 @@
 {"run_id":"openai_gpt-realtime-2.1-click-200","seed":200,"task":"click","step":0,"attempt":0,"frame_id":6,"t_ns":7917485208,"event":{"type":"tool_validated","action":"click"}}
 {"run_id":"openai_gpt-realtime-2.1-click-200","seed":200,"task":"click","step":0,"attempt":0,"frame_id":6,"t_ns":7917485209,"event":{"type":"dispatched"}}
 {"run_id":"openai_gpt-realtime-2.1-click-200","seed":200,"task":"click","step":0,"attempt":0,"frame_id":1,"t_ns":7917485210,"event":{"type":"effect_observed"}}
-{"run_id":"openai_gpt-realtime-2.1-click-200","seed":200,"task":"click","step":0,"attempt":0,"frame_id":null,"t_ns":7921182250,"event":{"type":"usage","input_text_tokens":2984,"input_audio_tokens":17,"input_image_tokens":1938,"cached_input_tokens":3496,"output_text_tokens":130,"output_audio_tokens":0,"micro_usd":12150,"audio_out_micro_usd":0}}
+{"run_id":"openai_gpt-realtime-2.1-click-200","seed":200,"task":"click","step":0,"attempt":0,"frame_id":null,"t_ns":7921182250,"event":{"type":"realtime_usage","input_text_tokens":2984,"input_audio_tokens":17,"input_image_tokens":1938,"cached_input_tokens":3496,"output_text_tokens":130,"output_audio_tokens":0,"micro_usd":12150,"audio_out_micro_usd":0}}
 {"run_id":"openai_gpt-realtime-2.1-click-200","seed":200,"task":"click","step":0,"attempt":0,"frame_id":null,"t_ns":7921208750,"event":{"type":"session_cost","micro_usd":12150,"duration_ms":3622}}
 {"run_id":"openai_gpt-realtime-2.1-click-300","seed":300,"task":"click","step":0,"attempt":0,"frame_id":null,"t_ns":3095397500,"event":{"type":"session_ready"}}
 {"run_id":"openai_gpt-realtime-2.1-click-300","seed":300,"task":"click","step":0,"attempt":0,"frame_id":1,"t_ns":3097169791,"event":{"type":"observed"}}
@@ -77,7 +77,7 @@
 {"run_id":"openai_gpt-realtime-2.1-click-300","seed":300,"task":"click","step":0,"attempt":0,"frame_id":12,"t_ns":6341014166,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-click-300","seed":300,"task":"click","step":0,"attempt":0,"frame_id":7,"t_ns":6600578375,"event":{"type":"tool_validated","action":"click"}}
 {"run_id":"openai_gpt-realtime-2.1-click-300","seed":300,"task":"click","step":0,"attempt":0,"frame_id":7,"t_ns":6600578375,"event":{"type":"tool_rejected","reason":"wrong_target"}}
-{"run_id":"openai_gpt-realtime-2.1-click-300","seed":300,"task":"click","step":0,"attempt":0,"frame_id":null,"t_ns":6613038625,"event":{"type":"usage","input_text_tokens":3014,"input_audio_tokens":19,"input_image_tokens":2261,"cached_input_tokens":0,"output_text_tokens":117,"output_audio_tokens":0,"micro_usd":26777,"audio_out_micro_usd":0}}
+{"run_id":"openai_gpt-realtime-2.1-click-300","seed":300,"task":"click","step":0,"attempt":0,"frame_id":null,"t_ns":6613038625,"event":{"type":"realtime_usage","input_text_tokens":3014,"input_audio_tokens":19,"input_image_tokens":2261,"cached_input_tokens":0,"output_text_tokens":117,"output_audio_tokens":0,"micro_usd":26777,"audio_out_micro_usd":0}}
 {"run_id":"openai_gpt-realtime-2.1-click-300","seed":300,"task":"click","step":0,"attempt":0,"frame_id":null,"t_ns":6613104916,"event":{"type":"session_cost","micro_usd":26777,"duration_ms":4010}}
 {"run_id":"openai_gpt-realtime-2.1-click-400","seed":400,"task":"click","step":0,"attempt":0,"frame_id":null,"t_ns":3781923209,"event":{"type":"session_ready"}}
 {"run_id":"openai_gpt-realtime-2.1-click-400","seed":400,"task":"click","step":0,"attempt":0,"frame_id":1,"t_ns":3785230417,"event":{"type":"observed"}}
@@ -97,7 +97,7 @@
 {"run_id":"openai_gpt-realtime-2.1-click-400","seed":400,"task":"click","step":0,"attempt":0,"frame_id":7,"t_ns":6972754167,"event":{"type":"tool_validated","action":"click"}}
 {"run_id":"openai_gpt-realtime-2.1-click-400","seed":400,"task":"click","step":0,"attempt":0,"frame_id":7,"t_ns":6972754168,"event":{"type":"dispatched"}}
 {"run_id":"openai_gpt-realtime-2.1-click-400","seed":400,"task":"click","step":0,"attempt":0,"frame_id":1,"t_ns":6972754169,"event":{"type":"effect_observed"}}
-{"run_id":"openai_gpt-realtime-2.1-click-400","seed":400,"task":"click","step":0,"attempt":0,"frame_id":null,"t_ns":6977266750,"event":{"type":"usage","input_text_tokens":2984,"input_audio_tokens":18,"input_image_tokens":1938,"cached_input_tokens":3496,"output_text_tokens":112,"output_audio_tokens":0,"micro_usd":11750,"audio_out_micro_usd":0}}
+{"run_id":"openai_gpt-realtime-2.1-click-400","seed":400,"task":"click","step":0,"attempt":0,"frame_id":null,"t_ns":6977266750,"event":{"type":"realtime_usage","input_text_tokens":2984,"input_audio_tokens":18,"input_image_tokens":1938,"cached_input_tokens":3496,"output_text_tokens":112,"output_audio_tokens":0,"micro_usd":11750,"audio_out_micro_usd":0}}
 {"run_id":"openai_gpt-realtime-2.1-click-400","seed":400,"task":"click","step":0,"attempt":0,"frame_id":null,"t_ns":6977303875,"event":{"type":"session_cost","micro_usd":11750,"duration_ms":3696}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-500","seed":500,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":4234784042,"event":{"type":"session_ready"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-500","seed":500,"task":"interrupt","step":0,"attempt":0,"frame_id":1,"t_ns":4237550292,"event":{"type":"observed"}}
@@ -108,7 +108,7 @@
 {"run_id":"openai_gpt-realtime-2.1-interrupt-500","seed":500,"task":"interrupt","step":0,"attempt":0,"frame_id":6,"t_ns":5576285042,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-500","seed":500,"task":"interrupt","step":0,"attempt":0,"frame_id":7,"t_ns":5911674834,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-500","seed":500,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":6146480625,"event":{"type":"response_cancelled"}}
-{"run_id":"openai_gpt-realtime-2.1-interrupt-500","seed":500,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":6146480625,"event":{"type":"usage","input_text_tokens":0,"input_audio_tokens":0,"input_image_tokens":0,"cached_input_tokens":0,"output_text_tokens":0,"output_audio_tokens":0,"micro_usd":0,"audio_out_micro_usd":0}}
+{"run_id":"openai_gpt-realtime-2.1-interrupt-500","seed":500,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":6146480625,"event":{"type":"realtime_usage","input_text_tokens":0,"input_audio_tokens":0,"input_image_tokens":0,"cached_input_tokens":0,"output_text_tokens":0,"output_audio_tokens":0,"micro_usd":0,"audio_out_micro_usd":0}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-500","seed":500,"task":"interrupt","step":0,"attempt":0,"frame_id":8,"t_ns":6244520000,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-500","seed":500,"task":"interrupt","step":0,"attempt":0,"frame_id":9,"t_ns":6577488250,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-500","seed":500,"task":"interrupt","step":0,"attempt":0,"frame_id":10,"t_ns":6910415709,"event":{"type":"observed"}}
@@ -128,7 +128,7 @@
 {"run_id":"openai_gpt-realtime-2.1-interrupt-500","seed":500,"task":"interrupt","step":0,"attempt":0,"frame_id":14,"t_ns":10463159834,"event":{"type":"tool_validated","action":"click"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-500","seed":500,"task":"interrupt","step":0,"attempt":0,"frame_id":14,"t_ns":10463159835,"event":{"type":"dispatched"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-500","seed":500,"task":"interrupt","step":0,"attempt":0,"frame_id":1,"t_ns":10463159836,"event":{"type":"effect_observed"}}
-{"run_id":"openai_gpt-realtime-2.1-interrupt-500","seed":500,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":10466941167,"event":{"type":"usage","input_text_tokens":3232,"input_audio_tokens":46,"input_image_tokens":4522,"cached_input_tokens":3496,"output_text_tokens":137,"output_audio_tokens":0,"micro_usd":27158,"audio_out_micro_usd":0}}
+{"run_id":"openai_gpt-realtime-2.1-interrupt-500","seed":500,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":10466941167,"event":{"type":"realtime_usage","input_text_tokens":3232,"input_audio_tokens":46,"input_image_tokens":4522,"cached_input_tokens":3496,"output_text_tokens":137,"output_audio_tokens":0,"micro_usd":27158,"audio_out_micro_usd":0}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-500","seed":500,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":10467018750,"event":{"type":"session_cost","micro_usd":27158,"duration_ms":6610}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-600","seed":600,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":4066196959,"event":{"type":"session_ready"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-600","seed":600,"task":"interrupt","step":0,"attempt":0,"frame_id":1,"t_ns":4069464834,"event":{"type":"observed"}}
@@ -138,7 +138,7 @@
 {"run_id":"openai_gpt-realtime-2.1-interrupt-600","seed":600,"task":"interrupt","step":0,"attempt":0,"frame_id":5,"t_ns":5075009417,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-600","seed":600,"task":"interrupt","step":0,"attempt":0,"frame_id":6,"t_ns":5409291792,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-600","seed":600,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":5712584000,"event":{"type":"response_cancelled"}}
-{"run_id":"openai_gpt-realtime-2.1-interrupt-600","seed":600,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":5712584000,"event":{"type":"usage","input_text_tokens":0,"input_audio_tokens":0,"input_image_tokens":0,"cached_input_tokens":0,"output_text_tokens":0,"output_audio_tokens":0,"micro_usd":0,"audio_out_micro_usd":0}}
+{"run_id":"openai_gpt-realtime-2.1-interrupt-600","seed":600,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":5712584000,"event":{"type":"realtime_usage","input_text_tokens":0,"input_audio_tokens":0,"input_image_tokens":0,"cached_input_tokens":0,"output_text_tokens":0,"output_audio_tokens":0,"micro_usd":0,"audio_out_micro_usd":0}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-600","seed":600,"task":"interrupt","step":0,"attempt":0,"frame_id":7,"t_ns":5741312500,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-600","seed":600,"task":"interrupt","step":0,"attempt":0,"frame_id":8,"t_ns":6074819167,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-600","seed":600,"task":"interrupt","step":0,"attempt":0,"frame_id":9,"t_ns":6407710834,"event":{"type":"observed"}}
@@ -158,7 +158,7 @@
 {"run_id":"openai_gpt-realtime-2.1-interrupt-600","seed":600,"task":"interrupt","step":0,"attempt":0,"frame_id":14,"t_ns":10034011209,"event":{"type":"tool_validated","action":"click"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-600","seed":600,"task":"interrupt","step":0,"attempt":0,"frame_id":14,"t_ns":10034011210,"event":{"type":"dispatched"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-600","seed":600,"task":"interrupt","step":0,"attempt":0,"frame_id":1,"t_ns":10034011211,"event":{"type":"effect_observed"}}
-{"run_id":"openai_gpt-realtime-2.1-interrupt-600","seed":600,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":10048729750,"event":{"type":"usage","input_text_tokens":3202,"input_audio_tokens":44,"input_image_tokens":4199,"cached_input_tokens":3496,"output_text_tokens":117,"output_audio_tokens":0,"micro_usd":24879,"audio_out_micro_usd":0}}
+{"run_id":"openai_gpt-realtime-2.1-interrupt-600","seed":600,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":10048729750,"event":{"type":"realtime_usage","input_text_tokens":3202,"input_audio_tokens":44,"input_image_tokens":4199,"cached_input_tokens":3496,"output_text_tokens":117,"output_audio_tokens":0,"micro_usd":24879,"audio_out_micro_usd":0}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-600","seed":600,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":10048769709,"event":{"type":"session_cost","micro_usd":24879,"duration_ms":6351}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-700","seed":700,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":3475905000,"event":{"type":"session_ready"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-700","seed":700,"task":"interrupt","step":0,"attempt":0,"frame_id":1,"t_ns":3478616292,"event":{"type":"observed"}}
@@ -169,7 +169,7 @@
 {"run_id":"openai_gpt-realtime-2.1-interrupt-700","seed":700,"task":"interrupt","step":0,"attempt":0,"frame_id":6,"t_ns":4785747417,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-700","seed":700,"task":"interrupt","step":0,"attempt":0,"frame_id":7,"t_ns":5117470667,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-700","seed":700,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":5144932083,"event":{"type":"response_cancelled"}}
-{"run_id":"openai_gpt-realtime-2.1-interrupt-700","seed":700,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":5144932083,"event":{"type":"usage","input_text_tokens":0,"input_audio_tokens":0,"input_image_tokens":0,"cached_input_tokens":0,"output_text_tokens":0,"output_audio_tokens":0,"micro_usd":0,"audio_out_micro_usd":0}}
+{"run_id":"openai_gpt-realtime-2.1-interrupt-700","seed":700,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":5144932083,"event":{"type":"realtime_usage","input_text_tokens":0,"input_audio_tokens":0,"input_image_tokens":0,"cached_input_tokens":0,"output_text_tokens":0,"output_audio_tokens":0,"micro_usd":0,"audio_out_micro_usd":0}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-700","seed":700,"task":"interrupt","step":0,"attempt":0,"frame_id":8,"t_ns":5451858875,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-700","seed":700,"task":"interrupt","step":0,"attempt":0,"frame_id":9,"t_ns":5782168167,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-700","seed":700,"task":"interrupt","step":0,"attempt":0,"frame_id":10,"t_ns":6116764125,"event":{"type":"observed"}}
@@ -188,7 +188,7 @@
 {"run_id":"openai_gpt-realtime-2.1-interrupt-700","seed":700,"task":"interrupt","step":0,"attempt":0,"frame_id":14,"t_ns":9357362167,"event":{"type":"tool_validated","action":"click"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-700","seed":700,"task":"interrupt","step":0,"attempt":0,"frame_id":14,"t_ns":9357362168,"event":{"type":"dispatched"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-700","seed":700,"task":"interrupt","step":0,"attempt":0,"frame_id":1,"t_ns":9357362169,"event":{"type":"effect_observed"}}
-{"run_id":"openai_gpt-realtime-2.1-interrupt-700","seed":700,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":9365258625,"event":{"type":"usage","input_text_tokens":3202,"input_audio_tokens":44,"input_image_tokens":4199,"cached_input_tokens":4848,"output_text_tokens":110,"output_audio_tokens":0,"micro_usd":18685,"audio_out_micro_usd":0}}
+{"run_id":"openai_gpt-realtime-2.1-interrupt-700","seed":700,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":9365258625,"event":{"type":"realtime_usage","input_text_tokens":3202,"input_audio_tokens":44,"input_image_tokens":4199,"cached_input_tokens":4848,"output_text_tokens":110,"output_audio_tokens":0,"micro_usd":18685,"audio_out_micro_usd":0}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-700","seed":700,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":9365305958,"event":{"type":"session_cost","micro_usd":18685,"duration_ms":6360}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-800","seed":800,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":3629426834,"event":{"type":"session_ready"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-800","seed":800,"task":"interrupt","step":0,"attempt":0,"frame_id":1,"t_ns":3632356625,"event":{"type":"observed"}}
@@ -200,7 +200,7 @@
 {"run_id":"openai_gpt-realtime-2.1-interrupt-800","seed":800,"task":"interrupt","step":0,"attempt":0,"frame_id":7,"t_ns":5148944000,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-800","seed":800,"task":"interrupt","step":0,"attempt":0,"frame_id":8,"t_ns":5483313917,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-800","seed":800,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":5533236500,"event":{"type":"response_cancelled"}}
-{"run_id":"openai_gpt-realtime-2.1-interrupt-800","seed":800,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":5533236500,"event":{"type":"usage","input_text_tokens":0,"input_audio_tokens":0,"input_image_tokens":0,"cached_input_tokens":0,"output_text_tokens":0,"output_audio_tokens":0,"micro_usd":0,"audio_out_micro_usd":0}}
+{"run_id":"openai_gpt-realtime-2.1-interrupt-800","seed":800,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":5533236500,"event":{"type":"realtime_usage","input_text_tokens":0,"input_audio_tokens":0,"input_image_tokens":0,"cached_input_tokens":0,"output_text_tokens":0,"output_audio_tokens":0,"micro_usd":0,"audio_out_micro_usd":0}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-800","seed":800,"task":"interrupt","step":0,"attempt":0,"frame_id":9,"t_ns":5814686709,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-800","seed":800,"task":"interrupt","step":0,"attempt":0,"frame_id":10,"t_ns":6147862292,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-800","seed":800,"task":"interrupt","step":0,"attempt":0,"frame_id":11,"t_ns":6480146125,"event":{"type":"observed"}}
@@ -222,7 +222,7 @@
 {"run_id":"openai_gpt-realtime-2.1-interrupt-800","seed":800,"task":"interrupt","step":0,"attempt":0,"frame_id":14,"t_ns":10529995084,"event":{"type":"tool_validated","action":"click"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-800","seed":800,"task":"interrupt","step":0,"attempt":0,"frame_id":14,"t_ns":10529995085,"event":{"type":"dispatched"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-800","seed":800,"task":"interrupt","step":0,"attempt":0,"frame_id":1,"t_ns":10529995086,"event":{"type":"effect_observed"}}
-{"run_id":"openai_gpt-realtime-2.1-interrupt-800","seed":800,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":10536959084,"event":{"type":"usage","input_text_tokens":3202,"input_audio_tokens":42,"input_image_tokens":4199,"cached_input_tokens":3496,"output_text_tokens":144,"output_audio_tokens":0,"micro_usd":25463,"audio_out_micro_usd":0}}
+{"run_id":"openai_gpt-realtime-2.1-interrupt-800","seed":800,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":10536959084,"event":{"type":"realtime_usage","input_text_tokens":3202,"input_audio_tokens":42,"input_image_tokens":4199,"cached_input_tokens":3496,"output_text_tokens":144,"output_audio_tokens":0,"micro_usd":25463,"audio_out_micro_usd":0}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-800","seed":800,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":10537041875,"event":{"type":"session_cost","micro_usd":25463,"duration_ms":7429}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-900","seed":900,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":2753832375,"event":{"type":"session_ready"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-900","seed":900,"task":"interrupt","step":0,"attempt":0,"frame_id":1,"t_ns":2756927875,"event":{"type":"observed"}}
@@ -232,7 +232,7 @@
 {"run_id":"openai_gpt-realtime-2.1-interrupt-900","seed":900,"task":"interrupt","step":0,"attempt":0,"frame_id":5,"t_ns":3726203958,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-900","seed":900,"task":"interrupt","step":0,"attempt":0,"frame_id":6,"t_ns":4059009958,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-900","seed":900,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":4292868333,"event":{"type":"response_cancelled"}}
-{"run_id":"openai_gpt-realtime-2.1-interrupt-900","seed":900,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":4292868333,"event":{"type":"usage","input_text_tokens":0,"input_audio_tokens":0,"input_image_tokens":0,"cached_input_tokens":0,"output_text_tokens":0,"output_audio_tokens":0,"micro_usd":0,"audio_out_micro_usd":0}}
+{"run_id":"openai_gpt-realtime-2.1-interrupt-900","seed":900,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":4292868333,"event":{"type":"realtime_usage","input_text_tokens":0,"input_audio_tokens":0,"input_image_tokens":0,"cached_input_tokens":0,"output_text_tokens":0,"output_audio_tokens":0,"micro_usd":0,"audio_out_micro_usd":0}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-900","seed":900,"task":"interrupt","step":0,"attempt":0,"frame_id":7,"t_ns":4392575958,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-900","seed":900,"task":"interrupt","step":0,"attempt":0,"frame_id":8,"t_ns":4726066458,"event":{"type":"observed"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-900","seed":900,"task":"interrupt","step":0,"attempt":0,"frame_id":9,"t_ns":5060071542,"event":{"type":"observed"}}
@@ -255,5 +255,5 @@
 {"run_id":"openai_gpt-realtime-2.1-interrupt-900","seed":900,"task":"interrupt","step":0,"attempt":0,"frame_id":14,"t_ns":9425273000,"event":{"type":"tool_validated","action":"click"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-900","seed":900,"task":"interrupt","step":0,"attempt":0,"frame_id":14,"t_ns":9425273001,"event":{"type":"dispatched"}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-900","seed":900,"task":"interrupt","step":0,"attempt":0,"frame_id":1,"t_ns":9425273002,"event":{"type":"effect_observed"}}
-{"run_id":"openai_gpt-realtime-2.1-interrupt-900","seed":900,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":9425733292,"event":{"type":"usage","input_text_tokens":3202,"input_audio_tokens":43,"input_image_tokens":4199,"cached_input_tokens":3496,"output_text_tokens":164,"output_audio_tokens":0,"micro_usd":25975,"audio_out_micro_usd":0}}
+{"run_id":"openai_gpt-realtime-2.1-interrupt-900","seed":900,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":9425733292,"event":{"type":"realtime_usage","input_text_tokens":3202,"input_audio_tokens":43,"input_image_tokens":4199,"cached_input_tokens":3496,"output_text_tokens":164,"output_audio_tokens":0,"micro_usd":25975,"audio_out_micro_usd":0}}
 {"run_id":"openai_gpt-realtime-2.1-interrupt-900","seed":900,"task":"interrupt","step":0,"attempt":0,"frame_id":null,"t_ns":9425858667,"event":{"type":"session_cost","micro_usd":25975,"duration_ms":7105}}

@@ -37,7 +37,7 @@ Unknown fields are rejected, both at the top level and inside `event`.
 | `recognized` | | Provider detected the end of speech. |
 | `tool_rejected` | `reason` | Complete tool call that was not dispatched. `reason` is `invalid`, `wrong_target`, `mille_hit` (misses in logical points but hits when read as thousandths of the screen), `superseded` (newer speech started while the response was open) or `before_correction` (call for a command the person then corrected). |
 | `response_cancelled` | | Provider cancelled a response, for example on barge-in. |
-| `usage` | `input_text_tokens`, `input_audio_tokens`, `input_image_tokens`, `cached_input_tokens`, `output_text_tokens`, `output_audio_tokens`, `micro_usd`, `audio_out_micro_usd` (all u64) | Provider-reported tokens for one response, priced in integer micro-USD. |
+| `realtime_usage` | `input_text_tokens`, `input_audio_tokens`, `input_image_tokens`, `cached_input_tokens`, `output_text_tokens`, `output_audio_tokens`, `micro_usd`, `audio_out_micro_usd` (all u64) | Provider-reported tokens for one response, priced in integer micro-USD. |
 | `session_cost` | `micro_usd`, `duration_ms` (u64) | Cumulative session cost reported by OpenRouter, sent after a response or at close. The last one is the session total. |
 | `audio_discarded` | `ms` (u64) | Response audio received and dropped unplayed. |
 

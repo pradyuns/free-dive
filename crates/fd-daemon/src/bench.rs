@@ -61,8 +61,8 @@ pub enum EventKind {
     },
     /// Provider cancelled a response, for example on barge-in.
     ResponseCancelled {},
-    /// Provider-reported token usage for one response, priced in integer micro-USD.
-    Usage {
+    /// Provider-reported token usage for one realtime response, priced in integer micro-USD.
+    RealtimeUsage {
         input_text_tokens: u64,
         input_audio_tokens: u64,
         input_image_tokens: u64,
