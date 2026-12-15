@@ -1,6 +1,8 @@
-import CoreGraphics
 import Foundation
+import CoreGraphics
 import FreeDiveMacCore
+
+try await checkCapturePolicy()
 
 let transform = MacCoordinateTransform(primaryDisplayHeight: 982.0)
 
