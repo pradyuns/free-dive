@@ -50,7 +50,7 @@ final class Loopback {
                     self?.retire(connection)
                 }
                 self.connections[ObjectIdentifier(connection)] = (connection, timer)
-                connection.stateUpdateHandler = { [weak self, weak connection] state in
+                connection.stateUpdateHandler = { [weak self, weak connection = connection] state in
                     switch state {
                     case .cancelled, .failed:
                         Task { @MainActor in
