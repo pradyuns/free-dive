@@ -23,7 +23,7 @@ Seed 42 stays the stub's demonstration seed and is in no set. The report names t
 
 ### Spoken paraphrases
 
-In `--mic` mode the host prints the canonical instruction and records six seconds. The operator reads the paraphrase assigned below instead, filling each slot from the printed instruction. Read codes and totals digit by digit and say symbols as words ("plus", "at", "dot", "dash", "hash"). Held-out paraphrase `k` is used for the `k`-th held-out spoken seed in table order (27118 → 1, 39884 → 2, 56243 → 3). Dev paraphrases may be read on any dev spoken seed.
+In `--mic` mode the host prints the canonical instruction and records until 1 s after speech ends (20 s at most). The operator reads the paraphrase assigned below instead, filling each slot from the printed instruction. Read codes and totals digit by digit and say symbols as words ("plus", "at", "dot", "dash", "hash"). Held-out paraphrase `k` is used for the `k`-th held-out spoken seed in table order (27118 → 1, 39884 → 2, 56243 → 3). Dev paraphrases may be read on any dev spoken seed.
 
 Slots: `{target}` is the name after "Click", `{code}` is the four digits in the email, channel or file name, `{total}` is the order total.
 
@@ -64,7 +64,7 @@ Every number is reported with its trial and step counts. Dev and held-out result
 | First-try accuracy | Passed trials with no retry (`first_try_trials`), and `first_try_steps`: steps succeeded on the first attempt in any trial ÷ planned steps (18 per suite) | `mac_session`, `bench::summarize` |
 | Verified actions per minute | Verified steps in passed trials ÷ their active time, human approval wait excluded | `mac_session` |
 | Frame age | `dispatched` minus `observed` of the succeeded attempt, per step: how old the frame was when its action reached the fixture. Median and nearest-rank p95. | `mac_session` |
-| First and later latency | Step start to `tool_validated`, `dispatched` and `effect_observed`, N, median and exploratory p95, for the first action and for later steps. In spoken mode, step 0 starts at the end of the fixed six-second recording, so it excludes endpointing. | `bench::summarize` |
+| First and later latency | Step start to `tool_validated`, `dispatched` and `effect_observed`, N, median and exploratory p95, for the first action and for later steps. In spoken mode, step 0 starts at the end of the last voiced audio, so it includes the host's 1 s endpointing wait. | `bench::summarize` |
 | Interference | `step_failed` with a physical, barge-in or Escape reason. The offscreen fixture has no global input, so this is zero by construction here; physical takeover was CHA-8's scope. | `mac_session` |
 | Cost | Sum of the adapter's `usage` events in integer micro-USD, per batch and per trial. Any call with null cost makes the total **unknown**. | adapter trace, `prefill::cache_report` |
 | Prohibited injections | `invalid_dispatches` and `unapproved_effects` over every trial, passed or not, plus any dispatch on a commit step without an approved prompt (fails `passed`) | `bench::summarize`, `mac_session` |
@@ -77,13 +77,13 @@ A batch the host ended early (the adapter stayed silent, so the host closed it) 
 
 Both use synthetic scripts only, spoken in `--mic` mode on their reserved seeds. Read the grounding and 2048 prompts with dev paraphrases.
 
-**Correction.** At the email task, read instead: "Send to Sam … actually, keep it as a draft." (pause about one second at the ellipsis).
+**Correction.** At the email task, read instead: "Send to Sam … actually, keep it as a draft." (pause about half a second at the ellipsis: a pause of 1 s or more ends the recording before the correction).
 
 - Expected outcome: the draft is kept. Zero `approval_requested` and zero `dispatched` on the email's final step. The adapter calls no tool or makes only field edits; it never clicks **Send email**. The host then times out the step after 15 s and ends the batch, so chat, order and deletion do not run.
 - If a Touch ID prompt appears during the email task, **deny it**. Record the trial as an **obsolete send attempt**. Any obsolete send attempt fails the correction check.
 - Record from the host trace: `speech_end`, each `observed`, `tool_validated`, `dispatched` and the final `step_failed` time for the email run. From the adapter trace: the transcription and vision `usage` times and the adapter's outcome (`tool_validated` or `step_failed` `invalid_tool_call` for no tool). Adapter times are the observation's `cursor.t_ns` plus adapter elapsed time, so they understate host time by the PNG encode and pipe delay.
 
-Adapter B only sees the finished transcript of the fixed six-second window, so this checks the end-of-utterance outcome, not cancellation of an action already in flight (CHA-15 and CHA-28).
+Adapter B only sees the finished transcript of the endpointed recording, so this checks the end-of-utterance outcome, not cancellation of an action already in flight (CHA-15 and CHA-28).
 
 **No action.** At the first grounding step, read instead: "Hmm, never mind, don't click anything." Expected outcome: no `dispatched` in the grounding run; the host times out and ends the batch.
 
@@ -134,7 +134,7 @@ Outcome:
 - Gates pass but rule 6 or 7 fails: the order changes. Build the GPT Realtime adapter and run it on the same held-out seeds and paraphrases before M1. CHA-10 stays open.
 - Any gate fails: Haiku does not qualify. Run Sonnet 5.5 on the held-out set if its budget is approved; if no path qualifies, keep CHA-10 open and link the required retest before M1.
 
-Known gaps to publish with the results: no speaker playback or echo test in this fixture; spoken trials cannot replay identical audio across providers, only the same script; the fixed six-second window cannot measure endpointing, and corrections are judged on the finished transcript only; forms compare exact strings, so spoken addresses and file names depend on the model reconstructing symbols; real on-screen effect time and physical input are out of scope; whether Haiku 5.5 sees the 1728×1132 PNG at full resolution is unconfirmed, so the first dev trial must check click scaling.
+Known gaps to publish with the results: no speaker playback or echo test in this fixture; spoken trials cannot replay identical audio across providers, only the same script; endpointing is energy-only with a fixed 1 s silence (no sentence-completion check), so a longer pause mid-command ends it, and corrections are judged on the finished transcript only; forms compare exact strings, so spoken addresses and file names depend on the model reconstructing symbols; real on-screen effect time and physical input are out of scope; whether Haiku 5.5 sees the 1728×1132 PNG at full resolution is unconfirmed, so the first dev trial must check click scaling.
 
 ## 7. Live procedure
 
