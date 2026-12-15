@@ -6,7 +6,8 @@
 //! - Tag each model event with the `TurnId` of the request that produced it, and
 //!   key each burst by the provider's tool-call id.
 //! - Call `cancel` on Escape, "stop", pause, yield, speech onset, panel closure or
-//!   timeout. Resume by beginning a new task.
+//!   timeout. Resume in the same window by beginning a new task. Cancellation
+//!   cannot retract a frame already handed to the model.
 //! - Call `privacy_changed` with a larger policy generation whenever window, tab or
 //!   field sensitivity changes, and stamp frames with it. Frame ids start at 1 and
 //!   increase. Verify capture provenance through submission. Packets carry no
@@ -81,7 +82,7 @@ pub enum SessionError {
 pub struct ScopedDriver<'a> {
     inner: &'a dyn OsDriver,
     scope: Mutex<Option<TaskScope>>,
-    // Outlives frame dequeue and task corrections until context is cancelled.
+    // The session keeps this pinned while the model may retain a frame.
     group: Mutex<Option<WindowGroup>>,
     prompt: Mutex<Option<String>>,
     ui_failed: AtomicBool,
@@ -244,6 +245,7 @@ enum Recovery {
 
 pub struct Session<'a> {
     recovery: Recovery,
+    model_may_have_frame: bool,
     driver: &'a ScopedDriver<'a>,
     executor: BurstExecutor<'a>,
     id: u64,
@@ -276,6 +278,7 @@ impl<'a> Session<'a> {
         Self {
             driver,
             recovery: Recovery::Ready,
+            model_may_have_frame: false,
             executor: BurstExecutor::new(driver, vad_barge_in),
             id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             last_seq: 0,
@@ -406,20 +409,23 @@ impl<'a> Session<'a> {
     /// the session is replaced. Cancellation preserves any recovery requirement.
     pub fn cancel(&mut self) -> Result<(), SessionError> {
         self.frame = None;
-        *self.driver.group.lock().unwrap() = None;
+        if !self.model_may_have_frame {
+            *self.driver.group.lock().unwrap() = None;
+        }
         self.end_task()
     }
 
     /// Cancel, then accept only frames from the new generation. A generation that
     /// does not exceed the current one still cancels, but returns `Stale`.
     pub fn privacy_changed(&mut self, policy_generation: u64) -> Result<(), SessionError> {
-        let cancelled = self.cancel();
-        let stale = policy_generation <= self.policy_generation;
-        self.policy_generation = self.policy_generation.max(policy_generation);
-        cancelled?;
-        if stale {
+        if policy_generation <= self.policy_generation {
+            self.cancel()?;
             return Err(SessionError::Stale);
         }
+        // The host resets the adapter before advancing the generation.
+        self.policy_generation = policy_generation;
+        self.model_may_have_frame = false;
+        self.cancel()?;
         if self.recovery != Recovery::Ready {
             self.recovery = Recovery::NeedsUpload;
         }
@@ -441,15 +447,25 @@ impl<'a> Session<'a> {
 
     /// Send the queued frame at most once. A failed upload is not retried, since
     /// the frame may be stale by the time the transport recovers. A stale
-    /// window cancels the turn and any approval before returning a stale error.
+    /// window cancels the turn and any approval. Failure to dismiss the panel
+    /// returns a capability error so the host knows to replace the session.
     pub fn upload_context(
         &mut self,
         model: &mut dyn ModelSession,
     ) -> Result<(), ModelSessionError> {
         match self.frame.take() {
             Some(frame) => {
-                self.observe_group()
-                    .map_err(|_| ModelSessionError::Stale("window context"))?;
+                self.observe_group().map_err(|_| {
+                    if self.driver.ui_failed.load(Ordering::Acquire) {
+                        ModelSessionError::Capability(
+                            "Confirmation dismissal failed; restart session".into(),
+                        )
+                    } else {
+                        ModelSessionError::Stale("window context")
+                    }
+                })?;
+                // A transport error does not guarantee the adapter discarded the frame.
+                self.model_may_have_frame = true;
                 model.push_frame(&frame)?;
                 self.recovery = Recovery::Ready;
                 Ok(())
@@ -489,6 +505,7 @@ impl Drop for Session<'_> {
     fn drop(&mut self) {
         // Drop cannot return the error. A failed dismissal still marks the driver
         // unusable, and hosts that need the error call `cancel` first.
+        self.model_may_have_frame = false;
         let _ = self.cancel();
     }
 }
@@ -997,6 +1014,8 @@ mod tests {
         let mut driver = ScopedDriver::new(&mock);
         let token = {
             let mut s = Session::new(&mut driver, &vad, 1);
+            s.submit_frame(frame(1, 1)).unwrap();
+            s.upload_context(&mut Model::default()).unwrap();
             let turn = s
                 .begin_task("send Sam the notes", TaskScope::MayCommit)
                 .unwrap();
@@ -1006,7 +1025,9 @@ mod tests {
         assert_eq!(dismissed(&mock), std::slice::from_ref(&token));
         let targets = [mock.hit_test(SEND).unwrap()];
         assert!(driver.action_effect(&click(SEND), &targets).is_err());
+        *mock.active_window_id.lock().unwrap() = 202;
         let mut s = Session::new(&mut driver, &vad, 1);
+        s.begin_task("new session", TaskScope::DraftOnly).unwrap();
         assert_eq!(
             s.resolve_confirmation(&token, true),
             Err(SessionError::Stale)
@@ -1430,6 +1451,114 @@ mod tests {
         assert!(s.begin_task("retry", TaskScope::DraftOnly).is_err());
         s.upload_context(&mut model).unwrap();
         assert!(model.frames.is_empty());
+    }
+
+    #[test]
+    fn cancellation_allows_same_window_retry_and_only_a_new_generation_releases_the_pin() {
+        session!(mock, driver, vad, s);
+        let mut model = Model::default();
+        s.submit_frame(frame(1, 1)).unwrap();
+        s.upload_context(&mut model).unwrap();
+        s.submit_frame(frame(2, 1)).unwrap();
+        s.cancel().unwrap();
+        s.upload_context(&mut model).unwrap();
+        assert_eq!(model.frames, [1]);
+        let turn = s.begin_task("compose", TaskScope::DraftOnly).unwrap();
+        s.on_model_event(turn, burst("retry", vec![click(COMPOSE)]))
+            .unwrap();
+        assert_eq!(injected(&mock), [click(COMPOSE)]);
+        assert_eq!(s.privacy_changed(1), Err(SessionError::Stale));
+        *mock.active_window_id.lock().unwrap() = 202;
+        assert_eq!(
+            s.submit_frame(frame(3, 1)),
+            Err(SessionError::Aborted(AbortReason::UnexpectedWindowChange))
+        );
+        s.privacy_changed(2).unwrap();
+        let mut fresh = Model::default();
+        s.submit_frame(frame(4, 2)).unwrap();
+        s.upload_context(&mut fresh).unwrap();
+        assert_eq!(fresh.frames, [4]);
+        s.begin_task("compose", TaskScope::DraftOnly).unwrap();
+    }
+
+    #[test]
+    fn failed_transport_may_have_delivered_a_frame() {
+        session!(mock, driver, vad, s);
+        let mut model = Model {
+            fail_next: true,
+            ..Model::default()
+        };
+        s.submit_frame(frame(1, 1)).unwrap();
+        assert!(s.upload_context(&mut model).is_err());
+        s.cancel().unwrap();
+        *mock.active_window_id.lock().unwrap() = 202;
+        assert!(s.begin_task("compose", TaskScope::DraftOnly).is_err());
+    }
+
+    #[test]
+    fn stale_upload_reports_failed_prompt_dismissal() {
+        flaky_session!(host, driver, vad, s);
+        let mut model = Model::default();
+        s.submit_frame(frame(1, 1)).unwrap();
+        let turn = s.begin_task("send", TaskScope::MayCommit).unwrap();
+        s.on_model_event(turn, burst("send", send_plan())).unwrap();
+        let token = prompts(&host.mock).remove(0);
+        host.fail_ui.store(true, Ordering::Relaxed);
+        *host.mock.active_window_id.lock().unwrap() = 202;
+        assert!(matches!(
+            s.upload_context(&mut model),
+            Err(ModelSessionError::Capability(_))
+        ));
+        assert!(model.frames.is_empty());
+        assert_eq!(s.current_turn(), None);
+        assert_eq!(
+            s.resolve_confirmation(&token, true),
+            Err(SessionError::Stale)
+        );
+        assert!(matches!(
+            s.begin_task("retry", TaskScope::DraftOnly),
+            Err(SessionError::Aborted(AbortReason::SafetyBlocked { .. }))
+        ));
+    }
+
+    #[test]
+    fn cancel_then_a_window_switch_cannot_reuse_uploaded_context() {
+        session!(mock, driver, vad, s);
+        let mut model = Model::default();
+        s.submit_frame(frame(1, 1)).unwrap();
+        s.upload_context(&mut model).unwrap(); // the model holds window 101
+        s.begin_task("compose", TaskScope::DraftOnly).unwrap();
+        s.cancel().unwrap();
+        *mock.active_window_id.lock().unwrap() = 202;
+        for _ in 0..2 {
+            assert!(s.begin_task("compose", TaskScope::DraftOnly).is_err());
+            s.cancel().unwrap();
+        }
+        assert!(injected(&mock).is_empty(), "dispatched into window 202");
+    }
+
+    #[test]
+    fn a_non_window_abort_then_a_window_switch_cannot_reuse_uploaded_context() {
+        session!(mock, driver, vad, s);
+        let mut model = Model::default();
+        s.submit_frame(frame(1, 1)).unwrap();
+        s.upload_context(&mut model).unwrap();
+        let first = s.begin_task("compose", TaskScope::DraftOnly).unwrap();
+        let report = s
+            .on_model_event(first, burst("x", send_plan()))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            report.aborted,
+            Some(AbortReason::SafetyBlocked { .. })
+        ));
+        let before = injected(&mock).len();
+        *mock.active_window_id.lock().unwrap() = 202;
+        for _ in 0..2 {
+            assert!(s.begin_task("compose", TaskScope::DraftOnly).is_err());
+            s.cancel().unwrap();
+        }
+        assert_eq!(injected(&mock).len(), before, "dispatched into window 202");
     }
 
     #[test]
