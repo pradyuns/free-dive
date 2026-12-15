@@ -37,6 +37,14 @@ public struct PendingApproval {
         self.expires = expires
     }
 
+    // Offline fixture only. No gesture or physical approval can result from this path.
+    package mutating func simulate(now: UInt64, revision: Int) -> ApprovalDecision {
+        defer { finished = true }
+        guard !finished, self.revision == revision, now < expires, now >= armedAt,
+              now - armedAt >= 300_000_000 else { return .cancelled }
+        return .simulated
+    }
+
     public mutating func receive(_ event: CGEvent, now: UInt64, revision: Int, focused: Bool,
                                  origin: GestureOrigin, held: Bool, inside: Bool, tag: Int64) -> ApprovalDecision {
         guard !finished, focused, revision == self.revision, now < expires else {

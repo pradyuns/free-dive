@@ -1,0 +1,17 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case "${1:-}" in
+    transcript|fixtures|paced|file|dictation) ;;
+    *) echo "usage: macos/run-spoken-actions transcript|fixtures|paced|file|dictation" >&2; exit 64 ;;
+esac
+
+build=(swift build --package-path macos)
+if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]]; then
+    build=(arch -arm64 "${build[@]}")
+fi
+"${build[@]}" --product SpokenActions >&2
+if [[ "$1" != fixtures ]]; then
+    cargo build --offline --locked -p fd-safety --example spoken_intent >&2
+fi
+exec "$("${build[@]}" --show-bin-path)/SpokenActions" "$1" "${CARGO_TARGET_DIR:-target}/debug/examples/spoken_intent"
