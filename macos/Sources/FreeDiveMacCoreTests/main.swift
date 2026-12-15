@@ -108,13 +108,14 @@ precondition(decision(fresh, origin: .fixture) == .simulated)
 do {
     var review = PendingApproval(revision: 7, armedAt: 0, expires: 3_000_000_000)
     func sendTab(_ time: UInt64, down: Bool = true, repeatKey: Bool = false,
-                 flags: CGEventFlags = []) -> ApprovalDecision {
+                 flags: CGEventFlags = [], origin: GestureOrigin = .physical,
+                 held: Bool = false) -> ApprovalDecision {
         let event = CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: down)!
         event.timestamp = time
         event.flags = flags
         event.setIntegerValueField(.keyboardEventAutorepeat, value: repeatKey ? 1 : 0)
         return review.receive(event, now: 2_500_000_000, revision: 7, focused: true,
-                              origin: .physical, held: false, inside: false, tag: tag)
+                              origin: origin, held: held, inside: false, tag: tag)
     }
     precondition(sendTab(150_000_000) == .waiting)
     precondition(sendTab(230_000_000, down: false) == .waiting)
@@ -129,6 +130,21 @@ do {
     precondition(sendTab(1_700_000_000, flags: .maskShift) == .waiting)
     precondition(sendTab(1_750_000_000, down: false) == .waiting)
     precondition(sendTab(2_050_000_000) == .approved)
+
+    // Unverified and held events can delay approval without changing trusted key state.
+    for (origin, held) in [(GestureOrigin.unverified, false), (.physical, true)] {
+        review = PendingApproval(revision: 7, armedAt: 0, expires: 3_000_000_000)
+        precondition(sendTab(150_000_000, origin: origin, held: held) == .waiting)
+        precondition(sendTab(230_000_000, down: false, origin: origin, held: held) == .waiting)
+        precondition(sendTab(400_000_000) == .waiting)
+        precondition(sendTab(480_000_000, down: false) == .waiting)
+        precondition(sendTab(2_600_000_000, origin: origin, held: held) == .waiting)
+        precondition(sendTab(780_000_000) == .approved)
+
+        review = PendingApproval(revision: 7, armedAt: 0, expires: 3_000_000_000, tabHeld: true)
+        precondition(sendTab(230_000_000, down: false, origin: origin, held: held) == .waiting)
+        precondition(sendTab(530_000_000) == .waiting) // still held after quiet
+    }
 }
 // Only a trusted release can clear a Tab held across presentation.
 let release = CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: false)!
