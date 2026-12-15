@@ -1,9 +1,11 @@
+import json
 from pathlib import Path
 import subprocess
 import sys
 import unittest
+from tempfile import TemporaryDirectory
 
-from score import score
+from score import read_plan, score
 
 HERE = Path(__file__).parent
 PAIR = b"1 1 seven_nine 800 2100 3000 hold end 1800 end 3250"
@@ -69,6 +71,55 @@ class ScoringTests(unittest.TestCase):
             self.assertNotEqual(run.returncode, 0)
             self.assertEqual(run.stdout, b"")
             self.assertEqual(run.stderr, b"invalid pair on line 2\n")
+
+
+class PlanTests(unittest.TestCase):
+    pairs = (HERE / "synthetic.txt").read_bytes().splitlines()
+    plan = HERE / "synthetic-plan.txt"
+
+    def invoke(self, rows, *args):
+        return subprocess.run([sys.executable, "-B", HERE / "score.py", *args],
+                              input=b"\n".join(rows), capture_output=True)
+
+    def reject(self, rows, *args):
+        run = self.invoke(rows, *args)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(run.stdout, b"")
+        self.assertNotIn(b"PRIVATE", run.stderr)
+        self.assertNotIn(b"Traceback", run.stderr)
+
+    def test_match_in_any_order_and_exploration(self):
+        run = self.invoke(reversed(self.pairs), "--plan", self.plan)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        verified = json.loads(run.stdout)
+        exploratory = json.loads(self.invoke(self.pairs).stdout)
+        self.assertEqual(verified.pop("plan_status"), "verified")
+        self.assertEqual(exploratory.pop("plan_status"), "unverified")
+        self.assertEqual(verified, exploratory)
+
+    def test_missing_extra_duplicate_and_substitution(self):
+        a, b, c, d = self.pairs
+        extra = d.replace(b"2 2", b"2 3", 1)
+        for rows in ([a, b, c], [a, b, c, d, extra], [a, b, c, c],
+                     [a, b, c, extra], [a, b, c, d.replace(b"2 2", b"3 2", 1)],
+                     [a, b.replace(b"correction", b"total"), c, d.replace(b"total", b"correction")],
+                     [a, b.replace(b"- -", b"100 400"), c, d]):
+            with self.subTest(rows=rows):
+                self.reject(rows, "--plan", self.plan)
+
+    def test_bad_plan_and_arguments(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "PRIVATE"
+            self.reject(self.pairs, "--plan", path)
+            self.reject(self.pairs, "--plan")
+            self.reject(self.pairs, "--PRIVATE", path)
+            for bad in (b"", b"PRIVATE\xff", b"1 1 PRIVATE paused", b"1 1 code hold",
+                        b"1 1 seven_nine finished", b"-1 1 code paused", b"1 1234567 code paused",
+                        b"1 1 code paused end 900", b"1 1 code paused\n01 1 total finished"):
+                with self.assertRaises(ValueError):
+                    read_plan(bad.splitlines())
+                path.write_bytes(bad)
+                self.reject(self.pairs, "--plan", path)
 
 
 if __name__ == "__main__":

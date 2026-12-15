@@ -5,7 +5,7 @@ Run locally from the repository root with Python 3.9+ and its standard library.
 
 ```sh
 python3 -B tools/cha33/test_score.py -v
-python3 -B tools/cha33/score.py < tools/cha33/synthetic.txt
+python3 -B tools/cha33/score.py --plan tools/cha33/synthetic-plan.txt < tools/cha33/synthetic.txt
 ```
 
 The four invented pairs exercise arithmetic only. Expect one premature cut
@@ -47,10 +47,31 @@ speaker trial scenario pause_ms resume_ms end_ms probe baseline_reason baseline_
   stop from the probe or encode lost measurements as `none -`.
 
 Missing fields, blank rows, invalid tokens, duplicate keys and empty input
-fail the whole run without echoing rows. A row contains both arms by
-construction. Compare counts with a separate planned trial list before
-interpreting results. The scorer cannot detect entirely omitted trials,
-verify policy settings or establish that both arms saw identical input.
+fail the whole run without echoing rows or file paths.
+
+## Checking the trial plan
+
+Before collecting outcomes, save a separate local ASCII plan with one
+whitespace-separated row per intended trial, without a header. Use the
+same numeric IDs and scenarios as above. The fourth field is the intended
+probe class, `paused` for a target gap or `finished` for a final ending.
+Only `paused` is valid for `seven_nine`. Omit all timings and outcomes.
+
+```text
+1 1 seven_nine paused
+1 2 correction finished
+```
+
+With `--plan PATH`, the scorer requires an exact match in any order.
+Leading zeros do not distinguish IDs. An unreadable, empty, malformed or
+duplicate plan, missing or extra trial, or changed scenario or probe class
+causes a nonzero exit with no metrics. A match gives `"plan_status": "verified"`.
+
+For exploration, omit `--plan PATH` and supply pairs on stdin as usual.
+The report says `"plan_status": "unverified"` because omissions can go
+undetected. Even a verified match cannot establish that the plan itself
+was complete, policy settings were correct, or both arms saw identical
+input. Swapping outcomes between otherwise identical labels is undetectable.
 
 ## Reading the JSON
 

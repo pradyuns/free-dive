@@ -129,8 +129,28 @@ def digit_pause(rows):
     return result
 
 
-def score(lines):
-    seen = set()
+def read_plan(lines):
+    plan = {}
+    for index, line in enumerate(lines, 1):
+        try:
+            speaker, trial, scenario, kind = line.decode("ascii").split()
+            key = number(speaker), number(trial)
+            if scenario not in SCENARIOS or kind not in ("paused", "finished"):
+                raise ValueError
+            if scenario == "seven_nine" and kind != "paused":
+                raise ValueError
+        except ValueError:
+            raise ValueError(f"invalid plan on line {index}") from None
+        if key in plan:
+            raise ValueError(f"duplicate plan entry on line {index}")
+        plan[key] = scenario, kind
+    if not plan:
+        raise ValueError("empty plan")
+    return plan
+
+
+def score(lines, plan=None):
+    seen = {}
     groups = defaultdict(list)
     speakers = defaultdict(list)
     rows = []
@@ -142,13 +162,16 @@ def score(lines):
         key = row.speaker, row.trial
         if key in seen:
             raise ValueError(f"duplicate pair on line {index}")
-        seen.add(key)
+        seen[key] = row.scenario, "paused" if row.resume is not None else "finished"
         rows.append(row)
         speakers[row.speaker].append(row)
         groups[row.speaker, row.scenario].append(row)
     if not rows:
         raise ValueError("no pairs")
+    if plan is not None and seen != plan:
+        raise ValueError("pairs do not match plan")
     return {
+        "plan_status": "verified" if plan is not None else "unverified",
         "overall": summarize(rows),
         "speakers": len(speakers),
         "seven_nine": {s: digit_pause(speakers[s]) for s in sorted(speakers)},
@@ -159,9 +182,15 @@ def score(lines):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 1:
-        sys.exit("expected metadata on stdin only")
+    plan = None
     try:
-        print(json.dumps(score(sys.stdin.buffer), indent=2))
+        if len(sys.argv) == 3 and sys.argv[1] == "--plan":
+            with open(sys.argv[2], "rb") as source:
+                plan = read_plan(source)
+        elif len(sys.argv) != 1:
+            sys.exit("usage: score.py [--plan PATH] < pairs")
+        print(json.dumps(score(sys.stdin.buffer, plan), indent=2))
+    except OSError:
+        sys.exit("metadata I/O error")
     except ValueError as error:
         sys.exit(str(error))
