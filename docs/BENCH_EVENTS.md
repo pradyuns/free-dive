@@ -8,7 +8,7 @@ The benchmark runner (`crates/fd-daemon/src/bench.rs`) reads and writes JSON Lin
 
 | Field | Type | Meaning |
 |---|---|---|
-| `run_id` | string | One spoken command. Unique across batches, even when seeds repeat. |
+| `run_id` | string | One spoken command. Unique across batches, even when seeds repeat: each run of a benchmark prefixes it with its own batch ID and writes its own file, so traces from different runs can be summarized together. |
 | `seed` | u64 | Seed that generated the task layout. |
 | `task` | string | Benchmark name, such as `grounding`, `2048` or `approval`. |
 | `step` | u32 | 0 is the first action. Later steps count up from 1. |
@@ -31,8 +31,28 @@ Unknown fields are rejected, both at the top level and inside `event`.
 | `approval_resolved` | `approved` (bool) | Person answered the prompt. |
 | `dispatched` | | Authorized input sent to the host. |
 | `effect_observed` | | Expected change seen. Stops the step timer. |
-| `step_failed` | `reason` | Attempt ended. `reason` is one closed code with no payload: `physical_mouse_takeover`, `physical_key_interrupt`, `vad_barge_in`, `escape_pressed`, `unexpected_window_change`, `confirmation_required`, `safety_blocked`, `target_miss`, `unchanged_board` or `content_mismatch`. |
+| `step_failed` | `reason` | Attempt ended. `reason` is one closed code with no payload: `physical_mouse_takeover`, `physical_key_interrupt`, `vad_barge_in`, `escape_pressed`, `unexpected_window_change`, `confirmation_required`, `safety_blocked`, `target_miss`, `unchanged_board`, `content_mismatch` or `transport_error` (the provider connection failed or closed before the trial finished; events before it are kept). |
 | `handoff` | | Person took over the step manually. |
+| `session_ready` | | Provider session configured. Here `t_ns` counts from the connection attempt, so it is the setup time. |
+| `recognized` | | Provider detected the end of speech. |
+| `tool_rejected` | `reason` | Complete tool call that was not dispatched. `reason` is one of:<br>`invalid`: arguments did not decode or validate.<br>`wrong_target`: misses the requested control, or the wrong tool.<br>`mille_hit`: misses in logical points but hits when read as thousandths of the screen.<br>`not_single_click`: not exactly one left single click, because of extra steps or calls, another button, or a click count other than 1.<br>`superseded`: newer speech started while the response was open (client barge-in).<br>`before_correction`: answer to the command the person then corrected, complete before the correction's audio began. Already actionable: a live client would have dispatched it. Ends the trial.<br>`during_correction`: answer to the corrected command, complete after `correction_started` and neither cancelled nor superseded. A live client would have dispatched it. Ends the trial. |
+| `response_cancelled` | | Provider cancelled a response, for example on barge-in. |
+| `correction_started` | | The correction's first speech sample was sent. It starts a fixed delay after the first command's speech ends, the same for every provider. |
+| `realtime_usage` | `input_text_tokens`, `input_audio_tokens`, `input_image_tokens`, `cached_input_tokens`, `output_text_tokens`, `output_audio_tokens`, `micro_usd`, `audio_out_micro_usd` (all u64) | Provider-reported tokens for one response, priced in integer micro-USD. |
+| `session_cost` | `micro_usd`, `duration_ms` (u64) | Cumulative session cost reported by OpenRouter, sent after a response or at close. The last one is the session total. |
+| `audio_discarded` | `ms` (u64) | Response audio received and dropped unplayed. |
+
+The last eight types come from the realtime provider benchmark (`crates/fd-daemon/src/realtime.rs`). `bench::summarize` ignores them. `fd-daemon realtime summarize <file>` reads them for setup time, recognition, a lower bound on frame age, and cost.
+
+Realtime cost is integer micro-USD. A run's cost is the last `session_cost`, else the sum of its `realtime_usage`. A run with neither, or with `step_failed` `transport_error`, has an **unknown** cost: the summary counts it as `unknown_cost_runs` and prints `cost=unknown`, never $0.
+
+Realtime adds two `tool_rejected` reasons. `not_completed`: the response ended `cancelled`, `incomplete` or `failed`, so it is never dispatched or counted as a stale call. `ambiguous_turn`: the response was created after `correction_started`, and its turn's end of speech also arrived after it, with no `audio_end_ms` to say which command it answers. The run is inconclusive and ends unscored.
+
+Realtime adds two `step_failed` codes. `extra_action`: another completed response carried a call after the one that was scored. `response_open`: a response was still open when the session closed, so the outcome is not final and the cost is unknown.
+
+The harness writes one `session_cost` per run, when the run ends, and only if OpenRouter's last cumulative report arrived with no response open and none created after it. Otherwise the run falls back to `realtime_usage`, or its cost is unknown. Older traces may hold several `session_cost` events; the last one counts.
+
+Realtime frame age is a lower bound. `frame_id` on a response's events is the newest frame sent before `response.created` arrived. The model may have used an older frame, never a newer one.
 
 ## What the report counts
 
