@@ -58,6 +58,15 @@ func checkListeningPCM() throws {
         let mono = try run(tone(997, stereo: false), channels: 1, sizes: [4096])
         let stereo = try run(tone(997, stereo: true), channels: 2, sizes: [1, 2, 7, 31, 511, 1024, 53])
         precondition(mono == stereo)
+        // Skip startup and measure whole cycles of the output (including
+        // folded tones) relative to the half-scale input sine's mean power.
+        for (hz, bounds) in [(6500.0, -1.7 ... -0.8), (7000, -6.3 ... -5.7),
+                             (8100, -Double.infinity ... -45), (8500, -Double.infinity ... -64)] {
+            let pcm = try run(tone(hz, stereo: false), channels: 1, sizes: [257]).dropFirst(160)
+            let power = pcm.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(pcm.count)
+            let db = 10 * log10(power / (16384 * 16384 / 2))
+            precondition(bounds.contains(db), "\(rate) Hz input at \(hz) Hz measured \(db) dB")
+        }
         let rejected = try run(tone(12_000, stereo: false), channels: 1, sizes: [257])
         for i in 32..<mono.count {
             let expected = 16384 * sin(2 * .pi * 997 * Double(i) / 16000)

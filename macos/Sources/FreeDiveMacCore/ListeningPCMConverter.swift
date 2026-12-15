@@ -20,13 +20,15 @@ package struct ListeningPCM {
 }
 
 /// One instance per registration, confined to a serial worker outside render.
-/// The owner must terminate capture on throw and gate delivery on registration.
+/// Pass the registration's onFailure to stop delivery synchronously on error.
+/// Both append and stop are worker-only, even when the source stops elsewhere.
 /// Stop discards lookahead. Never flush fabricated silence into a new session.
 package final class ListeningPCMConverter {
     private static let radius = 48
     private let rate: Int
     private let channels: Int
     private let receive: AudioReceiver
+    private let onFailure: @Sendable (ListeningFailure) -> Void
     private let filters: [[Double]]
     private var nextPosition: Int64?
     private var lastTicks: UInt64?
@@ -43,11 +45,14 @@ package final class ListeningPCMConverter {
     }
     private var anchors: [Anchor] = []
 
-    package init(rate: Int, channels: Int, receive: @escaping AudioReceiver) throws(ListeningFailure) {
+    package init(rate: Int, channels: Int,
+                 onFailure: @escaping @Sendable (ListeningFailure) -> Void = { _ in },
+                 receive: @escaping AudioReceiver) throws(ListeningFailure) {
         guard (rate == 44_100 || rate == 48_000), (1...2).contains(channels) else { throw .invalid }
         self.rate = rate
         self.channels = channels
         self.receive = receive
+        self.onFailure = onFailure
         filters = (0..<(rate == 48_000 ? 1 : 160)).map { Self.filter(rate, $0) }
     }
 
@@ -75,7 +80,11 @@ package final class ListeningPCMConverter {
     package func append(_ input: ListeningPCM) throws(ListeningFailure) {
         guard !stopped else { throw .cancelled }
         do { try convert(input) }
-        catch { stop(); throw error }
+        catch {
+            stop()
+            onFailure(error)
+            throw error
+        }
     }
 
     private func convert(_ input: ListeningPCM) throws(ListeningFailure) {
