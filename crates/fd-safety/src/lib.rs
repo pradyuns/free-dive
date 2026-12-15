@@ -20,9 +20,17 @@ use std::collections::VecDeque;
 /// e.g. `CGEventField.eventSourceUserData` on macOS, pending live tap propagation check).
 /// Human takeover distance resets after `INACTIVITY_RESET_SEC` (`250 ms`) and at burst boundaries
 /// so isolated micro-movements separated in time never accumulate into a false abort.
+///
+/// Absolute positions cannot tell us whether a posted warp has landed. For the first
+/// physical sample after synthetic motion, count the shorter distance from the prior
+/// physical point or the latest synthetic point. This can undercount real motion.
+/// Untagged motion within 4 pt and 60 ms of a post is indistinguishable from an echo.
+/// Missing or reordered events can also make the inferred origin wrong. The host
+/// must latch a reported takeover and cancel dispatch, even if later samples go quiet.
 pub struct SyntheticInputLedger {
     entries: VecDeque<(f64, LogicalPoint)>,
     last_physical_sample: Option<(f64, LogicalPoint)>,
+    pending_synthetic_origin: Option<LogicalPoint>,
     cumulative_human_delta_pt: f64,
 }
 
@@ -44,6 +52,7 @@ impl SyntheticInputLedger {
         Self {
             entries: VecDeque::with_capacity(Self::MAX_ENTRIES),
             last_physical_sample: None,
+            pending_synthetic_origin: None,
             cumulative_human_delta_pt: 0.0,
         }
     }
@@ -54,13 +63,11 @@ impl SyntheticInputLedger {
             self.entries.pop_front();
         }
         self.entries.push_back((uptime_sec, point));
-        // Reset physical anchor so subsequent external delta is measured from post-synthetic human motion,
-        // never counting the synthetic cursor jump itself.
-        self.last_physical_sample = None;
+        self.pending_synthetic_origin = Some(point);
     }
 
     /// Observes an incoming event-tap mouse movement.
-    /// If `is_tagged_synthetic` is true (verified `eventSourceUserData` tag), it is ignored in O(1).
+    /// Tagged events and likely echoes can move the cursor but never extend physical activity.
     pub fn observe_monitor_event(
         &mut self,
         uptime_sec: f64,
@@ -68,23 +75,26 @@ impl SyntheticInputLedger {
         is_tagged_synthetic: bool,
     ) -> bool {
         self.evict_old(uptime_sec);
-        if is_tagged_synthetic {
+        if is_tagged_synthetic
+            || self.entries.iter().any(|(ts, syn_pt)| {
+                (uptime_sec - *ts).abs() <= Self::ECHO_WINDOW_SEC
+                    && syn_pt.distance_to(point) <= Self::ECHO_RADIUS_PT
+            })
+        {
+            self.pending_synthetic_origin = Some(point);
             return false;
         }
 
-        let matches_untagged_echo = self.entries.iter().any(|(ts, syn_pt)| {
-            (uptime_sec - *ts).abs() <= Self::ECHO_WINDOW_SEC
-                && syn_pt.distance_to(point) <= Self::ECHO_RADIUS_PT
-        });
-        if matches_untagged_echo {
-            return false;
-        }
-
+        let synthetic_origin = self.pending_synthetic_origin.take();
         if let Some((prev_ts, prev_pt)) = self.last_physical_sample {
             if uptime_sec - prev_ts > Self::INACTIVITY_RESET_SEC {
                 self.cumulative_human_delta_pt = 0.0;
             } else {
-                self.cumulative_human_delta_pt += prev_pt.distance_to(point);
+                let mut delta = prev_pt.distance_to(point);
+                if let Some(origin) = synthetic_origin {
+                    delta = delta.min(origin.distance_to(point));
+                }
+                self.cumulative_human_delta_pt += delta;
             }
         } else {
             self.cumulative_human_delta_pt = 0.0;
@@ -96,6 +106,7 @@ impl SyntheticInputLedger {
 
     pub fn reset_takeover(&mut self) {
         self.last_physical_sample = None;
+        self.pending_synthetic_origin = None;
         self.cumulative_human_delta_pt = 0.0;
     }
 
@@ -437,6 +448,81 @@ fn green(reason: &str) -> SafetyVerdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn takeover_at_500_pt_per_second_survives_interleaved_posts() {
+        for cadence in [None, Some(3), Some(1)] {
+            let mut ledger = SyntheticInputLedger::new();
+            let first_trip = (0..200).find(|&i| {
+                let t = f64::from(i + 1) * 0.004;
+                let x = f64::from(i + 1) * 2.0;
+                if cadence.is_some_and(|n| i % n == 0) {
+                    ledger.record_synthetic(t, LogicalPoint::new(1000.0 + x, 500.0));
+                }
+                ledger.observe_monitor_event(t, LogicalPoint::new(x, 500.0), false)
+            });
+            // Index 9 is exactly 18 pt. Index 10 is the first sample over it.
+            assert_eq!(first_trip, Some(10), "post cadence {cadence:?}");
+        }
+    }
+
+    #[test]
+    fn takeover_counts_only_residual_motion_across_cursor_jumps() {
+        let mut ledger = SyntheticInputLedger::new();
+        let point = |x| LogicalPoint::new(x, 0.0);
+        assert!(!ledger.observe_monitor_event(0.0, point(0.0), false));
+        for i in 1..=4 {
+            let t = f64::from(i) * 0.020;
+            let x = f64::from(i) * 500.0;
+            ledger.record_synthetic(t, point(x));
+            assert!(!ledger.observe_monitor_event(t + 0.001, point(x), true));
+            assert!(!ledger.observe_monitor_event(t + 0.002, point(x), false));
+            // Five observable points after each jump, outside the echo radius.
+            assert_eq!(
+                ledger.observe_monitor_event(t + 0.004, point(x + 5.0), false),
+                i == 4
+            );
+        }
+    }
+
+    #[test]
+    fn takeover_uses_a_synthetic_origin_for_only_the_next_physical_delta() {
+        for tagged_only in [false, true] {
+            let mut ledger = SyntheticInputLedger::new();
+            let point = |x| LogicalPoint::new(x, 0.0);
+            assert!(!ledger.observe_monitor_event(0.0, point(0.0), false));
+            if tagged_only {
+                assert!(!ledger.observe_monitor_event(0.01, point(500.0), true));
+            } else {
+                ledger.record_synthetic(0.01, point(500.0));
+            }
+            // A 10 pt nudge followed by a reversal after the echo window.
+            assert!(!ledger.observe_monitor_event(0.02, point(510.0), false));
+            assert!(ledger.observe_monitor_event(0.08, point(500.0), false));
+        }
+    }
+
+    #[test]
+    fn takeover_filters_synthetic_motion_without_extending_physical_activity() {
+        let mut ledger = SyntheticInputLedger::new();
+        let point = |x| LogicalPoint::new(x, 0.0);
+        assert!(!ledger.observe_monitor_event(0.0, point(0.0), false));
+        assert!(!ledger.observe_monitor_event(0.01, point(18.0), false));
+        for i in 1..=30 {
+            let t = f64::from(i) * 0.010;
+            let p = point(f64::from(i) * 100.0);
+            ledger.record_synthetic(t, p);
+            assert!(!ledger.observe_monitor_event(t, p, true));
+            assert!(!ledger.observe_monitor_event(t, p, false));
+        }
+        assert!(!ledger.observe_monitor_event(0.31, point(40.0), false));
+        assert!(!ledger.observe_monitor_event(0.32, point(58.0), false));
+        ledger.record_synthetic(0.33, point(500.0));
+        ledger.reset_takeover();
+        assert!(!ledger.observe_monitor_event(0.34, point(500.0), false));
+        assert!(!ledger.observe_monitor_event(0.35, point(60.0), false));
+        assert!(ledger.observe_monitor_event(0.36, point(79.0), false));
+    }
 
     #[test]
     fn tagged_synthetic_event_and_inactivity_decay_prevent_false_abort() {
