@@ -373,14 +373,40 @@ fn immediate_payment(text: &str) -> bool {
     )
 }
 
+fn calendar_ordinal(word: &str) -> bool {
+    let digits = word.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    matches!(digits.parse::<u8>(), Ok(1..=31))
+        && matches!(&word[digits.len()..], "st" | "nd" | "rd" | "th")
+}
+
 /// Check both sides of the verb. A trailing "now" cannot override an earlier condition.
 /// Avoid treating a count ("once"), location ("at work") or format ("in English")
 /// as a delay.
-fn delay_at(ws: &[String], i: usize) -> bool {
-    let w = &ws[i];
-    let next = ws.get(i + 1).map(String::as_str);
-    let prev = i.checked_sub(1).map(|j| ws[j].as_str());
-    match w.as_str() {
+fn delay_at(ws: &[&str], i: usize) -> bool {
+    let next = ws.get(i + 1).copied();
+    let prev = i.checked_sub(1).map(|j| ws[j]);
+    match &ws[i..] {
+        ["overnight", ..]
+        | ["first", "thing", ..]
+        | ["next", "time", ..]
+        | ["over", "the", "weekend", ..]
+        | ["in", "due", "course", ..]
+        | ["in", "the", "morning" | "afternoon" | "evening", ..]
+        | ["at", "some", "point", ..]
+        | ["by", "noon" | "midnight", ..] => return true,
+        ["on", "the", day, ..] if calendar_ordinal(day) => return true,
+        ["by" | "at", tail @ ..] => {
+            let tail = tail.strip_prefix(&["the"]).unwrap_or(tail);
+            if matches!(
+                tail,
+                ["end", "of", "day", ..] | ["end", "of", "the", "day", ..]
+            ) {
+                return true;
+            }
+        }
+        _ => {}
+    }
+    match ws[i] {
         "after" | "when" | "until" | "unless" | "if" | "tomorrow" | "tonight" | "soon"
         | "eventually" | "pending" | "whenever" | "before" => true,
         "later" => !matches!(prev, Some("the" | "a")) || next.is_none(),
@@ -391,7 +417,7 @@ fn delay_at(ws: &[String], i: usize) -> bool {
         ),
         "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday" => true,
         "in" if matches!(
-            ws.get(i + 2).map(String::as_str),
+            ws.get(i + 2).copied(),
             Some("parts" | "copies" | "languages")
         ) =>
         {
@@ -418,26 +444,68 @@ fn delay_at(ws: &[String], i: usize) -> bool {
                 )
         }),
         "second" | "seconds" | "minute" | "minutes" | "hour" | "hours" | "day" | "days"
-        | "weeks" => ws[..i].iter().any(|w| w == "in"),
+        | "weeks" => ws[..i].contains(&"in"),
         "on" | "upon" => matches!(next, Some("approval" | "confirmation" | "review")),
         "bit" | "while" | "moment" => matches!(prev, Some("a")) && i >= 2 && ws[i - 2] == "in",
         _ => false,
     }
 }
 
+/// A leading time can describe a separate event. Require a complete aside with
+/// its own subject or instruction. Fragments like "Monday works" still retract.
+fn timing_aside(ws: &[&str]) -> bool {
+    matches!(
+        ws,
+        [_, "works", "for", "the" | "our", "meeting" | "call"]
+            | ["when", "is" | "was", "the" | "our", "meeting" | "call"]
+            | [
+                "if",
+                "you",
+                "see" | "encounter",
+                "a" | "the",
+                _,
+                "tell" | "notify",
+                "me"
+            ]
+            | [
+                "this" | "next",
+                "week" | "month" | "weekend",
+                "is",
+                "busy" | "packed"
+            ]
+            | [
+                "at",
+                _,
+                "i" | "we",
+                "have",
+                "a" | "another",
+                "call" | "meeting"
+            ]
+            | [
+                "later",
+                "versions" | "releases",
+                "are",
+                "fine" | "available"
+            ]
+    )
+}
+
 /// A short follow-up can retract an outstanding request even without repeating the verb.
 fn timing_correction(text: &str) -> bool {
     let words = speech_words(text);
-    let mut rest = words.as_slice();
+    let tokens: Vec<_> = words.iter().map(String::as_str).collect();
+    // Match the whole utterance. An explicit correction prefix or a trailing
+    // condition makes the aside ambiguous, so keep the conservative fallback.
+    let mut rest = tokens.as_slice();
     while matches!(
-        rest.first().map(String::as_str),
+        rest.first().copied(),
         Some("no" | "actually" | "instead" | "only" | "please")
     ) {
         rest = &rest[1..];
     }
-    matches!(rest.first().map(String::as_str), Some("not" | "never"))
-        || (!rest.is_empty() && delay_at(rest, 0))
-        || (matches!(rest.first().map(String::as_str), Some("in"))
+    matches!(rest.first().copied(), Some("not" | "never"))
+        || (!rest.is_empty() && delay_at(rest, 0) && !timing_aside(&tokens))
+        || (matches!(rest.first().copied(), Some("in"))
             && (1..rest.len()).any(|i| delay_at(rest, i)))
 }
 
@@ -547,7 +615,8 @@ fn directive(text: &str) -> Option<Scope> {
         None => false,
     });
     let has = |ws: &[String], set: &[&str]| ws.iter().any(|w| set.contains(&w.as_str()));
-    let unclear = (0..words.len()).any(|i| delay_at(&words, i))
+    let tokens: Vec<_> = words.iter().map(String::as_str).collect();
+    let unclear = (0..tokens.len()).any(|i| delay_at(&tokens, i))
         || has(&words, &["maybe", "perhaps", "or", "quote", "unquote"])
         || text.contains(['"', '“', '”', '‘', '`'])
         || text.split_whitespace().any(|w| w.starts_with('\''))
@@ -1873,6 +1942,98 @@ mod tests {
         }
         m.committed(300);
         assert_ne!(m.assess(m.epoch(), &commit(PAY)), Continue);
+    }
+
+    #[test]
+    fn delayed_sends_and_deletions_require_a_fresh_request() {
+        for delay in [
+            "in the morning",
+            "in the evening",
+            "by noon",
+            "by end of day",
+            "at the end of the day",
+            "first thing",
+            "next time",
+            "on the 5th",
+            "over the weekend",
+            "overnight",
+            "at some point",
+            "in due course",
+        ] {
+            for (request, summary) in [("Send it", SEND), ("Delete it", DELETE)] {
+                for text in [
+                    format!("{request} {delay}"),
+                    format!("{delay}, please {request} now"),
+                ] {
+                    let m = monitor_after(&text);
+                    assert_ne!(m.assess(m.epoch(), &commit(summary)), Continue, "{text}");
+                    assert_eq!(m.assess(m.epoch(), &ActionEffect::Reversible), Continue);
+                }
+
+                let mut m = monitor_after(request);
+                let planned = m.epoch();
+                assert_eq!(m.hear(User, 200, delay), Ok(Heard::Applied), "{delay}");
+                assert_eq!(
+                    m.assess(planned, &commit(summary)),
+                    CancelObsolete(ObsoleteReason::Superseded)
+                );
+                assert_ne!(m.assess(m.epoch(), &commit(summary)), Continue);
+                assert_eq!(m.assess(m.epoch(), &ActionEffect::Reversible), Continue);
+            }
+        }
+    }
+
+    #[test]
+    fn unrelated_asides_preserve_the_pending_plan() {
+        for aside in [
+            "Monday works for the meeting",
+            "when is the meeting",
+            "if you see a captcha tell me",
+            "this week is busy",
+            "at 5 I have a call",
+            "later versions are fine",
+        ] {
+            for (request, effect) in [
+                ("Send it", commit(SEND)),
+                ("Draft it", ActionEffect::Reversible),
+            ] {
+                let mut m = monitor_after(request);
+                let planned = m.epoch();
+                assert_eq!(m.hear(User, 200, aside), Ok(Heard::NoDirective), "{aside}");
+                assert_eq!(m.assess(planned, &effect), Continue, "{aside}");
+                if effect == ActionEffect::Reversible {
+                    assert_ne!(m.assess(m.epoch(), &commit(SEND)), Continue);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_time_fragments_still_retract_consent() {
+        for correction in [
+            "Monday",
+            "Monday works",
+            "Monday works for the meeting, but only after I approve",
+            "actually, at 5 I have a call",
+            "this week",
+            "at 5",
+            "later please",
+            "when ready",
+            "if you see a captcha",
+            "actually, by the end of the day",
+            "after the meeting",
+            "first thing tomorrow",
+            "on the 21st",
+            "in the afternoon",
+        ] {
+            let mut m = monitor_after("Send it");
+            assert_eq!(
+                m.hear(User, 200, correction),
+                Ok(Heard::Applied),
+                "{correction}"
+            );
+            assert_ne!(m.assess(m.epoch(), &commit(SEND)), Continue);
+        }
     }
 
     #[test]
