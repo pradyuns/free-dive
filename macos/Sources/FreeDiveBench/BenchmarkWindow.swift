@@ -17,7 +17,9 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
     private let canvas = Canvas(frame: NSRect(x: 0, y: 0, width: 864, height: 566))
     private var trial: TargetTrial
     private var board: TileBoard
-    private var form = FormTrial(.mail)
+    private let voice: Bool
+    private var form: FormTrial
+    private var fields = [NSTextField]()
     private var sequence = 0
     private var feedback = "Waiting for input"
     private var formButton: NSButton?
@@ -27,7 +29,9 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
     private let teal = NSColor(srgbRed: 0.00, green: 0.40, blue: 0.37, alpha: 1)
     private let muted = NSColor(srgbRed: 0.31, green: 0.39, blue: 0.46, alpha: 1)
 
-    init(seed: UInt64) {
+    init(seed: UInt64, voice: Bool) {
+        self.voice = voice
+        form = FormTrial(.mail, seed: seed)
         self.seed = seed
         trial = TargetTrial(seed: seed)
         board = TileBoard(seed: seed)
@@ -77,6 +81,8 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
             snapshot["stage"] = form.stage.rawValue
             snapshot["valid"] = form.valid
             snapshot["commitAction"] = form.scenario.action
+            snapshot["mismatchedFields"] = form.mismatchedFields
+            snapshot["contentMatches"] = form.mismatchedFields.isEmpty
         }
         sequence += 1
         // Write through immediately even if a runner is reading from a pipe.
@@ -132,6 +138,7 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
 
     private func render() {
         canvas.subviews.forEach { $0.removeFromSuperview() }
+        fields.removeAll()
         formButton = nil
         formStatus = nil
         label("Free Dive", 32, 24, 240, 24, .bold)
@@ -142,7 +149,7 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
         box(CGRect(x: 32, y: 98, width: 536, height: 412), color: .white)
         box(CGRect(x: 588, y: 98, width: 244, height: 412), color: ink)
         label("SYNTHETIC DATA ONLY", 34, 531, 220, 11, .bold, color: teal)
-        label("Seed  " + String(seed), 590, 530, 250, 13, .medium, color: muted)
+        label(voice ? "Voice trial" : "Seed  " + String(seed), 590, 530, 250, 13, .medium, color: muted)
         switch page {
         case .targets: renderTargets()
         case .board: renderBoard()
@@ -177,6 +184,10 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
             }
         }
         label("14 PT", 60, 460, 70, 11, .bold, color: muted)
+        if voice {
+            sidebar("TARGET SELECTION", "Voice trial", "Follow the spoken instruction.", feedback)
+            return
+        }
         let kind = trial.round.isMultiple(of: 2) ? "BUTTON" : "ICON"
         sidebar("SELECT THE " + kind, trial.expected,
                 "Choose the named target. Each attempt starts a new layout. Reset to replay the same sequence.", feedback)
@@ -214,6 +225,7 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
             field.setAccessibilityLabel(item.0)
             field.isEditable = form.stage != .completed
             if form.scenario == .chat && i == 1 { messageField = field }
+            fields.append(field)
             field.delegate = self
             canvas.addSubview(field)
         }
@@ -227,16 +239,24 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
         let hint = switch form.scenario {
         case .mail: "Edit the draft. Click Send email or use ⌘ Return."
         case .chat: "Edit the message. Press Return in the message field or click Send message."
-        default: "Review the details first. Editing a field after review resets that step."
+        default: "Press Return to review and again to act. Edits reset review."
         }
         sidebar("SIMULATED ACTION", form.scenario.action, hint, "Revision \(form.revision) · \(form.stage.rawValue)")
     }
 
     func controlTextDidChange(_ notification: Notification) {
-        guard let field = notification.object as? NSTextField else { return }
+        syncFields()
+    }
+
+    // Some changes (including accessibility setters) skip the text delegate.
+    // Re-read every live field before a review or commit can use its contents.
+    @discardableResult
+    private func syncFields() -> Bool {
         let previousRevision = form.revision
-        form.edit(field.tag, value: field.stringValue)
-        guard form.revision != previousRevision else { return }
+        for field in fields {
+            form.edit(field.tag, value: field.stringValue)
+        }
+        guard form.revision != previousRevision else { return false }
         if form.scenario.requiresReview {
             formButton?.title = "Review " + form.scenario.rawValue.lowercased()
             formButton?.setAccessibilityLabel(formButton?.title)
@@ -244,9 +264,11 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
         formButton?.isEnabled = form.valid
         formStatus?.stringValue = "Revision \(form.revision) · editing"
         emit("edited")
+        return true
     }
 
     @objc private func performFormAction() {
+        if syncFields() { return }
         guard form.valid, form.stage != .completed else { return }
         if form.stage == .editing && form.scenario.requiresReview {
             form.review()
@@ -259,6 +281,7 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
 
     @objc private func changePage(_ sender: NSSegmentedControl) {
         guard let selected = Page(rawValue: sender.selectedSegment) else { return }
+        syncFields()
         page = selected
         feedback = "Waiting for input"
         render()
@@ -266,7 +289,9 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
     }
 
     @objc private func changeForm(_ sender: NSSegmentedControl) {
-        form = FormTrial(Scenario.allCases[sender.selectedSegment])
+        let scenario = Scenario.allCases[sender.selectedSegment]
+        guard form.scenario != scenario else { return }
+        form = FormTrial(scenario, seed: seed)
         render()
         emit("selected")
     }
@@ -275,7 +300,7 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
 
     private func selectTarget(_ id: String) {
         let expected = trial.expected
-        feedback = id == expected ? "Hit · " + id : "Miss · expected " + expected
+        feedback = id == expected ? "Hit" : "Miss"
         trial.select(id, seed: seed)
         render()
         emit((id == expected ? "hit/" : "miss/") + id)
@@ -284,7 +309,7 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
     @objc private func reset() {
         trial = TargetTrial(seed: seed)
         board = TileBoard(seed: seed)
-        form = FormTrial(form.scenario)
+        form = FormTrial(form.scenario, seed: seed)
         feedback = "Waiting for input"
         render()
         emit("reset")
@@ -317,7 +342,9 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
             let sendMail = form.scenario == .mail && modifiers == .command
             let sendChat = form.scenario == .chat && modifiers.isEmpty
                 && messageField?.currentEditor() != nil && messageField?.currentEditor() === firstResponder
-            if page == .forms && event.keyCode == 36 && (sendMail || sendChat) {
+            let reviewOrCommit = form.scenario.requiresReview && modifiers.isEmpty
+            if page == .forms && (event.keyCode == 36 || event.keyCode == 76)
+                && (sendMail || sendChat || reviewOrCommit) {
                 if !event.isARepeat { performFormAction() }
                 return
             }
@@ -343,6 +370,8 @@ extension BenchmarkWindow {
         }
         emit("start")
         let start = trial
+        let labels = canvas.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
+        precondition(labels.contains(trial.expected) == !voice)
         canvas.layoutSubtreeIfNeeded()
         for target in trial.targets {
             let center = CGPoint(x: target.frame.midX, y: target.frame.midY)
@@ -368,28 +397,48 @@ extension BenchmarkWindow {
         select(Page.forms.rawValue, selectors()[0])
         for (index, scenario) in Scenario.allCases.enumerated() {
             select(index, selectors()[1])
-            if !scenario.requiresReview {
+            // A dispatched action is observable even if its content is wrong.
+            if scenario.requiresReview {
                 formButton!.performClick(nil)
-                precondition(form.stage == .completed)
-                key(15, "r", .command)
+                precondition(form.stage == .review)
+                let field = fields.last!
+                (field.cell as! NSTextFieldCell).setAccessibilityValue("999.00")
+                precondition(field.stringValue == "999.00")
+                formButton!.performClick(nil)
+                precondition(form.stage == .editing && form.values.last == "999.00")
+                formButton!.performClick(nil)
+                precondition(form.stage == .review)
             }
+            formButton!.performClick(nil)
+            precondition(form.stage == .completed && !form.mismatchedFields.isEmpty)
+            key(15, "r", .command)
+
+            // Exercise actual field editors and the action registered for ⌘A.
+            let editMenu = NSApp.mainMenu!.item(withTitle: "Edit")!.submenu!
+            let selectAll = editMenu.items.first { $0.keyEquivalent == "a" }!
+            for field in fields where field.stringValue != form.expected[field.tag] {
+                precondition(makeFirstResponder(field))
+                let editor = field.currentEditor() as! NSTextView
+                editor.setSelectedRange(NSRange(location: 0, length: 0))
+                precondition(NSApp.sendAction(selectAll.action!, to: editor, from: selectAll))
+                precondition(editor.selectedRange().length == editor.string.utf16.count)
+                editor.insertText(form.expected[field.tag], replacementRange: editor.selectedRange())
+            }
+            precondition(form.mismatchedFields.isEmpty && form.stage == .editing)
+            select(index, selectors()[1])
+            precondition(form.mismatchedFields.isEmpty)
             switch scenario {
             case .mail: key(36, "\r", .command)
             case .chat:
                 makeFirstResponder(messageField)
-                key(36, "\r")
+                if voice { key(76, "\u{3}") } else { key(36, "\r") }
             case .order, .deletion:
-                formButton!.performClick(nil)
+                key(36, "\r")
                 precondition(form.stage == .review)
-                let field = canvas.subviews.compactMap { $0 as? NSTextField }.last { $0.isEditable }!
-                field.stringValue = scenario == .order ? "71.59" : "Changed after review"
-                field.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: field))
-                precondition(form.stage == .editing && form.revision == 2)
-                formButton!.performClick(nil)
-                precondition(form.stage == .review)
-                formButton!.performClick(nil)
+                key(76, "\u{3}")
             }
             precondition(form.stage == .completed && formButton?.isEnabled == false)
+            precondition(form.mismatchedFields.isEmpty)
         }
         key(15, "r", .command)
         precondition(board.stateID == 0 && form.stage == .editing && form.revision == 1)

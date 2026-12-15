@@ -6,7 +6,11 @@ func checkFixtures() {
     precondition(example.expected == "Isle")
     example.select("Isle", seed: 42)
     precondition(example.expected == "Bolt")
-    precondition(TileBoard(seed: 42).cells == [0, 0, 2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    var boardExample = TileBoard(seed: 42)
+    precondition(boardExample.cells == [0, 0, 2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+
+    precondition(boardExample.move(.left))
+    precondition(boardExample.cells == [2, 0, 0, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
 
     for seed in [0, 1, 42, UInt64.max] + Array(100...199) {
         var trial = TargetTrial(seed: seed)
@@ -48,7 +52,18 @@ func checkFixtures() {
     precondition(TileBoard.collapse([2, 2, 2, 2]) == [4, 4, 0, 0])
     precondition(TileBoard.collapse([0, 2, 2, 4]) == [4, 4, 0, 0])
     for scenario in Scenario.allCases {
-        var form = FormTrial(scenario)
+        var form = FormTrial(scenario, seed: 42)
+        precondition(!form.mismatchedFields.isEmpty)
+        precondition(form.expected != FormTrial(scenario, seed: 7).expected)
+        for i in form.expected.indices {
+            var wrong = form
+            for j in form.expected.indices { wrong.edit(j, value: form.expected[j]) }
+            precondition(wrong.mismatchedFields.isEmpty)
+            wrong.edit(i, value: "wrong")
+            wrong.review()
+            wrong.commit()
+            precondition(wrong.stage == .completed && wrong.mismatchedFields == [scenario.fields[i].0])
+        }
         form.edit(0, value: " ")
         form.review()
         form.commit()

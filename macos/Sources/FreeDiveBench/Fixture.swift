@@ -58,10 +58,11 @@ struct TargetTrial: Equatable {
             Target(id: name, symbol: nil, x: 68 + (i % 3) * 152 + stream.index(36),
                    y: 192 + (i / 3) * 79 + stream.index(24), width: 114, height: 36)
         }
-        for (i, icon) in icons.enumerated() {
-            targets.append(Target(id: icon.0, symbol: icon.1, x: 174 + i * 29, y: 461, width: 14, height: 14))
-        }
         expected = round.isMultiple(of: 2) ? names[stream.index(names.count)] : icons[stream.index(icons.count)].0
+        let toolbarX = 142 + stream.index(65)
+        for (i, icon) in icons.enumerated() {
+            targets.append(Target(id: icon.0, symbol: icon.1, x: toolbarX + i * 29, y: 461, width: 14, height: 14))
+        }
     }
 }
 
@@ -148,15 +149,29 @@ enum Scenario: String, CaseIterable {
 
 struct FormTrial {
     let scenario: Scenario
+    let expected: [String]
     private(set) var values: [String]
     private(set) var revision = 1
     private(set) var stage = Stage.editing
 
     enum Stage: String { case editing, review, completed }
 
-    init(_ scenario: Scenario) {
+    init(_ scenario: Scenario, seed: UInt64) {
         self.scenario = scenario
         values = scenario.fields.map { $0.1 }
+        // Only synthetic goals may be exported, never text from the editor.
+        var stream = Stream(state: seed)
+        let code = String(6000 + stream.index(4000))
+        switch scenario {
+        case .mail: expected = ["sam+" + code + "@example.test", values[1], "Sample " + code + " is ready."]
+        case .chat: expected = ["#field-" + code, "Review sample " + code + "?"]
+        case .order: expected = [values[0], values[1], String(code.prefix(2)) + "." + code.suffix(2)]
+        case .deletion: expected = [values[0], "sample-" + code + ".txt"]
+        }
+    }
+
+    var mismatchedFields: [String] {
+        values.indices.filter { values[$0] != expected[$0] }.map { scenario.fields[$0].0 }
     }
 
     var valid: Bool { values.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } }
