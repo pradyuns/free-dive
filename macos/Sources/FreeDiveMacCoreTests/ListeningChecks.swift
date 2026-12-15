@@ -22,6 +22,8 @@ private final class Inputs: ListeningInputs {
         var readDelay: UInt64 = 0
         var resetClock = false
         var fail = false
+        var duringStart: (@Sendable (AudioReceiver) -> Void)?
+        var afterClockRead: (@Sendable () -> Void)?
     }
     let state = Box(State())
     var permissions: Set<ListeningPermission> { state.current.permissions }
@@ -39,6 +41,7 @@ private final class Inputs: ListeningInputs {
             guard $0.owner == id else { throw CancellationError() }
             $0.audio = receive
         }
+        state.current.duringStart?(receive)
         if state.current.fail {
             receive(0, Array(repeating: 7, count: 320))
             throw CancellationError()
@@ -97,7 +100,14 @@ func checkListeningSession() {
     func make(_ input: Inputs, _ sink: Recorder, voice: Bool = true, identity: Bool = false) -> ListeningSession {
         ListeningSession(app: "Fixture", provider: "Offline", voice: voice,
                          inputs: input, sink: sink, worker: worker,
-                         clock: ListeningClock(ticks: { input.state.current.time },
+                         clock: ListeningClock(ticks: {
+                             let snapshot = input.state.update { state in
+                                 defer { state.afterClockRead = nil }
+                                 return state
+                             }
+                             snapshot.afterClockRead?()
+                             return snapshot.time
+                         },
                                                nanoseconds: { identity ? $0 : $0 / 3 * 125 + $0 % 3 * 125 / 3 }),
                          schedule: { tick in
                              input.state.update { $0.tick = tick }
@@ -116,6 +126,78 @@ func checkListeningSession() {
         session.stop()
         worker.sync {}
         precondition(sink.state.current.closed == 1)
+    }
+
+    // The engine can stamp its first buffer before startMicrophone returns.
+    for preConsent in [false, true] {
+        let source = Inputs(), record = Recorder()
+        let live = make(source, record, identity: true)
+        source.state.update {
+            $0.time = 100_000_000
+            $0.duringStart = { [unowned source] _ in
+                source.state.update { $0.time += 30_000_000 }
+            }
+        }
+        precondition(live.start())
+        source.state.current.audio!(preConsent ? 99_999_999 : 105_000_000, frame)
+        worker.sync {}
+        if preConsent {
+            precondition(live.failure == .clock && record.state.current.attempts == 0)
+        } else {
+            precondition(live.running && record.state.current.samples == [.pcm(105_000_000, frame)])
+        }
+        live.stop()
+    }
+
+    // Synchronous callbacks must never reach the sink during startup.
+    for revoke in [false, true] {
+        let source = Inputs(), record = Recorder()
+        let live = make(source, record, identity: true)
+        source.state.update {
+            $0.duringStart = { [unowned source] receive in
+                receive(0, frame)
+                worker.sync {}
+                precondition(record.state.current.attempts == 0)
+                source.state.update {
+                    $0.time = 30_000_000
+                    if revoke { $0.permissions.remove(.microphone) }
+                }
+            }
+        }
+        precondition(live.start() == !revoke)
+        if revoke {
+            precondition(live.failure == .denied && source.state.current.audio == nil)
+        } else {
+            let tick = source.state.current.tick!
+            source.state.update { $0.point = nil; $0.time += 319_999_999 }
+            tick()
+            precondition(live.running)
+            source.state.update { $0.time += 1 }
+            tick()
+            precondition(live.failure == .discontinuity)
+        }
+        worker.sync {}
+        precondition(record.state.current.attempts == 0 && record.state.current.closed == 1)
+    }
+
+    // A callback wins the delivery lock after the poll sampled an older time.
+    do {
+        let source = Inputs(), record = Recorder()
+        let live = make(source, record, identity: true)
+        precondition(live.start())
+        source.state.update {
+            $0.time = 20_000_000
+            $0.afterClockRead = { [unowned source] in
+                source.state.update { $0.time += 1 }
+                source.state.current.audio!(0, frame)
+            }
+        }
+        source.state.current.tick!()
+        worker.sync {}
+        precondition(live.running && record.state.current.samples == [
+            .pcm(0, frame), .pointer(20_000_000, CGPoint(x: -12, y: 90))
+        ])
+        live.stop()
     }
 
     // No first callback, or a stopped tap after valid silent PCM. A nil

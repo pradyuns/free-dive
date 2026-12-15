@@ -93,6 +93,9 @@ public final class ListeningSession {
             _ = delivery?.checkPermissions()
         }
         guard delivery.checkPermissions() else { return false }
+        // A tap can stamp its first sample while startMicrophone is still
+        // running. Keep the permission boundary strict even for jitter.
+        let captureFrom = clock.now
         if required.contains(.microphone) {
             do {
                 try inputs.startMicrophone(delivery.id) { [weak delivery, clock] time, samples in
@@ -104,7 +107,7 @@ public final class ListeningSession {
                 return false
             }
         }
-        guard delivery.checkPermissions(), delivery.enable(now: clock.now) else { return false }
+        guard delivery.checkPermissions(), delivery.enable(captureFrom: captureFrom, now: clock.now) else { return false }
         let cancel = schedule { [weak delivery, inputs, clock] in
             guard let delivery, delivery.active, delivery.checkPermissions() else { return }
             let time = clock.now
