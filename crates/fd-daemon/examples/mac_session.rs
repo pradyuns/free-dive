@@ -1,7 +1,11 @@
 //! Mac fixture replay. Apply the stricter whole-command contract before CHA-4
 //! computes milestone distributions, without changing other providers' reports.
+//! CHA-10: `--split dev|held-out --usage <adapter trace>` scores several reserved suites
+//! of one split and one provider, with cost from the adapter's usage events.
 use fd_daemon::bench::{self, ActionKind::*, BenchEvent, EventKind::*, FailureCode};
-use std::{collections::BTreeMap, io::Read, process::ExitCode};
+use fd_daemon::prefill;
+use std::collections::{BTreeMap, BTreeSet};
+use std::{io::Read, process::ExitCode};
 
 fn passed(rows: &[BenchEvent]) -> bool {
     let first = &rows[0];
@@ -83,7 +87,91 @@ fn passed(rows: &[BenchEvent]) -> bool {
     rows.next().is_none()
 }
 
+/// Reserved in `docs/m0/CHA-10-protocol.md` before tuning. Dev and held-out are never pooled.
+const DEV: &[u64] = &[11001, 11002, 11003, 11004, 11005, 11006, 11007];
+const HELD_OUT: &[u64] = &[48271, 60917, 73406, 81655, 95032, 27118, 39884, 56243];
+const TASKS: [&str; 6] = ["grounding", "2048", "mail", "chat", "order", "deletion"];
+
+fn refuse(message: &str) -> ExitCode {
+    eprintln!("{message}");
+    ExitCode::FAILURE
+}
+
+fn median_p95(mut v: Vec<u64>) -> String {
+    v.sort_unstable();
+    let ms = |ns: u64| ns as f64 / 1e6;
+    match v.len() {
+        0 => "n=0".into(),
+        n => format!(
+            "n={n} median={:.1}ms p95~={:.1}ms",
+            ms((v[(n - 1) / 2] + v[n / 2]) / 2),
+            ms(v[(n * 95).div_ceil(100) - 1])
+        ),
+    }
+}
+
+/// CHA-10 acceptance counts over every trial, and verified rate and frame age over passed ones.
+fn acceptance(runs: &BTreeMap<String, Vec<BenchEvent>>, passed_runs: &[&str]) -> String {
+    let (mut prep, mut fin, mut interference, mut first_try) = (0, 0, 0, 0);
+    for rows in runs.values() {
+        let form = !matches!(
+            rows[0].task.trim_start_matches("stub_"),
+            "grounding" | "2048"
+        );
+        for e in rows {
+            match e.event {
+                ApprovalRequested {} if form && e.step == 2 => fin += 1,
+                ApprovalRequested {} => prep += 1,
+                StepFailed {
+                    reason:
+                        FailureCode::PhysicalMouseTakeover
+                        | FailureCode::PhysicalKeyInterrupt
+                        | FailureCode::VadBargeIn
+                        | FailureCode::EscapePressed,
+                } => interference += 1,
+                _ => {}
+            }
+        }
+    }
+    let (mut steps, mut active_ns, mut ages) = (0u64, 0u64, Vec::new());
+    for run in passed_runs {
+        let rows = &runs[*run];
+        first_try += usize::from(rows.iter().all(|e| e.attempt == 0));
+        let span = rows[rows.len() - 1].t_ns - rows[0].t_ns;
+        active_ns += span.saturating_sub(bench::summarize(rows).human_wait_ns);
+        let mut observed = 0;
+        for e in rows {
+            match e.event {
+                Observed {} => observed = e.t_ns,
+                Dispatched {} => ages.push(e.t_ns - observed),
+                EffectObserved {} => steps += 1,
+                _ => {}
+            }
+        }
+    }
+    let per_min = if active_ns == 0 {
+        0.0
+    } else {
+        steps as f64 * 60e9 / active_ns as f64
+    };
+    format!(
+        "acceptance first_try_trials={first_try} prep_prompts={prep} final_prompts={fin} interference={interference} verified_steps={steps} actions_per_min={per_min:.1} frame_age {}",
+        median_p95(ages)
+    )
+}
+
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let split = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => None,
+        ["--split", "dev", "--usage", path] => Some(("dev", DEV, path)),
+        ["--split", "held-out", "--usage", path] => Some(("held-out", HELD_OUT, path)),
+        _ => {
+            return refuse(
+                "usage: mac_session [--split dev|held-out --usage adapter.jsonl] < host.jsonl",
+            );
+        }
+    };
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() {
         return ExitCode::FAILURE;
@@ -98,40 +186,86 @@ fn main() -> ExitCode {
     }
     // A replay can end cleanly at a task boundary after the host was interrupted.
     // Validate the entire batch before publishing any timing distributions.
-    let mut expected = vec!["grounding", "2048", "mail", "chat", "order", "deletion"];
-    let mut batch = None;
+    let mut suites = BTreeMap::<u64, Vec<&str>>::new();
+    let mut stub = None;
     for rows in runs.values() {
         let first = &rows[0];
-        let key = (first.seed, first.task.starts_with("stub_"));
         let name = first.task.strip_prefix("stub_").unwrap_or(&first.task);
-        if *batch.get_or_insert(key) != key
-            || !expected.contains(&name)
+        // Without a split, the original single-suite contract holds.
+        let second_seed =
+            split.is_none() && !suites.is_empty() && !suites.contains_key(&first.seed);
+        let seen = suites.entry(first.seed).or_default();
+        if *stub.get_or_insert(first.task.starts_with("stub_")) != first.task.starts_with("stub_")
+            || !TASKS.contains(&name)
+            || seen.contains(&name)
+            || second_seed
             || rows
                 .iter()
                 .any(|e| e.task != first.task || e.seed != first.seed)
         {
-            eprintln!("Expected one run per task with a single seed and adapter mode");
-            return ExitCode::FAILURE;
+            return refuse("Expected one run per task with a single seed and adapter mode");
         }
-        expected.retain(|&task| task != name);
+        seen.push(name);
     }
-    if !expected.is_empty() {
-        eprintln!("Incomplete Mac session");
-        return ExitCode::FAILURE;
+    if suites.is_empty() || suites.values().any(|tasks| tasks.len() != TASKS.len()) {
+        return refuse("Incomplete Mac session");
+    }
+    let mut cost = None;
+    if let Some((name, reserved, path)) = split {
+        if stub == Some(true) {
+            return refuse("Stub traces are not provider results");
+        }
+        if let Some(seed) = suites.keys().find(|s| !reserved.contains(s)) {
+            return refuse(&format!("Seed {seed} is not reserved for the {name} split"));
+        }
+        let usage = std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| bench::parse_jsonl(&text).map_err(|e| e.to_string()));
+        let Ok(usage) = usage else {
+            return refuse("Invalid adapter trace");
+        };
+        let labels: BTreeSet<&str> = usage.iter().map(|e| e.task.as_str()).collect();
+        let ids: BTreeSet<&str> = usage.iter().map(|e| e.run_id.as_str()).collect();
+        let provider = match labels.into_iter().collect::<Vec<_>>()[..] {
+            [label] if label.starts_with("m0:") && !label.starts_with("m0:mock") => label,
+            _ => return refuse("Adapter trace must come from one non-mock provider"),
+        };
+        // Every host run, and only those, must have adapter events, so cost covers the batch.
+        if !ids.iter().copied().eq(runs.keys().map(String::as_str)) {
+            return refuse("Adapter trace runs do not match the host trace");
+        }
+        println!("split={name} suites={} provider={provider}", suites.len());
+        cost = Some(prefill::cache_report(&usage));
     }
     let total = runs.len();
-    let mut passed_count = 0;
     let mut accepted = Vec::new();
+    let mut passed_runs = Vec::new();
     let mut failed_wait = 0;
-    for rows in runs.into_values() {
-        if passed(&rows) {
-            accepted.extend(rows);
-            passed_count += 1;
+    for (id, rows) in &runs {
+        if passed(rows) {
+            accepted.extend(rows.iter().cloned());
+            passed_runs.push(id.as_str());
         } else {
-            failed_wait += bench::summarize(&rows).human_wait_ns;
+            failed_wait += bench::summarize(rows).human_wait_ns;
         }
     }
+    let passed_count = passed_runs.len();
     println!("trials={total} passed={passed_count} failed_wait_ns={failed_wait}");
+    println!("{}", acceptance(&runs, &passed_runs));
+    if let Some(c) = cost {
+        if c.unknown_cost_calls > 0 {
+            println!(
+                "cost=unknown ({} of {} calls)",
+                c.unknown_cost_calls, c.calls
+            );
+        } else {
+            let per_trial = c.cost_micro_usd / total as u64;
+            println!(
+                "cost_micro_usd={} per_trial={per_trial} calls={}",
+                c.cost_micro_usd, c.calls
+            );
+        }
+    }
     println!("Successful trials only\n{}", bench::summarize(&accepted));
     if passed_count == total {
         ExitCode::SUCCESS
