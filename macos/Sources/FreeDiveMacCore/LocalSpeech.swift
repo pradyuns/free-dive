@@ -11,10 +11,21 @@ package final class SpeechPackets: @unchecked Sendable {
     private var previous: UInt64?
     private var count = 0
     private var claimed = false
-    private let channel = AsyncThrowingStream<[Int16], Error>.makeStream(
-        bufferingPolicy: .bufferingOldest(32))
+    private typealias Stream = AsyncThrowingStream<[Int16], Error>
+    private let channel: (stream: Stream, continuation: Stream.Continuation)
 
-    package init() {}
+    package init() { channel = Stream.makeStream(bufferingPolicy: .bufferingOldest(32)) }
+
+    // A finite offline snapshot has no concurrent consumer during replay.
+    // Keep the live producer's overflow policy unchanged.
+    package init(snapshot: [[Int16]]) throws {
+        guard (1...1000).contains(snapshot.count) else { throw Failure.invalid }
+        channel = Stream.makeStream(bufferingPolicy: .bufferingOldest(snapshot.count))
+        for (index, samples) in snapshot.enumerated() {
+            try append(startNs: UInt64(index) * 20_000_000, samples: samples)
+        }
+        try release()
+    }
 
     #if SPEECH_PACKET_CHECKS
     package var testPackets: AsyncThrowingStream<[Int16], Error> { channel.stream }

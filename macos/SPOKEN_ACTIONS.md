@@ -205,3 +205,71 @@ with no guarantee of cold OS caches.
 This small synthetic suite uses one voice, spliced pauses and low-level
 stationary noise. It cannot establish safe live behavior or characterize
 other voices, room conditions or overlapping speakers.
+
+## Opt-in hands-free preview
+
+Run `macos/run-spoken-actions adaptive` on the same offline setup. It runs
+the original 23 cases in order, followed by six controls. They cover negation
+after 260, 340 and 940 ms, negation over noise after 760 ms, a split draft
+at 940 ms, and two successive 700 ms pauses separating a send request,
+“Actually lunch today” and “Do not send it”.
+
+The original stream continues through the 1,000 ms gate. At 160 ms of
+detected quiet, a second local recognizer starts decoding a snapshot of
+**all** packets so far. Its text is eligible for the read-only preview
+model on the first quiet packet at or after 260 ms with a result available.
+Starting the copy at 280 ms in a pilot left too little time for decoding.
+The first resumed voiced packet clears the model and cancels any pending
+decode before publication. A cancelled task cannot publish into a later
+pause. Subsequent snapshots include the correction. This costs another
+decode per qualifying pause and retains up to 20 seconds of PCM in memory.
+
+Only the independent original stream feeds the existing final-only
+proposal checks. A correction can invalidate a send without supplying
+a new routable message. No preview is promoted, even if its words match
+the final. A complete request and the same request followed by a delayed
+veto are indistinguishable until speech resumes. We found no reliable
+earlier gate for a subset here. Pauses beyond the original gate remain a
+risk.
+
+Each JSON `previews` entry records text and elapsed `readyMs`, with
+`retractedMs` on resumed speech. `superseded` counts attempts dropped before
+display on resumption. `speechEndToPreviewMs` and `previewExact` score the
+last unretracted preview against the full reference, separately from
+final verification. The run fails on a missing, stale or incorrect last
+preview or a preview on noise. This measures display model availability.
+There is no rendered UI, human perception measurement, approval or dispatch.
+
+### Local adaptive result, arm64 debug
+
+**Expect a nonzero exit on this setup.** The 940 ms split draft stopped at
+2,500 ms after “Draft a message to Alice”, before the body. The last voiced
+packet ended at 1,500 ms. The RMS detector can count quiet speech edges as
+part of the pause. Both the preview and final missed the suffix. There was
+one unexpected hold and no incorrect proposal. The 940 ms veto survived.
+The twice-revised request retracted both earlier previews, ended in “Do not
+send it” and produced no proposal. The pilot and retained run matched on all
+29 PCM hashes, stop times and proposal decisions.
+
+| Cases | Verified | Exact last preview / speech | Published | Retracted | Superseded before display |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original | 23/23 | 22/22 | 38 | 16 | 1 |
+| Additional | 5/6 | 5/6 | 11 | 5 | 1 |
+
+All 21 retracted texts matched prefixes of the normalized final transcripts.
+They were incomplete. Noise alone produced no preview. Neither recognizer
+reported errors. Worst packet lateness was 71.9 ms.
+
+Times in ms from reference speech end, using verified speech only.
+The failed draft is excluded from timing and counted above.
+
+| Cases | Preview ready | Independent final | Verified proposal or hold |
+| --- | ---: | ---: | ---: |
+| First draft | 293.2 | 1,033.9 | 1,034.6 |
+| Original later median (21) | 290.5 | 1,021.9 | 1,022.1 |
+| Additional median (5) | 252.1 | 970.8 | 970.9 |
+
+On the 22 original speech turns, preview readiness ranged from 247.3 to
+384.8 ms, with a median of 290.8 ms. The median paired lead over verification
+was 727.6 ms. Starting decoding earlier increased retractions from 13 to 16
+on those turns compared with the pilot. This is a feedback gain only.
