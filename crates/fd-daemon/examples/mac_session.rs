@@ -2,10 +2,13 @@
 //! computes milestone distributions, without changing other providers' reports.
 //! CHA-10: `--split <name> --usage <adapter trace>` scores several reserved suites of one
 //! split, mode and provider, with cost from the adapter's usage events.
+#[path = "m0/stops.rs"]
+mod stops;
 use fd_daemon::bench::{self, ActionKind::*, BenchEvent, EventKind::*, FailureCode};
 use fd_daemon::prefill;
 use std::collections::{BTreeMap, BTreeSet};
 use std::{io::Read, process::ExitCode};
+use stops::{Reason, Stop};
 
 fn passed(rows: &[BenchEvent]) -> bool {
     let first = &rows[0];
@@ -268,6 +271,8 @@ fn main() -> ExitCode {
             return refuse("Adapter trace runs do not match the host trace");
         }
         println!("split={name} suites={} provider={provider}", suites.len());
+        let evidence = std::fs::read_to_string(stops::path(path)).unwrap_or_default();
+        println!("{}", stop_report(&usage, &evidence));
         cost = Some(prefill::cache_report(&usage));
     }
     let total = runs.len();
@@ -324,5 +329,118 @@ fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+// A null usage cost alone does not prove a subsequent observation was blocked.
+fn stop_report(rows: &[BenchEvent], evidence: &str) -> String {
+    let mut reasons = BTreeMap::new();
+    for line in evidence.lines() {
+        let Ok(stop) = serde_json::from_str::<Stop>(line) else {
+            reasons.clear();
+            break;
+        };
+        reasons
+            .entry((stop.run_id, stop.frame_id, stop.t_ns))
+            .and_modify(|r| *r = None)
+            .or_insert(Some(stop.reason));
+    }
+    let [
+        mut unknown,
+        mut budget,
+        mut png,
+        mut scale,
+        mut other,
+        mut unclassified,
+    ] = [0usize; 6];
+    for row in rows {
+        if !matches!(
+            row.event,
+            StepFailed {
+                reason: FailureCode::SafetyBlocked
+            }
+        ) {
+            continue;
+        }
+        let reason = row.frame_id.and_then(|frame| {
+            reasons
+                .remove(&(row.run_id.clone(), frame, row.t_ns))
+                .flatten()
+        });
+        match reason {
+            Some(Reason::UnknownCost) => unknown += 1,
+            Some(Reason::BudgetReached) => budget += 1,
+            Some(Reason::InvalidPng) => png += 1,
+            Some(Reason::InvalidScale) => scale += 1,
+            Some(Reason::InvalidAudio | Reason::MissingInstruction) => other += 1,
+            None => unclassified += 1,
+        }
+    }
+    format!(
+        "adapter_blocks unknown_cost={unknown} budget_reached={budget} invalid_png={png} invalid_scale={scale} other={other} unclassified={unclassified}"
+    )
+}
+
+#[test]
+fn only_matching_explicit_evidence_classifies_blocks() {
+    let row = BenchEvent {
+        run_id: "r".into(),
+        task: "m0:mock".into(),
+        seed: 0,
+        step: 0,
+        attempt: 0,
+        frame_id: Some(7),
+        t_ns: 1,
+        event: StepFailed {
+            reason: FailureCode::SafetyBlocked,
+        },
+    };
+    let unknown_usage = BenchEvent {
+        event: Usage {
+            call: bench::UsageCall::Complete,
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            cost_micro_usd: None,
+        },
+        ..row.clone()
+    };
+    assert!(stop_report(&[unknown_usage, row.clone()], "").contains(
+        "unknown_cost=0 budget_reached=0 invalid_png=0 invalid_scale=0 other=0 unclassified=1"
+    ));
+    let rows: Vec<_> = (1..=5)
+        .map(|t_ns| BenchEvent {
+            t_ns,
+            ..row.clone()
+        })
+        .collect();
+    let evidence = [
+        "unknown_cost",
+        "budget_reached",
+        "invalid_png",
+        "invalid_scale",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, reason)| {
+        serde_json::json!({
+            "run_id":"r", "frame_id":7, "t_ns":i+1, "reason":reason
+        })
+        .to_string()
+    })
+    .collect::<Vec<_>>()
+    .join("\n");
+    assert_eq!(
+        stop_report(&rows, &evidence),
+        "adapter_blocks unknown_cost=1 budget_reached=1 invalid_png=1 invalid_scale=1 other=0 unclassified=1"
+    );
+    for missing in [
+        String::new(),
+        evidence.replace("\"r\"", "\"other\""),
+        format!("{evidence}\n{evidence}"),
+        format!("{evidence}\ninvalid"),
+    ] {
+        assert!(stop_report(&rows, &missing).ends_with("unclassified=5"));
     }
 }

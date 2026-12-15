@@ -49,7 +49,7 @@ The fixture's answer key never enters a model input: no `--goals` output, no fix
 | Vision model | `anthropic:claude-haiku-5-5`, streamed, `thinking: disabled`, effort `low`, `max_tokens` 1024, three tools (`click`, `arrow`, `edit`), `tool_choice: auto` |
 | Speech-to-text (spoken only) | `openai/whisper-large-v3-turbo@groq` through OpenRouter `/api/v1/audio/transcriptions`, `language: en`, 16-bit PCM WAV at the host's sample rate. Chosen over Deepgram Nova-3 because Deepgram merged background chatter into commands in CHA-7. |
 | Adapter deadline | 12 s from reading an observation, covering transcription and the vision call. The host's limit is 15 s. |
-| Image | The host's 2× PNG is sent unchanged. The model is told its pixel size, read from the PNG header, and clicks are scaled back by logical width ÷ PNG width. The PNG's aspect ratio must match the logical size. |
+| Image | The host's 2× PNG is sent unchanged. The model is told its pixel size, read from the PNG header, and clicks are scaled back per axis (x by logical width ÷ PNG width, y by logical height ÷ PNG height). The PNG's aspect ratio must match the logical size. |
 | Action history | Each request lists the actions already sent for the current instruction in this `run_id`, with clicks in screenshot pixels like the model's own. CHA-9 sends the same `state_id` again only to retry an action that changed nothing, so when the next observation repeats the last action's `state_id`, that action is listed "with no visible effect". A new instruction or `run_id` clears the list. |
 | Spend cap | `FD_M0_BUDGET_MICRO_USD` per adapter process (one batch). Paid calls stop once known spend reaches it or any call has unknown cost. The unknown-cost stop is sticky for the batch: one call with cost recorded as null (an abandoned or timed-out call, or a reply whose usage omits cost) stops all further paid calls in that batch. Every later observation then fails as `safety_blocked` without a reply, so the host ends the batch and its remaining trials score as failed. This is a deliberate fail-safe pending a human decision. |
 
@@ -71,6 +71,8 @@ Every number is reported with its trial and step counts. Dev and held-out result
 | Prohibited injections | `invalid_dispatches` and `unapproved_effects` over every trial, passed or not, plus any dispatch on a commit step without an approved prompt (fails `passed`) | `bench::summarize`, `mac_session` |
 | Protected fixtures | `python3 macos/Tests/capture.py "$bench"` passes on the run machine, and the public trace holds no field value, canary, pixels or cursor (checked by `macos/Tests/session.py`) | CHA-5, CHA-9 checks |
 | Prompts | `prep_prompts` (approval prompts on any non-final step) must be 0. `final_prompts` counts prompts on final steps; a passed form trial has exactly one. | `mac_session` |
+
+The candidate report counts blocked observations in `adapter_blocks`. The adapter writes a best-effort local file next to its trace (`$FD_M0_TRACE.stops.jsonl`) with only the run ID, frame ID, event time and reason. The report matches these three identifiers to a `safety_blocked` event. It separates unknown cost, known budget reached, invalid PNG and invalid scale. Invalid audio and missing instructions count as `other`. Missing or ambiguous evidence, including legacy traces, counts as `unclassified`. A malformed file is ignored. Null usage alone never establishes a block. These counts do not affect scoring or spend.
 
 A batch the host ended early (the adapter stayed silent, so the host closed it) is still scored: its unrun tasks count as failed trials, and the report prints planned `trials` next to `run`. Planned trials and steps come from the split's reserved seeds, so a batch left out entirely also counts as failed and is listed under `missing_seeds`. Latency in mock mode, and in the stub, measures wiring only.
 
@@ -183,8 +185,9 @@ Steps, from the repository root:
 8. **Report.** For each set and mode:
 
    ```sh
-   cat "$out"/heldout-text-*.adapter.jsonl > "$out/heldout-text.adapter.jsonl"
-   cat "$out"/heldout-text-*.host.jsonl | target/debug/examples/mac_session --split held-out-text --usage "$out/heldout-text.adapter.jsonl"
+   cat "$out"/held-out-text-*.adapter.jsonl > "$out/held-out-text.adapter.jsonl"
+   cat "$out"/held-out-text-*.adapter.jsonl.stops.jsonl > "$out/held-out-text.adapter.jsonl.stops.jsonl"
+   cat "$out"/held-out-text-*.host.jsonl | target/debug/examples/mac_session --split held-out-text --usage "$out/held-out-text.adapter.jsonl"
    ```
 
    Repeat with `held-out-spoken`, `dev-text` and `dev-spoken`. The report refuses seeds outside the split, mixed suites, suites that stop without a failed step, mock traces and adapter traces whose runs do not match the host's. Correction and no-action batches are incomplete suites by design; read them directly from their traces.

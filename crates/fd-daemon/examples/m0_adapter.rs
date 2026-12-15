@@ -4,6 +4,8 @@
 //! Nothing but replies goes to stdout. Configuration and keys come from the environment.
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+#[path = "m0/stops.rs"]
+mod stops;
 use fd_daemon::bench::{ActionKind, BenchEvent, EventKind, FailureCode, UsageCall};
 use fd_daemon::prefill::{Provider, StreamState, usd_to_micros};
 use serde::{Deserialize, Serialize};
@@ -12,6 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
+use stops::{Reason, Stop};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Covers transcription and the vision call. The host gives up at 15 s.
@@ -262,6 +265,7 @@ struct Sink {
     events: RefCell<Vec<(u64, EventKind)>>,
     /// A paid call that has started and not yet recorded its usage.
     in_flight: Cell<Option<UsageCall>>,
+    stop: Cell<Option<Reason>>,
 }
 
 impl Sink {
@@ -318,7 +322,7 @@ struct Run {
 async fn handle<B: Backend>(
     b: &B,
     run: &Run,
-    paid: bool,
+    spend_stop: Option<Reason>,
     obs: &Observation,
     sink: &Sink,
 ) -> Outcome {
@@ -326,18 +330,25 @@ async fn handle<B: Backend>(
         sink.fail(reason);
         Outcome::default()
     };
+    let block = |reason| {
+        sink.stop.set(Some(reason));
+        fail(FailureCode::SafetyBlocked)
+    };
     let Some(png) = png_size(&obs.png) else {
-        return fail(FailureCode::SafetyBlocked);
+        return block(Reason::InvalidPng);
     };
     let (sx, sy) = (f64::from(png.0) / obs.width, f64::from(png.1) / obs.height);
-    if !(sx.is_finite() && sx > 0.0 && (sx - sy).abs() < 0.01) || !paid {
-        return fail(FailureCode::SafetyBlocked);
+    if !(sx.is_finite() && sx > 0.0 && (sx - sy).abs() < 0.01) {
+        return block(Reason::InvalidScale);
+    }
+    if let Some(reason) = spend_stop {
+        return block(reason);
     }
     let new = match (&obs.instruction, &obs.audio) {
         (Some(text), None) => Some(text.clone()),
         (None, Some(audio)) => {
             let Some(wav) = wav(audio) else {
-                return fail(FailureCode::SafetyBlocked);
+                return block(Reason::InvalidAudio);
             };
             sink.in_flight.set(Some(UsageCall::Stt));
             let (ok, v) = b.transcribe(&wav).await;
@@ -360,7 +371,7 @@ async fn handle<B: Backend>(
         _ => None,
     };
     let Some(instruction) = new.as_deref().or(run.instruction.as_deref()) else {
-        return fail(FailureCode::SafetyBlocked);
+        return block(Reason::MissingInstruction);
     };
     let history = if new.is_some() && new != run.instruction {
         &[][..]
@@ -404,6 +415,7 @@ async fn serve<B: Backend>(
     input: impl AsyncBufRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
     trace: &mut impl std::io::Write,
+    mut record_stop: impl FnMut(Stop),
 ) -> std::io::Result<()> {
     let task = format!("m0:{}", backend.label());
     let (mut spent, mut unknown) = (0u64, false);
@@ -439,13 +451,20 @@ async fn serve<B: Backend>(
             start: Instant::now(),
             events: RefCell::default(),
             in_flight: Cell::new(None),
+            stop: Cell::new(None),
         };
-        let paid = !unknown && spent < budget_micro_usd;
+        let spend_stop = if unknown {
+            Some(Reason::UnknownCost)
+        } else if spent >= budget_micro_usd {
+            Some(Reason::BudgetReached)
+        } else {
+            None
+        };
         // A newer observation, or the host closing, abandons this one: its late result
         // is dropped with the future and can never answer the newer token.
         let mut newer = None;
         let outcome = tokio::select! {
-            done = tokio::time::timeout(deadline, handle(backend, &run, paid, &obs, &sink)) => done.ok(),
+            done = tokio::time::timeout(deadline, handle(backend, &run, spend_stop, &obs, &sink)) => done.ok(),
             line = lines.next_line() => {
                 newer = Some(line?);
                 None
@@ -487,6 +506,20 @@ async fn serve<B: Backend>(
                     Some(c) => spent = spent.saturating_add(c),
                     None => unknown = true,
                 }
+            }
+            if matches!(
+                event,
+                EventKind::StepFailed {
+                    reason: FailureCode::SafetyBlocked
+                }
+            ) && let Some(reason) = sink.stop.take()
+            {
+                record_stop(Stop {
+                    run_id: obs.run_id.clone(),
+                    frame_id: obs.frame_id,
+                    t_ns,
+                    reason,
+                });
             }
             let row = BenchEvent {
                 run_id: obs.run_id.clone(),
@@ -696,9 +729,10 @@ async fn main() -> ExitCode {
             .write(true)
             .create_new(true)
             .open(&path)
+            .map(|trace| (trace, stops::path(&path)))
             .map_err(|e| format!("{path}: {e}"))
     });
-    let (config, mut trace) = match (config, trace) {
+    let (config, (mut trace, path)) = match (config, trace) {
         (Ok(c), Ok(t)) => (c, t),
         (Err(e), _) | (_, Err(e)) => {
             eprintln!("m0_adapter: {e}");
@@ -707,15 +741,27 @@ async fn main() -> ExitCode {
     };
     let input = tokio::io::BufReader::new(tokio::io::stdin());
     let output = tokio::io::stdout();
+    // Diagnostics are best effort. Never overwrite a file or interrupt a batch.
+    let mut sidecar = std::fs::File::create_new(path).ok();
+    let record = |stop: Stop| {
+        use std::io::Write;
+        if let Some(file) = &mut sidecar
+            && writeln!(file, "{}", serde_json::to_string(&stop).unwrap()).is_err()
+        {
+            sidecar = None;
+        }
+    };
     let served = match config {
         None => {
             let mock = Mock {
                 endless: true,
                 ..Mock::default()
             };
-            serve(&mock, u64::MAX, DEADLINE, input, output, &mut trace).await
+            serve(&mock, u64::MAX, DEADLINE, input, output, &mut trace, record).await
         }
-        Some((live, budget)) => serve(&live, budget, DEADLINE, input, output, &mut trace).await,
+        Some((live, budget)) => {
+            serve(&live, budget, DEADLINE, input, output, &mut trace, record).await
+        }
     };
     match served {
         Ok(()) => ExitCode::SUCCESS,
@@ -800,6 +846,16 @@ mod tests {
         deadline: Duration,
         script: F,
     ) -> Vec<BenchEvent> {
+        with_stops(m, budget, deadline, script).await.0
+    }
+
+    async fn with_stops<F: AsyncFnOnce(Host)>(
+        m: &Mock,
+        budget: u64,
+        deadline: Duration,
+        script: F,
+    ) -> (Vec<BenchEvent>, Vec<Stop>) {
+        let mut stops = Vec::new();
         let (adapter, host) = tokio::io::duplex(1 << 22);
         let (ar, aw) = tokio::io::split(adapter);
         let (hr, hw) = tokio::io::split(host);
@@ -809,12 +865,21 @@ mod tests {
         };
         let mut trace = Vec::new();
         let (served, ()) = tokio::join!(
-            serve(m, budget, deadline, BufReader::new(ar), aw, &mut trace),
+            serve(
+                m,
+                budget,
+                deadline,
+                BufReader::new(ar),
+                aw,
+                &mut trace,
+                |stop| stops.push(stop)
+            ),
             script(host)
         );
         served.unwrap();
-        fd_daemon::bench::parse_jsonl(std::str::from_utf8(&trace).unwrap())
-            .expect("trace is CHA-4 JSONL")
+        let rows = fd_daemon::bench::parse_jsonl(std::str::from_utf8(&trace).unwrap())
+            .expect("trace is CHA-4 JSONL");
+        (rows, stops)
     }
 
     fn failures(trace: &[BenchEvent]) -> Vec<FailureCode> {
@@ -906,17 +971,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn png_whose_shape_disagrees_with_the_logical_size_is_never_scaled() {
+    async fn invalid_png_and_scale_make_no_calls() {
         let m = Mock::default();
-        reply(&m, "click", json!({"x": 10, "y": 10}));
-        let trace = session(&m, u64::MAX, DEADLINE, async |mut h: Host| {
+        let (trace, stops) = with_stops(&m, u64::MAX, DEADLINE, async |mut h: Host| {
             h.send(&obs("t1", "r1", json!({"png": png(1728, 1728)})))
                 .await;
+            assert_eq!(h.reply(QUICK).await, None);
+            h.send(&obs("t2", "r1", json!({"png": "bad"}))).await;
             assert_eq!(h.reply(QUICK).await, None);
         })
         .await;
         assert!(m.bodies.borrow().is_empty());
-        assert_eq!(failures(&trace), [FailureCode::SafetyBlocked]);
+        assert_eq!(failures(&trace), [FailureCode::SafetyBlocked; 2]);
+        assert_eq!(stops[0].reason, Reason::InvalidScale);
+        assert_eq!(stops[1].reason, Reason::InvalidPng);
+        assert_eq!(stops[1].t_ns, trace[1].t_ns);
     }
 
     #[tokio::test]
@@ -1259,24 +1328,56 @@ mod tests {
             click.replace("\"usage\":{\"output_tokens\":0}", "\"usage\":{}"),
         );
         reply(&m, "click", json!({"x": 1, "y": 1}));
-        let trace = session(&m, u64::MAX, DEADLINE, async |mut h: Host| {
+        let (trace, stops) = with_stops(&m, u64::MAX, DEADLINE, async |mut h: Host| {
             h.send(&obs("t1", "r1", json!({}))).await;
             assert!(h.reply(QUICK * 10).await.is_some());
             h.send(&obs("t2", "r1", json!({}))).await;
             assert_eq!(h.reply(QUICK).await, None);
+            h.send(&obs("t3", "r2", json!({"png":"bad"}))).await;
+            assert_eq!(h.reply(QUICK).await, None);
+            h.send(&obs("t4", "r2", json!({}))).await;
+            assert_eq!(h.reply(QUICK).await, None);
         })
         .await;
+        assert_eq!(stops[0].reason, Reason::UnknownCost);
+        assert_eq!(stops[1].reason, Reason::InvalidPng);
+        assert_eq!(stops[2].reason, Reason::UnknownCost);
+        assert_eq!(m.bodies.borrow().len(), 1);
         assert_eq!(costs(&trace), [(UsageCall::Complete, None)]);
-        assert_eq!(failures(&trace), [FailureCode::SafetyBlocked]);
+        assert_eq!(failures(&trace), [FailureCode::SafetyBlocked; 3]);
 
         let m = Mock::default();
         reply(&m, "click", json!({"x": 1, "y": 1}));
-        session(&m, 0, DEADLINE, async |mut h: Host| {
+        let (trace, stops) = with_stops(&m, 0, DEADLINE, async |mut h: Host| {
             h.send(&obs("t1", "r1", json!({}))).await;
             assert_eq!(h.reply(QUICK).await, None);
         })
         .await;
         assert!(m.bodies.borrow().is_empty());
+        assert!(costs(&trace).is_empty());
+        assert_eq!(stops[0].reason, Reason::BudgetReached);
+    }
+
+    #[tokio::test]
+    async fn known_spend_at_cap_blocks_the_next_run() {
+        let m = Mock::default();
+        let click = sse_tool("click", &json!({"x": 1, "y": 1}), "tool_use");
+        raw(
+            &m,
+            Duration::ZERO,
+            click.replace("\"input_tokens\":0", "\"input_tokens\":10"),
+        );
+        let (trace, stops) = with_stops(&m, 1, DEADLINE, async |mut h: Host| {
+            h.send(&obs("t1", "r1", json!({}))).await;
+            assert!(h.reply(QUICK * 10).await.is_some());
+            h.send(&obs("t2", "r2", json!({}))).await;
+            assert_eq!(h.reply(QUICK).await, None);
+        })
+        .await;
+        assert_eq!(costs(&trace), [(UsageCall::Complete, Some(1))]);
+        assert_eq!(m.bodies.borrow().len(), 1);
+        assert_eq!(stops[0].reason, Reason::BudgetReached);
+        assert_eq!(stops[0].run_id, "r2");
     }
 
     #[test]
