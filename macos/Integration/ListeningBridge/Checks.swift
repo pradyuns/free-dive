@@ -49,6 +49,28 @@ private final class Probe: ListeningSink {
     }
 }
 
+private func checkInFlightSend(_ audio: ListeningSample) throws {
+    let gate = MockListeningSink.SendGate()
+    let sink = try MockListeningSink(generation: 3, gate: gate)
+    let cancelled = DispatchSemaphore(value: 0)
+    let group = DispatchGroup()
+    let queue = DispatchQueue.global()
+    queue.async(group: group) {
+        // Admission already succeeded. Only Rust can reject this parked packet.
+        expect(.cancelled) { try sink.send(audio) }
+    }
+    precondition(gate.borrowed.wait(timeout: .now() + 5) == .success, "PCM never admitted")
+    queue.async(group: group) {
+        sink.cancel()
+        cancelled.signal()
+    }
+    precondition(cancelled.wait(timeout: .now() + 5) == .success, "Cancel blocked behind PCM")
+    queue.async(group: group) { sink.close() }
+    precondition(gate.closeWaiting.wait(timeout: .now() + 5) == .success, "Close never contended")
+    gate.resume.signal()
+    precondition(group.wait(timeout: .now() + 5) == .success, "Teardown stalled")
+}
+
 @main
 enum Checks {
     @MainActor
@@ -63,6 +85,7 @@ enum Checks {
 
         let frame = [Int16](repeating: -3, count: 320)
         let audio = ListeningSample.pcm(1, frame)
+        try checkInFlightSend(audio)
         let sink = try MockListeningSink(generation: 1)
         expect(.invalid) { try sink.send(.pcm(1, [0])) }
         expect(.invalid) { try sink.send(.pointer(1, CGPoint(x: Double.nan, y: 0))) }
@@ -80,7 +103,7 @@ enum Checks {
 
         let start: UInt64 = 80_000_000
         let packet: UInt64 = 20_000_000
-        for scenario in ["stop", "loss", "denied", "stale", "preSession", "noStartup", "silentThenLost"] {
+        for scenario in ["stop", "loss", "denied", "stale", "preSession", "lateAudio", "noStartup", "silentThenLost"] {
             let inputs = Inputs()
             let probe = Probe(try MockListeningSink(generation: 2))
             let worker = DispatchQueue(label: "check.delivery")
@@ -106,6 +129,19 @@ enum Checks {
                 worker.sync {}
                 precondition(!session.running && session.failure == .clock)
                 precondition(inputs.stopCount == 1 && probe.log == ["cancel", "close"])
+                continue
+            }
+            if scenario == "lateAudio" {
+                now.withLock { $0 += packet }
+                inputs.receive!(start, frame)
+                worker.sync {}
+                precondition(session.running && probe.log == ["send"])
+                // Contiguous sample stamps isolate arrival expiry from packet gaps. No poll.
+                now.withLock { $0 += 320_000_000 }
+                inputs.receive!(start + packet, frame)
+                worker.sync {}
+                precondition(!session.running && session.failure == .discontinuity, "Late PCM revived capture")
+                precondition(inputs.stopCount == 1 && probe.log == ["send", "cancel", "close"])
                 continue
             }
             if scenario == "noStartup" || scenario == "silentThenLost" {
