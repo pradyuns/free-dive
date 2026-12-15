@@ -95,7 +95,7 @@ package final class WindowCaptureGate {
     private var sequence: UInt64?
     private var generation: UInt64 = 0
     private var scope: CaptureScope?
-    private var suspended = false
+    package private(set) var isSuspended = false
     private var resumeRequested = false
     private var active: UUID?
     private var stagedAt: UInt64?
@@ -116,12 +116,12 @@ package final class WindowCaptureGate {
 
     package func suspend() {
         invalidate()
-        suspended = true
+        isSuspended = true
         resumeRequested = false
     }
 
     package func requestResume() {
-        if suspended { resumeRequested = true }
+        if isSuspended { resumeRequested = true }
     }
 
     package func observe(_ next: CaptureScope, sequence serial: UInt64) {
@@ -130,9 +130,9 @@ package final class WindowCaptureGate {
         guard next.generation >= generation else { return suspend() }
         generation = next.generation
         guard next.safe(for: selected) else { return suspend() }
-        if suspended {
+        if isSuspended {
             guard resumeRequested else { return }
-            suspended = false
+            isSuspended = false
             resumeRequested = false
         }
         if var previous = scope, previous != next {
@@ -145,18 +145,33 @@ package final class WindowCaptureGate {
     }
 
     package func begin() -> CaptureTicket? {
-        guard let scope, let sequence, !suspended else { return nil }
+        guard let scope, let sequence, !isSuspended else { return nil }
         let ticket = CaptureTicket(scope: scope, sequence: sequence)
         active = ticket.id
         queued.removeAll()
         return ticket
     }
 
+    /// Only a known cancellation or optional request error can skip a frame.
+    /// Never clear a newer ticket or release an intervening privacy latch.
+    package func skipIfRecoverable(_ error: Error, ticket: CaptureTicket) -> Bool {
+        guard error is CancellationError || error as? CaptureFailure == .invalidCrop else {
+            suspend()
+            return false
+        }
+        if active == ticket.id { active = nil }
+        return !isSuspended
+    }
+
+    package enum StageCheckpoint { case prepared, encoded }
+
     /// Require a second observation after acquisition, then recheck the ticket
     /// after background processing. Starting a newer capture supersedes this one.
-    package func stage(_ raw: CGImage, ticket: CaptureTicket, crop: CGRect?, speechOnset: Bool) async throws {
+    package func stage(_ raw: CGImage, ticket: CaptureTicket, crop: CGRect?, speechOnset: Bool,
+                       checkpoint: (StageCheckpoint) -> Void = { _ in }) async throws {
         guard active == ticket.id, let sequence, sequence > ticket.sequence else { return }
         let result = try await CaptureRaster.prepare(raw, scope: ticket.scope, crop: crop)
+        checkpoint(.prepared)
         guard active == ticket.id else { return }
         let destinations = [CaptureDestination.upload, .prefill].filter {
             speechOnset || delivered[$0] != result.fingerprint
@@ -167,6 +182,8 @@ package final class WindowCaptureGate {
         }
         try Task.checkCancellation()
         let frame = try await result.encode()
+        checkpoint(.encoded)
+        try Task.checkCancellation()
         guard active == ticket.id else { return }
         active = nil
         fingerprint = result.fingerprint

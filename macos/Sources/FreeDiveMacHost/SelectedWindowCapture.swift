@@ -31,7 +31,7 @@ final class SelectedWindowCapture {
 
     /// No screen discovery, permission prompts, display fallback or child
     /// windows. Older macOS versions cannot explicitly disable child windows.
-    enum CaptureStatus { case busy, blocked, processed }
+    enum CaptureStatus { case busy, blocked, skipped, processed }
 
     func capture(_ source: SCWindow, crop: CGRect?, speechOnset: Bool) async -> CaptureStatus {
         guard !acquiring else { return .busy }
@@ -58,13 +58,16 @@ final class SelectedWindowCapture {
         defer { acquiring = false }
         do {
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-            try Task.checkCancellation()
+            guard CGPreflightScreenCaptureAccess(), image.width == config.width,
+                  image.height == config.height else { return block() }
             refreshPolicy()
-            try await gate.stage(image, ticket: ticket, crop: crop, speechOnset: speechOnset)
             try Task.checkCancellation()
-            return .processed
+            try await gate.stage(image, ticket: ticket, crop: crop, speechOnset: speechOnset)
+            return gate.isSuspended ? .blocked : .processed
         } catch {
-            return block()
+            guard CGPreflightScreenCaptureAccess() else { return block() }
+            refreshPolicy()
+            return gate.skipIfRecoverable(error, ticket: ticket) ? .skipped : .blocked
         }
     }
 

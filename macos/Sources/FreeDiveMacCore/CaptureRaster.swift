@@ -4,7 +4,7 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-enum CaptureFailure: Error { case geometry, raster, encoding }
+enum CaptureFailure: Error { case invalidCrop, geometry, raster, encoding }
 
 struct FrameFingerprint: Equatable, Sendable {
     let overview: SHA256.Digest
@@ -71,9 +71,11 @@ struct CaptureRaster: Sendable {
     static func prepare(_ raw: CGImage, scope: CaptureScope, crop: CGRect?) async throws -> CaptureRaster {
         let region = scope.frame
         guard (region.width * scope.scale).rounded() == CGFloat(raw.width),
-              (region.height * scope.scale).rounded() == CGFloat(raw.height),
-              crop.map({ $0.validCaptureRect && region.contains($0) }) ?? true else {
+              (region.height * scope.scale).rounded() == CGFloat(raw.height) else {
             throw CaptureFailure.geometry
+        }
+        if let crop, !crop.validCaptureRect || !region.contains(crop) {
+            throw CaptureFailure.invalidCrop
         }
         let masks = scope.masks.filter { $0.intersects(region) }.map { $0.intersection(region) }
         let elements = scope.elements.filter { element in !masks.contains { $0.intersects(element.bounds) } }
@@ -93,8 +95,8 @@ struct CaptureRaster: Sendable {
             let pixels = crop.offsetBy(dx: -region.minX, dy: -region.minY)
                 .applying(CGAffineTransform(scaleX: sx, y: sy)).integral
                 .intersection(CGRect(x: 0, y: 0, width: raw.width, height: raw.height))
-            guard pixels.width <= 2048, pixels.height <= 2048,
-                  let part = clean.cropping(to: pixels) else { throw CaptureFailure.geometry }
+            guard pixels.width <= 2048, pixels.height <= 2048 else { throw CaptureFailure.invalidCrop }
+            guard let part = clean.cropping(to: pixels) else { throw CaptureFailure.geometry }
             let actual = pixels.applying(CGAffineTransform(scaleX: 1 / sx, y: 1 / sy))
                 .offsetBy(dx: region.minX, dy: region.minY)
             let zoom = try bitmap(part.width, part.height)

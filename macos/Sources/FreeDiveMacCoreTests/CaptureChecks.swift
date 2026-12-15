@@ -14,19 +14,27 @@ func checkCapturePolicy() async throws {
     let visible = CaptureElement(window: window, id: 2, bounds: CGRect(x: -790, y: -110, width: 25, height: 20))
     var scope = CaptureScope(window: window, generation: 1, tab: 42, frame: frame, scale: 2,
                              masks: [mask], elements: [hidden, visible], sensitivity: .safe)
+    var own = scope
+    own.window = CaptureWindow(id: window.id, pid: getpid())
+    own.elements = []
+    let ownGate = WindowCaptureGate(selected: own.window)
+    ownGate.observe(own, sequence: 1)
+    precondition(ownGate.begin() == nil)
+
     let gate = WindowCaptureGate(selected: window)
     var serial: UInt64 = 0
     @MainActor func observe() {
         serial += 1
         gate.observe(scope, sequence: serial)
     }
-    func image(secret: CGFloat = 0, publicColor: CGFloat = 1) -> CGImage {
+    func image(secret: CGFloat = 0, publicColor: CGFloat = 1,
+               pixels: CGRect = CGRect(x: 50, y: 682, width: 112, height: 78)) -> CGImage {
         let ctx = CGContext(data: nil, width: 1280, height: 800, bitsPerComponent: 8, bytesPerRow: 0,
                             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
         ctx.setFillColor(red: publicColor, green: publicColor, blue: publicColor, alpha: 1)
         ctx.fill(CGRect(x: 0, y: 0, width: 1280, height: 800))
         ctx.setFillColor(red: secret, green: 0, blue: 0, alpha: 1)
-        ctx.fill(CGRect(x: 50, y: 682, width: 112, height: 78))
+        ctx.fill(pixels)
         return ctx.makeImage()!
     }
     @MainActor func offer(_ raw: CGImage, refresh: Bool = false) async throws {
@@ -65,6 +73,24 @@ func checkCapturePolicy() async throws {
     scope.tab += 1
     observe()
     precondition(gate.take(.prefill) == nil)
+    // A scope change must reset both delivery histories even for identical pixels.
+    try await offer(image(publicColor: 0.5))
+    precondition(gate.take(.upload) != nil && gate.take(.prefill) != nil)
+    scope.tab += 1
+    observe()
+    try await offer(image(publicColor: 0.5))
+    precondition(gate.take(.upload) != nil && gate.take(.prefill) != nil)
+
+    scope.sensitivity = .credential
+    observe()
+    gate.requestResume()
+    observe() // Still private. This consumes the resume request.
+    scope.sensitivity = .safe
+    observe()
+    precondition(gate.begin() == nil)
+    gate.requestResume()
+    observe()
+
     for risk in [CaptureSensitivity.credential, .paymentAuthentication, .unknown, .protectedTab] {
         try await offer(image())
         let inFlight = gate.begin()!
@@ -100,7 +126,7 @@ func checkCapturePolicy() async throws {
         precondition(gate.take(.upload) == nil && gate.take(.prefill) == nil)
     }
     let wrong = CaptureWindow(id: window.id + 1, pid: window.pid)
-    for change in 0..<6 {
+    for change in 0..<7 {
         try await offer(image(), refresh: true)
         switch change {
         case 0: scope.window = wrong
@@ -108,6 +134,7 @@ func checkCapturePolicy() async throws {
         case 2: scope.elements = [CaptureElement(window: wrong, id: 1, bounds: visible.bounds)]
         case 3: scope.masks = [.null]
         case 4: scope.elements = [CaptureElement(window: window, id: 1, bounds: .zero)]
+        case 5: scope.elements = [CaptureElement(window: window, id: 1, bounds: frame.offsetBy(dx: 1, dy: 0))]
         default: scope.masks = [CGRect(x: 0, y: 0, width: -1, height: 20)]
         }
         observe()
@@ -117,20 +144,105 @@ func checkCapturePolicy() async throws {
         observe()
     }
 
-    // Both a mismatched source image and an out-of-window crop must fail.
-    for badCrop in [false, true] {
+    // At 2x the mask spans x=50.99998...61.00002. Even the tiny overlaps
+    // with columns 50 and 61 must be painted before overview resampling.
+    scope.masks = [CGRect(x: frame.minX + 25.49999, y: frame.minY + 20,
+                          width: 5.00002, height: 40)]
+    observe()
+    let stripe = CGRect(x: 50, y: 680, width: 12, height: 80)
+    try await offer(image(publicColor: 0, pixels: stripe), refresh: true)
+    let black = gate.take(.upload)!
+    try await offer(image(secret: 1, publicColor: 0, pixels: stripe), refresh: true)
+    let red = gate.take(.upload)!
+    precondition(black.overview == red.overview && black.detail == red.detail, "Fractional mask leaked")
+
+    // Simulate a mask arriving during acquisition and each off-main operation.
+    for point: WindowCaptureGate.StageCheckpoint? in [nil, .prepared, .encoded] {
+        scope.masks = []
+        observe()
+        let ticket = gate.begin()!
+        if point == nil { scope.masks = [mask] }
+        observe()
+        var encoded = false
+        try await gate.stage(image(), ticket: ticket, crop: crop, speechOnset: true) { phase in
+            if phase == .encoded { encoded = true }
+            if phase == point {
+                scope.masks = [mask]
+                observe()
+            }
+        }
+        precondition(encoded == (point == .encoded))
+        observe()
+        precondition(gate.take(.upload) == nil && gate.take(.prefill) == nil)
+    }
+    scope = good
+    observe()
+    let early = gate.begin()!
+    try await gate.stage(image(), ticket: early, crop: crop, speechOnset: true)
+    observe()
+    precondition(gate.take(.upload) == nil && gate.take(.prefill) == nil)
+
+    // Invalid detail requests skip the entire attempt, including any prior queue.
+    let wide = CGRect(x: frame.minX, y: frame.minY, width: 1100, height: 80)
+    scope.frame.size.width = 1100
+    observe()
+    let context = CGContext(data: nil, width: 2200, height: 800, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+    let large = context.makeImage()!
+    for bad in [CGRect.zero, crop.offsetBy(dx: -6, dy: 0), wide] {
         let ticket = gate.begin()!
         observe()
-        let raw = image()
-        let source = badCrop ? raw : raw.cropping(to: CGRect(x: 0, y: 0, width: 640, height: 400))!
         do {
-            try await gate.stage(source, ticket: ticket, crop: badCrop ? .zero : crop, speechOnset: true)
-            preconditionFailure("Unexpected geometry accepted")
+            try await gate.stage(large, ticket: ticket, crop: bad, speechOnset: true)
+            preconditionFailure("Unexpected crop accepted")
         } catch {
-            observe()
-            precondition(gate.take(.upload) == nil && gate.take(.prefill) == nil)
+            precondition(gate.skipIfRecoverable(error, ticket: ticket))
+        }
+        observe()
+        precondition(gate.take(.upload) == nil && gate.take(.prefill) == nil)
+    }
+    scope = good
+    observe()
+    try await offer(image(), refresh: true)
+    let cancelled = gate.begin()!
+    observe()
+    let task = Task { @MainActor in
+        do {
+            try await gate.stage(image(), ticket: cancelled, crop: crop, speechOnset: true) { phase in
+                if phase == .encoded { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+            preconditionFailure("Cancelled frame staged")
+        } catch {
+            precondition(gate.skipIfRecoverable(error, ticket: cancelled))
         }
     }
+    await task.value
+    observe()
+    precondition(gate.take(.upload) == nil && gate.take(.prefill) == nil)
+    try await offer(image(), refresh: true)
+    precondition(gate.take(.upload) != nil && gate.take(.prefill) != nil)
+
+    let interrupted = gate.begin()!
+    gate.suspend()
+    precondition(!gate.skipIfRecoverable(CancellationError(), ticket: interrupted))
+    observe()
+    precondition(gate.begin() == nil)
+    gate.requestResume()
+    observe()
+
+    // A source mismatch wins even if the requested crop is also invalid.
+    let mismatch = gate.begin()!
+    observe()
+    do {
+        try await gate.stage(large, ticket: mismatch, crop: .zero, speechOnset: true)
+        preconditionFailure("Unexpected source accepted")
+    } catch {
+        precondition(!gate.skipIfRecoverable(error, ticket: mismatch))
+    }
+    observe()
+    precondition(gate.begin() == nil)
+    gate.requestResume()
+    observe()
 
     let previous = gate.begin()!
     scope.generation += 1
