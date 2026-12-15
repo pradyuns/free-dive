@@ -34,12 +34,16 @@ does not link this probe. Existing fd-protocol types and semantics are unchanged
 | Input | v1 probe contract |
 | --- | --- |
 | Time | Monotonic capture nanoseconds on the same clock. Strict increase within each stream. |
-| Frame | Pre-masked overview JPEG, 4 bytes to 8 MiB. The probe checks markers only. Host owns redaction. Increasing frame IDs. A newer invalid frame invalidates the prior observation. |
+| Frame | Pre-masked overview JPEG, 4 bytes to 8 MiB. The probe checks markers only. Host owns redaction. Use strictly increasing IDs from 1 through UINT64_MAX − 1. A newer invalid frame revokes the prior observation and consumes its own ID. Recover with a higher ID and a timestamp newer than the last accepted frame. |
 | Window | Mock PID 999, window 101, top-left logical bounds [0,1512) × [0,982). A different owner or window or newer policy frame cancels this session. |
 | PCM | Exactly 320 signed native-endian int16 samples, mono at 16 kHz. Only envelope and ordering checked. |
 | Pointer | Finite global logical coordinates. The host excludes synthetic samples. |
 | Tool | 1–4096 UTF-8 JSON bytes. One left single-click per frame. Host supplies generation and observed frame ID separately. Reject extra fields even inside the point. The mock treats the entire display as one Send button. |
 | Effect | Mock Send, revision 1. Callback receives trusted generation, frame, window and revision. A matching tool attempt consumes the frame even on denial or parse failure. |
+
+For the active generation and window, frame ID UINT64_MAX signals exhaustion.
+It returns FD_CANCELLED even with a stale timestamp or malformed JPEG. Close
+after joining callers and explicitly restart with a new generation. Never wrap IDs.
 
 FD_OK on a tool means exactly one mock injection. It cannot establish an
 observed external effect. FD_INVALID rejects malformed input, FD_STALE rejects
@@ -48,6 +52,11 @@ session, FD_BUSY rejects overlapping use and FD_INTERNAL indicates a broken
 invariant. Never automatically resubmit a failed tool. No status echoes input.
 
 ## Open for joint review
+
+Before live use, show a trusted target and action summary to the user. The
+mock FDEffect alone cannot identify what the user would approve. Dismiss any
+pending confirmation on every exit, including cancellation and errors after
+presentation. Dropping the per-call mock driver only discards mock state.
 
 CHA-10 must inform live payloads and pacing. Design nonblocking host decisions
 with expiry, real window groups and target evidence, dual-resolution masked

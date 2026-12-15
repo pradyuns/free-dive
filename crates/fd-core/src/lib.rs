@@ -12,7 +12,7 @@ use serde::Deserialize;
 use std::{
     ffi::c_void,
     sync::{
-        Mutex,
+        Mutex, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -99,8 +99,13 @@ fn with_state(
         return INVALID;
     };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Ok(mut state) = session.state.try_lock() else {
-            return BUSY;
+        let mut state = match session.state.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::WouldBlock) => return BUSY,
+            Err(TryLockError::Poisoned(_)) => {
+                fd_mock_cancel(Some(session));
+                return CANCELLED;
+            }
         };
         if session.cancelled.load(Ordering::SeqCst) {
             return CANCELLED;
@@ -128,6 +133,11 @@ unsafe extern "C" fn fd_mock_frame(session: Option<&Session>, frame: Frame) -> i
         if frame.window_id != 101 || frame.owner_pid != 999 {
             fd_mock_cancel(Some(handle));
             return STALE;
+        }
+        // No successor could restore the stream, even if validation fails.
+        if frame.frame_id == u64::MAX {
+            fd_mock_cancel(Some(handle));
+            return CANCELLED;
         }
         if frame.frame_id <= s.frame {
             return STALE;
@@ -301,3 +311,6 @@ unsafe extern "C" fn fd_mock_tool(
         INTERNAL
     })
 }
+
+#[cfg(test)]
+mod tests;

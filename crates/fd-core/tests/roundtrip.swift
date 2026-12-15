@@ -38,6 +38,10 @@ func run(_ json: String, expected: Int32, calls: Int = 0, decision: Int32 = FD_D
             precondition(effect.generation == 7 && effect.frame_id == 5 && effect.revision == 1)
             precondition(effect.kind == FD_SEND && effect.window_id == 101)
             probe.calls += 1
+            precondition(fd_mock_tool(probe.handle, 7, 5, nil, 0, nil, nil) == FD_BUSY)
+            let nested = FDFrame(generation: 7, frame_id: 6, monotonic_ns: 101,
+                                 owner_pid: 999, window_id: 101, jpeg: nil, length: 0)
+            precondition(fd_mock_frame(probe.handle, nested) == FD_BUSY)
             if probe.cancel { fd_mock_cancel(probe.handle) }
             return probe.decision
         }, context)
@@ -90,5 +94,27 @@ func checkRevocation() {
     precondition(frame(6, 500) == FD_CANCELLED)
 }
 
+func checkTerminalFrame(generation: UInt64, id: UInt64, ns: UInt64, jpeg: [UInt8], expected: Int32) {
+    let handle = fd_mock_open(FD_ABI_VERSION, 7)!
+    defer { fd_mock_close(handle) }
+    func send(_ generation: UInt64, _ id: UInt64, _ ns: UInt64, _ data: [UInt8]) -> Int32 {
+        data.withUnsafeBufferPointer { bytes in
+            fd_mock_frame(handle, FDFrame(generation: generation, frame_id: id, monotonic_ns: ns,
+                owner_pid: 999, window_id: 101, jpeg: bytes.baseAddress, length: bytes.count))
+        }
+    }
+    precondition(send(7, 1, 100, validJPEG) == FD_OK)
+    precondition(send(generation, id, ns, jpeg) == expected)
+    precondition(fd_mock_tool(handle, 7, 1, nil, 0, nil, nil) == FD_CANCELLED)
+    precondition(fd_mock_pointer(handle, 7, 101, 42, 12) == FD_CANCELLED)
+    precondition(fd_mock_pcm(handle, 7, 101, nil, 0) == FD_CANCELLED)
+    precondition(send(7, 2, 200, validJPEG) == FD_CANCELLED)
+}
+
+let validJPEG: [UInt8] = [255, 216, 255, 217]
 checkRevocation()
+checkTerminalFrame(generation: 7, id: .max, ns: 99, jpeg: validJPEG, expected: FD_CANCELLED)
+checkTerminalFrame(generation: 7, id: .max, ns: 101, jpeg: [0, 0, 0, 0], expected: FD_CANCELLED)
+checkTerminalFrame(generation: 7, id: .max, ns: 101, jpeg: validJPEG, expected: FD_CANCELLED)
+checkTerminalFrame(generation: 8, id: 2, ns: 101, jpeg: validJPEG, expected: FD_STALE)
 print("Swift → libfd_core → mock executor checks passed")

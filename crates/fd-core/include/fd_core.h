@@ -39,6 +39,8 @@ typedef int32_t (*FDHostDecision)(void *context, FDEffect effect);
 FDMock *fd_mock_open(int32_t version, uint64_t generation);
 void fd_mock_cancel(const FDMock *session); // terminal, nonblocking
 void fd_mock_close(FDMock *session); // exactly once, after all calls join
+// For the active generation and window, UINT64_MAX cancels the session
+// and returns FD_CANCELLED before timestamp or JPEG validation.
 int32_t fd_mock_frame(const FDMock *session, FDFrame redacted);
 int32_t fd_mock_pcm(const FDMock *session, uint64_t generation, uint64_t monotonic_ns,
                     const int16_t *mono16k, size_t sample_count);
