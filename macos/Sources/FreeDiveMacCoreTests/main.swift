@@ -68,13 +68,20 @@ print("All FreeDiveMacCore invariant checks passed.")
 
 // Speech endpointing: recording follows the speaker, with 20 ms buffers from t = 0.
 let ms: UInt64 = 1_000_000
-func feed(_ e: inout SpeechEndpointer, _ levels: [(Float, Int)], from start: UInt64 = 0) -> UInt64 {
+// The recorder polls between buffers, so `firstStop` is the first buffer end at which it would stop.
+var firstStop: UInt64?
+@MainActor func feed(_ e: inout SpeechEndpointer, _ levels: [(Float, Int)], from start: UInt64 = 0) -> UInt64 {
     var t = start
     for (rms, count) in levels {
-        for _ in 0..<count { e.push(rms: rms, startNs: t, endNs: t + 20 * ms); t += 20 * ms }
+        for _ in 0..<count {
+            e.push(rms: rms, startNs: t, endNs: t + 20 * ms)
+            t += 20 * ms
+            if firstStop == nil && e.shouldStop(nowNs: t) { firstStop = t }
+        }
     }
     return t
 }
+@MainActor func fresh() -> SpeechEndpointer { firstStop = nil; return SpeechEndpointer(startNs: 0) }
 let room: Float = 0.002, voice: Float = 0.05
 
 // Words with short gaps and an 800 ms pause stay one command; it ends 1 s after the last word.
@@ -97,10 +104,41 @@ e = SpeechEndpointer(startNs: 0)
 _ = feed(&e, [(0, 10), (room, 50)])
 precondition(e.speechEndNs == nil)
 
-// Speaking from the first buffer is heard once a pause reveals the room's floor.
+// Speaking from the first buffer, with or without a pause, is heard (PR #27 review, defect 2).
 e = SpeechEndpointer(startNs: 0)
 t = feed(&e, [(voice, 20), (room, 5), (voice, 10)])
 precondition(e.speechEndNs == t)
+e = fresh()
+t = feed(&e, [(voice, 75)])
+precondition(e.speechEndNs == 1_500 * ms)
+_ = feed(&e, [(room, 100)], from: t)
+precondition(firstStop == 2_500 * ms)
+
+// One stray quiet buffer cannot latch the floor low and turn room noise into speech (defect 1).
+e = fresh()
+t = feed(&e, [(0.00001, 1), (room, 50), (voice, 100)])
+precondition(e.speechEndNs == t)
+_ = feed(&e, [(room, 100)], from: t)
+precondition(firstStop == t + 1_000 * ms)
+// Also a stray dip before louder room noise, and a fan starting after a very quiet second.
+let noSpeech: [[(Float, Int)]] = [[(0.00001, 1), (room, 450)], [(0.00005, 1), (0.0025, 450)],
+                                  [(0.00001, 1), (0.006, 450)], [(0.0002, 50), (room, 450)],
+                                  // Room noise rising gradually past the absolute minimum.
+                                  [(0.0005, 50), (0.001, 25), (room, 25), (0.003, 25), (0.0038, 25),
+                                   (0.005, 25), (0.008, 400)]]
+for levels in noSpeech {
+    e = fresh()
+    _ = feed(&e, levels)
+    precondition(e.speechEndNs == nil && firstStop == 8_000 * ms)
+}
+
+// A click or key tap before the speaker starts does not end the recording early (defect 3).
+let taps: [(Float, Int)] = [(room, 15), (0.03, 4), (room, 20), (0.03, 4), (room, 20), (0.03, 4), (room, 60)]
+for pre: [(Float, Int)] in [[(room, 50), (voice, 4), (room, 75)], [(room, 15), (0.03, 5), (room, 60)], taps] {
+    e = fresh()
+    t = feed(&e, pre + [(voice, 100)])
+    precondition(firstStop == nil && e.speechEndNs == t)
+}
 
 // Continuous speech is cut at 20 s.
 e = SpeechEndpointer(startNs: 0)

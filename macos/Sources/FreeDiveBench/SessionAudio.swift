@@ -22,7 +22,9 @@ private final class Samples: @unchecked Sendable {
             if start == nil { start = first }
             endpointer.push(rms: rms, startNs: first, endNs: last)
             let bytes = Int(buffer.frameLength) * MemoryLayout<Float>.size
-            if data.count + bytes <= 4_000_000 { data.append(Data(bytes: channel[0], count: bytes)) }
+            // Room for the endpointer's 20 s cap at the device's own rate.
+            let cap = Int(buffer.format.sampleRate * 21) * MemoryLayout<Float>.size
+            if data.count + bytes <= cap { data.append(Data(bytes: channel[0], count: bytes)) }
         }
     }
 
