@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'"
+      content="default-src 'none'; object-src 'none'; connect-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>free-dive ink canvas</title>
@@ -14,6 +14,6 @@
     <div id="ink-layer"></div>
     <div id="checklist-layer"></div>
     <div id="scoreboard-layer"></div>
-    <script type="module" src="./overlay.js"></script>
+    <script defer src="./overlay.js"></script>
   </body>
 </html>

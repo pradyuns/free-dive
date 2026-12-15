@@ -29,6 +29,7 @@ jobs:
       - run: swift build --package-path macos
       - run: swift run --package-path macos FreeDiveMacCoreTests
       - run: swift run --package-path macos FreeDiveMacHost --smoke-check
+      - run: swift run --package-path macos FreeDiveMacHost --overlay-check
       - run: python3 macos/Tests/input.py "$(swift build --package-path macos --show-bin-path)/FreeDiveBench"
       - run: swift run --package-path macos FreeDiveBench --self-test
       - run: python3 macos/Tests/replay.py "$(swift build --package-path macos --show-bin-path)/FreeDiveBench"
