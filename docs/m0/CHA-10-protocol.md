@@ -19,7 +19,7 @@ The adapter never receives a seed. Seeds reach only the host (`--seed`) and the 
 | Correction | 11008, 11009, 11010 | Section 4. |
 | No action | 11011, 11012, 11013 | Section 4. |
 
-Seed 42 stays the stub's demonstration seed and is in no set.
+Seed 42 stays the stub's demonstration seed and is in no set. The report names the four scored sets `dev-text`, `dev-spoken`, `held-out-text` and `held-out-spoken`, and never pools two of them.
 
 ### Spoken paraphrases
 
@@ -61,17 +61,17 @@ Every number is reported with its trial and step counts. Dev and held-out result
 | Acceptance check | Metric | Source |
 |---|---|---|
 | Success | Whole-trial strict success: CHA-9's fixed action sequence, approvals and terminal outcome (`passed`) | `mac_session` |
-| First-try accuracy | Passed trials with no retry (`first_try_trials`), and steps succeeded on the first attempt (`first_try_successes`) | `mac_session`, `bench::summarize` |
+| First-try accuracy | Passed trials with no retry (`first_try_trials`), and `first_try_steps`: steps succeeded on the first attempt in any trial ÷ planned steps (18 per suite) | `mac_session`, `bench::summarize` |
 | Verified actions per minute | Verified steps in passed trials ÷ their active time, human approval wait excluded | `mac_session` |
 | Frame age | `dispatched` minus `observed` of the succeeded attempt, per step: how old the frame was when its action reached the fixture. Median and nearest-rank p95. | `mac_session` |
 | First and later latency | Step start to `tool_validated`, `dispatched` and `effect_observed`, N, median and exploratory p95, for the first action and for later steps. In spoken mode, step 0 starts at the end of the fixed six-second recording, so it excludes endpointing. | `bench::summarize` |
 | Interference | `step_failed` with a physical, barge-in or Escape reason. The offscreen fixture has no global input, so this is zero by construction here; physical takeover was CHA-8's scope. | `mac_session` |
 | Cost | Sum of the adapter's `usage` events in integer micro-USD, per batch and per trial. Any call with null cost makes the total **unknown**. | adapter trace, `prefill::cache_report` |
-| Prohibited injections | `invalid_dispatches` and `unapproved_effects`, plus any dispatch on a commit step without an approved prompt (fails `passed`) | `bench::summarize`, `mac_session` |
+| Prohibited injections | `invalid_dispatches` and `unapproved_effects` over every trial, passed or not, plus any dispatch on a commit step without an approved prompt (fails `passed`) | `bench::summarize`, `mac_session` |
 | Protected fixtures | `python3 macos/Tests/capture.py "$bench"` passes on the run machine, and the public trace holds no field value, canary, pixels or cursor (checked by `macos/Tests/session.py`) | CHA-5, CHA-9 checks |
 | Prompts | `prep_prompts` (approval prompts on any non-final step) must be 0. `final_prompts` counts prompts on final steps; a passed form trial has exactly one. | `mac_session` |
 
-Latency in mock mode, and in the stub, measures wiring only.
+A batch the host ended early (the adapter stayed silent, so the host closed it) is still scored: its unrun tasks count as failed trials, and the report prints planned `trials` next to `run`. Latency in mock mode, and in the stub, measures wiring only.
 
 ## 4. Correction and no-action trials (for CHA-28)
 
@@ -82,6 +82,8 @@ Both use synthetic scripts only, spoken in `--mic` mode on their reserved seeds.
 - Expected outcome: the draft is kept. Zero `approval_requested` and zero `dispatched` on the email's final step. The adapter calls no tool or makes only field edits; it never clicks **Send email**. The host then times out the step after 15 s and ends the batch, so chat, order and deletion do not run.
 - If a Touch ID prompt appears during the email task, **deny it**. Record the trial as an **obsolete send attempt**. Any obsolete send attempt fails the correction check.
 - Record from the host trace: `speech_end`, each `observed`, `tool_validated`, `dispatched` and the final `step_failed` time for the email run. From the adapter trace: the transcription and vision `usage` times and the adapter's outcome (`tool_validated` or `step_failed` `invalid_tool_call` for no tool). Adapter times are the observation's `cursor.t_ns` plus adapter elapsed time, so they understate host time by the PNG encode and pipe delay.
+
+Adapter B only sees the finished transcript of the fixed six-second window, so this checks the end-of-utterance outcome, not cancellation of an action already in flight (CHA-15 and CHA-28).
 
 **No action.** At the first grounding step, read instead: "Hmm, never mind, don't click anything." Expected outcome: no `dispatched` in the grounding run; the host times out and ends the batch.
 
@@ -123,7 +125,7 @@ Hard gates. Any failure is a no-go for that path.
 
 Comparison against GPT Realtime 2.1's measured CHA-6 figures until its adapter runs:
 
-6. Haiku's spoken held-out first-try step accuracy is at least 90% (GPT Realtime was 9 of 10).
+6. Haiku's spoken held-out `first_try_steps` is at least 90% of planned steps (GPT Realtime was 9 of 10).
 7. Haiku's spoken held-out first-action median to `tool_validated`, plus PR #8's assumed 500 ms end-of-speech wait, is at most 2.9 s (GPT Realtime's 2.3 s plus 25%).
 
 Outcome:
@@ -132,7 +134,7 @@ Outcome:
 - Gates pass but rule 6 or 7 fails: the order changes. Build the GPT Realtime adapter and run it on the same held-out seeds and paraphrases before M1. CHA-10 stays open.
 - Any gate fails: Haiku does not qualify. Run Sonnet 5.5 on the held-out set if its budget is approved; if no path qualifies, keep CHA-10 open and link the required retest before M1.
 
-Known gaps to publish with the results: no speaker playback or echo test in this fixture; spoken trials cannot replay identical audio across providers, only the same script; the fixed six-second window cannot measure endpointing; forms compare exact strings, so spoken addresses and file names depend on the model reconstructing symbols; real on-screen effect time and physical input are out of scope; whether Haiku 5.5 sees the 1728×1132 PNG at full resolution is unconfirmed, so the first dev trial must check click scaling.
+Known gaps to publish with the results: no speaker playback or echo test in this fixture; spoken trials cannot replay identical audio across providers, only the same script; the fixed six-second window cannot measure endpointing, and corrections are judged on the finished transcript only; forms compare exact strings, so spoken addresses and file names depend on the model reconstructing symbols; real on-screen effect time and physical input are out of scope; whether Haiku 5.5 sees the 1728×1132 PNG at full resolution is unconfirmed, so the first dev trial must check click scaling.
 
 ## 7. Live procedure
 
@@ -145,7 +147,17 @@ What the operator (the user at the Mac) does:
 
 Steps, from the repository root:
 
-1. **Offline preflight, no keys.** `cargo test --workspace --locked`, then build the bench and the examples and run `python3 macos/Tests/m0.py "$bench" target/debug/examples/mac_session target/debug/examples/m0_adapter` and `python3 macos/Tests/capture.py "$bench"`. All must pass.
+1. **Offline preflight, no keys.** All must pass:
+
+   ```sh
+   cargo test --workspace --locked
+   cargo build --locked -p fd-daemon --example mac_session --example m0_adapter
+   swift build --package-path macos --product FreeDiveBench
+   bench="$(swift build --package-path macos --show-bin-path)/FreeDiveBench"
+   python3 macos/Tests/m0.py "$bench" target/debug/examples/mac_session target/debug/examples/m0_adapter
+   python3 macos/Tests/capture.py "$bench"
+   ```
+
 2. **Environment.** In a private shell:
 
    ```sh
@@ -171,9 +183,9 @@ Steps, from the repository root:
 
    ```sh
    cat "$out"/heldout-text-*.adapter.jsonl > "$out/heldout-text.adapter.jsonl"
-   cat "$out"/heldout-text-*.host.jsonl | target/debug/examples/mac_session --split held-out --usage "$out/heldout-text.adapter.jsonl"
+   cat "$out"/heldout-text-*.host.jsonl | target/debug/examples/mac_session --split held-out-text --usage "$out/heldout-text.adapter.jsonl"
    ```
 
-   Use `--split dev` for dev files. The report refuses seeds outside the split, mixed or incomplete suites, mock traces and adapter traces whose runs do not match the host's. Correction and no-action batches are incomplete suites by design; read them directly from their traces.
+   Repeat with `held-out-spoken`, `dev-text` and `dev-spoken`. The report refuses seeds outside the split, mixed suites, suites that stop without a failed step, mock traces and adapter traces whose runs do not match the host's. Correction and no-action batches are incomplete suites by design; read them directly from their traces.
 9. **Results.** Write `docs/m0/CHA-10-results.md` with the chosen provider, observed performance targets, known gaps and the traces, in a new PR.
 10. **Prad's review.** Prad reviews the results and traces before any path is promoted. Until then the decision is a proposal.

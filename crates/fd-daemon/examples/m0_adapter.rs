@@ -206,8 +206,8 @@ fn system_prompt((w, h): (u32, u32)) -> String {
          requested values exactly; in spoken requests, words like plus, at, dot, dash and hash stand \
          for symbols. To finish a form, click its action button once every field matches; some forms \
          need a review click before the final button. If the person corrects themselves, follow only \
-         the correction. If the request is unclear, or the right outcome is to do nothing (for example \
-         keeping a draft instead of sending), call no tool."
+         the correction. If the request is unclear, or the right outcome is to do nothing, call no \
+         tool."
     )
 }
 
@@ -1217,6 +1217,8 @@ mod tests {
         assert_eq!(body["thinking"]["type"], "disabled");
         assert_eq!(body["messages"][0]["content"][0]["source"]["data"], "AAAA");
         assert!(body["system"].as_str().unwrap().contains("1728x1132"));
+        // The reserved correction script's expected outcome must not be taught by the prompt.
+        assert!(!body["system"].as_str().unwrap().contains("draft"));
         let names: Vec<_> = body["tools"]
             .as_array()
             .unwrap()

@@ -1,7 +1,7 @@
 //! Mac fixture replay. Apply the stricter whole-command contract before CHA-4
 //! computes milestone distributions, without changing other providers' reports.
-//! CHA-10: `--split dev|held-out --usage <adapter trace>` scores several reserved suites
-//! of one split and one provider, with cost from the adapter's usage events.
+//! CHA-10: `--split <name> --usage <adapter trace>` scores several reserved suites of one
+//! split, mode and provider, with cost from the adapter's usage events.
 use fd_daemon::bench::{self, ActionKind::*, BenchEvent, EventKind::*, FailureCode};
 use fd_daemon::prefill;
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,10 +87,16 @@ fn passed(rows: &[BenchEvent]) -> bool {
     rows.next().is_none()
 }
 
-/// Reserved in `docs/m0/CHA-10-protocol.md` before tuning. Dev and held-out are never pooled.
-const DEV: &[u64] = &[11001, 11002, 11003, 11004, 11005, 11006, 11007];
-const HELD_OUT: &[u64] = &[48271, 60917, 73406, 81655, 95032, 27118, 39884, 56243];
+/// Reserved in `docs/m0/CHA-10-protocol.md` before tuning. No two splits are ever pooled.
+const SPLITS: [(&str, &[u64]); 4] = [
+    ("dev-text", &[11001, 11002, 11003, 11004, 11005]),
+    ("dev-spoken", &[11006, 11007]),
+    ("held-out-text", &[48271, 60917, 73406, 81655, 95032]),
+    ("held-out-spoken", &[27118, 39884, 56243]),
+];
+/// In the host's order, which is also the order a batch ends early in.
 const TASKS: [&str; 6] = ["grounding", "2048", "mail", "chat", "order", "deletion"];
+const STEPS_PER_SUITE: usize = 18;
 
 fn refuse(message: &str) -> ExitCode {
     eprintln!("{message}");
@@ -111,7 +117,13 @@ fn median_p95(mut v: Vec<u64>) -> String {
 }
 
 /// CHA-10 acceptance counts over every trial, and verified rate and frame age over passed ones.
-fn acceptance(runs: &BTreeMap<String, Vec<BenchEvent>>, passed_runs: &[&str]) -> String {
+fn acceptance(
+    runs: &BTreeMap<String, Vec<BenchEvent>>,
+    passed_runs: &[&str],
+    planned_steps: usize,
+) -> String {
+    let all: Vec<BenchEvent> = runs.values().flatten().cloned().collect();
+    let all = bench::summarize(&all);
     let (mut prep, mut fin, mut interference, mut first_try) = (0, 0, 0, 0);
     for rows in runs.values() {
         let form = !matches!(
@@ -155,7 +167,10 @@ fn acceptance(runs: &BTreeMap<String, Vec<BenchEvent>>, passed_runs: &[&str]) ->
         steps as f64 * 60e9 / active_ns as f64
     };
     format!(
-        "acceptance first_try_trials={first_try} prep_prompts={prep} final_prompts={fin} interference={interference} verified_steps={steps} actions_per_min={per_min:.1} frame_age {}",
+        "acceptance first_try_trials={first_try} first_try_steps={}/{planned_steps} prep_prompts={prep} final_prompts={fin} interference={interference} invalid_dispatches={} unapproved_effects={} verified_steps={steps} actions_per_min={per_min:.1} frame_age {}",
+        all.first_try_successes,
+        all.invalid_dispatches,
+        all.unapproved_effects,
         median_p95(ages)
     )
 }
@@ -164,11 +179,13 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let split = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => None,
-        ["--split", "dev", "--usage", path] => Some(("dev", DEV, path)),
-        ["--split", "held-out", "--usage", path] => Some(("held-out", HELD_OUT, path)),
+        ["--split", name, "--usage", path] if SPLITS.iter().any(|s| s.0 == name) => {
+            let (name, reserved) = SPLITS.into_iter().find(|s| s.0 == name).unwrap();
+            Some((name, reserved, path))
+        }
         _ => {
             return refuse(
-                "usage: mac_session [--split dev|held-out --usage adapter.jsonl] < host.jsonl",
+                "usage: mac_session [--split dev-text|dev-spoken|held-out-text|held-out-spoken --usage adapter.jsonl] < host.jsonl",
             );
         }
     };
@@ -207,7 +224,23 @@ fn main() -> ExitCode {
         }
         seen.push(name);
     }
-    if suites.is_empty() || suites.values().any(|tasks| tasks.len() != TASKS.len()) {
+    // The host ends a batch at the first failed adapter reply. A split scores that suite,
+    // counting its unrun tasks as failed trials, so a crash is reported and never rerun.
+    let ended_early = |seed: u64, tasks: &[&str]| {
+        let k = tasks.len();
+        split.is_some()
+            && TASKS[..k].iter().all(|t| tasks.contains(t))
+            && runs.values().any(|r| {
+                r[0].seed == seed
+                    && r[0].task == TASKS[k - 1]
+                    && matches!(r[r.len() - 1].event, StepFailed { .. })
+            })
+    };
+    if suites.is_empty()
+        || suites
+            .iter()
+            .any(|(seed, tasks)| tasks.len() != TASKS.len() && !ended_early(*seed, tasks))
+    {
         return refuse("Incomplete Mac session");
     }
     let mut cost = None;
@@ -250,8 +283,14 @@ fn main() -> ExitCode {
         }
     }
     let passed_count = passed_runs.len();
-    println!("trials={total} passed={passed_count} failed_wait_ns={failed_wait}");
-    println!("{}", acceptance(&runs, &passed_runs));
+    let planned = TASKS.len() * suites.len();
+    if split.is_some() {
+        println!("trials={planned} run={total} passed={passed_count} failed_wait_ns={failed_wait}");
+    } else {
+        println!("trials={total} passed={passed_count} failed_wait_ns={failed_wait}");
+    }
+    let planned_steps = STEPS_PER_SUITE * suites.len();
+    println!("{}", acceptance(&runs, &passed_runs, planned_steps));
     if let Some(c) = cost {
         if c.unknown_cost_calls > 0 {
             println!(
@@ -267,7 +306,7 @@ fn main() -> ExitCode {
         }
     }
     println!("Successful trials only\n{}", bench::summarize(&accepted));
-    if passed_count == total {
+    if passed_count == planned {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
