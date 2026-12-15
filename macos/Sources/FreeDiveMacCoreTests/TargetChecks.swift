@@ -173,12 +173,22 @@ private func checkResolverGuards(_ root: DocumentPin, _ start: CGPoint, _ end: C
     var identity: UInt64 = 40
     var binding = CommandBinding.review
     var onLookup: () -> Void = {}
+    var now = 0.0
+    var inventoryDelay = 0.0
+    var ownerDelay = 0.0
+    var ownerCalls = 0
     func makeResolver(_ pin: DocumentPin) -> MacTargetResolver {
-        MacTargetResolver(root: pin, clock: { 0 }, inventory: { scope },
-            owner: { _ in pin.pid }, lookup: { _, _ in
-                onLookup()
-                return MacControl(window: window, pid: pin.pid, identity: identity, secure: false)
-            }, binding: { _, _ in binding })
+        MacTargetResolver(root: pin, clock: { now }, inventory: {
+            now += inventoryDelay
+            return scope
+        }, owner: { _ in
+            ownerCalls += 1
+            now += ownerDelay
+            return pin.pid
+        }, lookup: { _, _ in
+            onLookup()
+            return MacControl(window: window, pid: pin.pid, identity: identity, secure: false)
+        }, binding: { _, _ in binding })
     }
     let resolver = makeResolver(root)
     let cached = resolver.resolve(click)!
@@ -198,6 +208,9 @@ private func checkResolverGuards(_ root: DocumentPin, _ start: CGPoint, _ end: C
     precondition(resolver.resolve(click) == nil)
     identity = 40
     for pin in [DocumentPin(pid: getpid(), processLifetime: 1, window: window, document: 1),
+                DocumentPin(pid: 0, processLifetime: 1, window: window, document: 1),
+                DocumentPin(pid: -1, processLifetime: 1, window: window, document: 1),
+                DocumentPin(pid: root.pid, processLifetime: 1, window: window, document: 0),
                 DocumentPin(pid: root.pid, processLifetime: 0, window: window, document: 1)] {
         scope.root = pin
         precondition(makeResolver(pin).resolve(click) == nil)
@@ -231,4 +244,40 @@ private func checkResolverGuards(_ root: DocumentPin, _ start: CGPoint, _ end: C
     onLookup = { resolver.invalidate() }
     precondition(!resolver.recheck(pending))
     onLookup = {}
+
+    // Exhaust the budget at each boundary, including the final inventory read.
+    let expired = 0.2
+    ownerCalls = 0
+    inventoryDelay = expired
+    precondition(resolver.resolve(click) == nil && ownerCalls == 0)
+    inventoryDelay = 0
+    ownerDelay = expired
+    onLookup = { preconditionFailure("Lookup started after the deadline") }
+    precondition(resolver.resolve(click) == nil)
+    ownerDelay = 0
+    onLookup = {}
+    let valid = resolver.resolve(click)!
+    onLookup = { inventoryDelay = expired }
+    precondition(!resolver.recheck(valid))
+    inventoryDelay = 0
+    precondition(resolver.resolve(click) == nil)
+    inventoryDelay = 0
+    onLookup = {}
+
+    // Interrupt inside target verification after five successful moves.
+    binding = .move
+    let attempt = resolver.resolve(drag)!
+    var interrupted = false
+    var moves = 0
+    var releases: [CGPoint] = []
+    var last = start
+    let result = resolver.simulateDrag(attempt, tag: 7, interrupted: { interrupted }) { event in
+        if event.type == .leftMouseDragged {
+            moves += 1
+            last = event.location
+            if moves == 5 { onLookup = { interrupted = true } }
+        }
+        if event.type == .leftMouseUp { releases.append(event.location) }
+    }
+    precondition(interrupted && result == .uncertain && moves == 5 && releases == [last])
 }
