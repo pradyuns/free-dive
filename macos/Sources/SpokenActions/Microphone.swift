@@ -81,6 +81,7 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
     // Replay a source packet through the same queue without opening a device.
     func replay(_ samples: [Int16], offset: Int) {
         queue.async {
+            guard !self.closed else { return }
             self.consume(samples, at: CMTime(value: Int64(offset), timescale: 16000))
         }
     }

@@ -13,6 +13,7 @@ final class Pilot: ObservableObject {
     @Published private(set) var review = false
     @Published private(set) var status = "Try a sample request or type your own."
     @Published private(set) var busy = false
+    @Published private(set) var startingMic = false
     @Published private(set) var listening = false
     @Published private(set) var checkingAccess = false
     @Published private(set) var logging = true
@@ -62,6 +63,7 @@ final class Pilot: ObservableObject {
     }
 
     private func invalidate() {
+        startingMic = false
         marked = false
         checkingAccess = false
         turn += 1
@@ -208,6 +210,8 @@ final class Pilot: ObservableObject {
                 status = "Click Speak again when this window is active."
                 return
             }
+            startingMic = true
+            status = "Starting microphone… Wait for Listening."
             record(.starting)
             timeout(token, seconds: 8)
             let mic = Microphone()
@@ -217,12 +221,14 @@ final class Pilot: ObservableObject {
                 try await mic.start()
                 opening = false
                 guard turn == token else { mic.cancel(); return }
+                startingMic = false
                 listening = true
                 record(.listening)
                 status = "Listening on this Mac. Click Finish after speaking."
                 timeout(token, seconds: 18)
                 let text = try await mic.recognize()
-                guard token == turn, !listening else { mic.cancel(); return }
+                guard token == turn else { mic.cancel(); return }
+                guard !listening else { throw Failure("Recognition ended before Finish") }
                 record(.recognized)
                 accept(text, for: token)
             } catch {

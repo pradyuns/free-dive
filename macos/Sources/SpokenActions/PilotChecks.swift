@@ -6,6 +6,11 @@ func checkPilot(_ bridge: String) async throws {
     let log = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: log) }
     let model = try Pilot(path: bridge, log: log)
+    // Stop synchronously before the permission task can run. No device access.
+    model.listen()
+    model.stop()
+    await Task.yield()
+    precondition(!model.startingMic && !model.listening && !model.busy && !model.checkingAccess)
     func run(_ text: String) async throws {
         try await Task.sleep(for: .milliseconds(2))
         model.command = text
@@ -74,6 +79,7 @@ func checkAudioPilot(_ bridge: String) async throws {
         }
         let end = now()
         mic.finish()
+        mic.replay([0], offset: 0) // A callback after release must be ignored.
         let text = try await result.value
         model.accept(text, for: model.turn)
         let expected = i == 0 ? Message(thread: "alice", body: "see you soon") : Message(thread: "ben", body: "hello")

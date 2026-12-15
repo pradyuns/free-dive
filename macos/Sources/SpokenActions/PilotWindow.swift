@@ -17,9 +17,9 @@ struct PilotView: View {
                 Image(systemName: "waveform.circle.fill").font(.system(size: 32)).foregroundStyle(accent)
                 Text("Free Dive").font(.title.bold())
                 Spacer()
-                Label(model.listening ? "Listening" : model.busy ? "Working locally" : "Mic off",
-                      systemImage: model.listening ? "mic.fill" : "lock.fill")
-                    .foregroundStyle(model.listening ? Color.orange : Color.secondary)
+                Label(model.startingMic ? "Starting mic…" : model.listening ? "Listening" : model.busy ? "Working locally" : "Mic off",
+                      systemImage: model.startingMic || model.listening ? "mic.fill" : "lock.fill")
+                    .foregroundStyle(model.startingMic || model.listening ? Color.orange : Color.secondary)
             }
             Text("Local test · Only the sample conversation below can change.").foregroundStyle(.secondary)
             HStack {
