@@ -29,3 +29,5 @@ jobs:
       - run: swift build --package-path macos
       - run: swift run --package-path macos FreeDiveMacCoreTests
       - run: swift run --package-path macos FreeDiveMacHost --smoke-check
+      - run: swift run --package-path macos FreeDiveBench --self-test
+      - run: swift run --package-path macos FreeDiveBench --seed 42 --smoke-check
