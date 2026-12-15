@@ -879,6 +879,22 @@ mod tests {
         served.unwrap();
         let rows = fd_daemon::bench::parse_jsonl(std::str::from_utf8(&trace).unwrap())
             .expect("trace is CHA-4 JSONL");
+        for stop in &stops {
+            assert!(
+                rows.iter().any(|row| {
+                    row.run_id == stop.run_id
+                        && row.frame_id == Some(stop.frame_id)
+                        && row.t_ns == stop.t_ns
+                        && matches!(
+                            row.event,
+                            EventKind::StepFailed {
+                                reason: FailureCode::SafetyBlocked
+                            }
+                        )
+                }),
+                "stop evidence must identify its safety-blocked trace row"
+            );
+        }
         (rows, stops)
     }
 
