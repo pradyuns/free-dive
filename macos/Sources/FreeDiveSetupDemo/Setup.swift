@@ -36,6 +36,8 @@ enum Health: String, CaseIterable {
     }
 }
 
+enum Surface { case setup, launcher, strip, recovery }
+
 enum Activation { case quick, continuous }
 
 @MainActor @Observable
@@ -52,6 +54,12 @@ final class Setup {
     private(set) var id = UUID()
     private(set) var mode: Activation?
     private(set) var cost: UInt64?
+    private var previous: (Provider, Bool)?
+    var surface: Surface {
+        if issue != nil { return .recovery }
+        if settings { return .setup }
+        return running ? .strip : .launcher
+    }
     private var held = false
     var shortcutAvailable = true
 
@@ -81,13 +89,21 @@ final class Setup {
     }
 
     func openSettings() {
-        guard !running, faults.isEmpty else { return }
+        guard surface == .launcher else { return }
+        previous = (provider, voice)
         settings = true
+    }
+    func cancelSettings() {
+        guard let previous else { return }
+        (provider, voice) = previous
+        self.previous = nil
+        settings = false
     }
     func setVoice(_ enabled: Bool) { if settings { voice = enabled } }
     func choose(_ choice: Provider) { if settings { provider = choice } }
     func save() {
         guard settings, missing.isEmpty, faults.isEmpty else { return }
+        previous = nil
         store?.set(["provider": provider.rawValue, "voice": voice], forKey: Self.key)
         configured = true
         settings = false

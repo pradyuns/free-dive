@@ -4,10 +4,10 @@ Run `swift run --package-path macos FreeDiveSetupDemo`. This separate developer 
 
 ## Reproduce the flow
 
-1. On first launch choose a provider and optionally enable voice. Simulate access once. The demo saves the provider and voice preference in local defaults. Relaunch to verify the controls open idle. Change preferences in Settings while stopped.
-2. Hold Control–Option–Space from another app. Release to stop quick use. The demo registers this chord while running and indicates a conflict if registration fails. Click Start for continuous use. Press and release the chord again and check that continuous use stays on. Stop with the on-screen button or Escape with the window focused.
-3. The demo uses Mail as the eligible foreground fixture. Try Demo events → Switch app for Notes. No window picker or provider prompt appears. Check microphone state and sample cost. No cost should appear before an accounting event.
-4. Use Demo events for each interruption below. Check capture and microphone turn off immediately. Simulate recovery and verify the controls remain idle until a fresh hold or Start.
+1. On first launch, continue from Welcome, choose the provider and optional voice input, then finish the simulated permissions step. This saves only provider and voice preferences. The setup window closes and the menu bar popover appears.
+2. On later launches look for the waves icon in the menu bar. Click **Start session**. The popover closes and a small strip appears above the current app without taking keyboard focus. Click **Stop** on the strip or click the menu bar icon again. Settings and Quit live under the ellipsis when idle.
+3. Hold Control–Option–Space from another app, then release to stop. Pressing and releasing during continuous use should keep the strip visible. If another app owns the shortcut, the menu bar remains available.
+4. Check that relaunch leaves no setup window, capture or pending action. The demo uses Mail as the active foreground fixture. Cost and recovery events are exercised by the checks and screenshot generator, outside the everyday controls.
 
 | Condition | Recovery to verify on a signed build |
 | --- | --- |
@@ -16,7 +16,7 @@ Run `swift run --package-path macos FreeDiveSetupDemo`. This separate developer 
 | Provider offline | Check connectivity and configuration. Revalidate the endpoint without sending user content. Check for an uncertain previous effect before retrying. |
 | Private step | Let the user finish manually. Require fresh evidence of a safe window and an explicit restart. |
 
-Run `swift run --package-path macos FreeDiveSetupDemo --check` for the state checks. Run `swift run --package-path macos FreeDiveSetupDemo --check-shortcut` on a Mac to briefly register the chord and exercise press and release using app-local Carbon notifications. No system keystrokes are posted. Regenerate the offscreen review images with `swift run --package-path macos FreeDiveSetupDemo --screenshots macos/docs/setup` on a Mac with a window server.
+Run `swift run --package-path macos FreeDiveSetupDemo --check` for the state checks. Run `swift run --package-path macos FreeDiveSetupDemo --check-shortcut` on a Mac to briefly register the chord and exercise press and release using app-local Carbon notifications. No system keystrokes are posted. Run `swift run --package-path macos FreeDiveSetupDemo --check-flow` to briefly display the real menu bar popover and live strip using disposable state. This needs a free shortcut and a window server. Regenerate the offscreen review images with `swift run --package-path macos FreeDiveSetupDemo --screenshots macos/docs/setup` on a Mac with a window server.
 
 ## Live release checklist
 

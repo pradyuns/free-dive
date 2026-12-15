@@ -1,166 +1,206 @@
 import SwiftUI
 
+private struct Petals: View {
+    var size: CGFloat
+    var body: some View {
+        ZStack {
+            ForEach(0..<8, id: \.self) { n in
+                Ellipse().fill(Color.primary.opacity(0.86))
+                    .frame(width: size * 0.22, height: size * 0.42)
+                    .rotationEffect(.degrees(20)).offset(y: -size * 0.29)
+                    .rotationEffect(.degrees(Double(n) * 45))
+            }
+        }.frame(width: size, height: size).accessibilityHidden(true)
+    }
+}
+
+private struct ActionButton: View {
+    let title: String
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Text(title).font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Color(nsColor: .textBackgroundColor))
+                .frame(maxWidth: .infinity).frame(height: 40)
+                .background(Color.primary, in: RoundedRectangle(cornerRadius: 11))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+}
+
+/// The entire returning-user surface lives in the menu bar popover.
+struct Launcher: View {
+    let session: Setup
+    var body: some View {
+        VStack(spacing: 15) {
+            HStack(spacing: 8) {
+                Petals(size: 20)
+                Text("Free Dive").font(.system(size: 15, weight: .semibold))
+                Spacer()
+                Menu {
+                    Button("Settings…") { session.openSettings() }
+                    Button("Quit Free Dive") { NSApp.terminate(nil) }
+                } label: { Image(systemName: "ellipsis") }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("Free Dive options")
+            }
+            ActionButton(title: "Start session") { session.start() }.disabled(!session.ready)
+        }.padding(16).frame(width: 258).background(Color(nsColor: .textBackgroundColor))
+    }
+}
+
+struct LiveStrip: View {
+    let session: Setup
+    var body: some View {
+        HStack(spacing: 10) {
+            Petals(size: 20)
+            Text(session.scope?.rawValue ?? "Paused").fontWeight(.medium)
+            Image(systemName: session.microphoneOn ? "mic.fill" : "mic.slash")
+                .accessibilityLabel(session.microphoneOn ? "Microphone on" : "Microphone off")
+            Text("Demo").foregroundStyle(.secondary)
+            if let cost = session.cost {
+                Text((Decimal(cost) / 1_000_000).formatted(.currency(code: "USD").precision(.fractionLength(2...6))))
+            }
+            Divider().frame(height: 14)
+            Button { session.stop() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "stop.fill").font(.caption)
+                    Text("Stop").fontWeight(.semibold)
+                }.frame(height: 34).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("Stop session")
+        }.padding(.horizontal, 16).frame(height: 44)
+            .background(.black.opacity(0.93), in: Capsule()).environment(\.colorScheme, .dark)
+            .fixedSize()
+    }
+}
+
+enum SetupPage: Int { case welcome, preferences, permissions }
+
 struct SetupView: View {
     let session: Setup
-    @State var permissions = false
-
-    private var heading: String {
-        if let issue = session.issue { return issue.title }
-        if session.running { return session.voice ? "Listening" : "Ready for text" }
-        if !session.settings { return "Free Dive" }
-        if permissions { return "Mac permissions" }
-        return session.configured ? "Settings" : "Set up Free Dive"
+    @State private var page: SetupPage
+    init(session: Setup, page: SetupPage? = nil) {
+        self.session = session
+        _page = State(initialValue: page ?? (session.configured ? .preferences : .welcome))
     }
 
-    private func row<Content: View>(_ symbol: String, _ title: String,
-                                    @ViewBuilder trailing: () -> Content) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: symbol).frame(width: 18).foregroundStyle(.secondary).accessibilityHidden(true)
-            Text(title)
-            Spacer(minLength: 8)
-            trailing()
-        }.frame(height: 42)
+    private func title(_ value: String) -> some View {
+        Text(value).font(.system(size: 31, weight: .medium, design: .serif))
+            .tracking(-0.7).accessibilityAddTraits(.isHeader)
+    }
+    private func copy(_ value: String) -> some View {
+        Text(value).font(.system(size: 14)).lineSpacing(4)
+            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 
-    private func primary(_ title: String, enabled: Bool = true,
-                         action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title).fontWeight(.medium).padding(.horizontal, 16).frame(height: 32)
-                .foregroundStyle(Color(nsColor: .textBackgroundColor))
-                .background(Color.primary.opacity(enabled ? 1 : 0.38), in: RoundedRectangle(cornerRadius: 8))
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain).disabled(!enabled)
-    }
-
-    private var configuration: some View {
-        Group {
-            row("server.rack", "Provider") {
+    @ViewBuilder private var content: some View {
+        switch page {
+        case .welcome:
+            Spacer()
+            Petals(size: 54)
+            title("Welcome to Free Dive")
+            copy("Say or type what you want to do. Free Dive works in the active app and asks before it sends, pays or deletes.")
+            Spacer()
+            if session.shortcutAvailable {
+                HStack(spacing: 5) {
+                    Text("Hold").foregroundStyle(.secondary)
+                    ForEach(["⌃", "⌥", "Space"], id: \.self) { key in
+                        Text(key).fontWeight(.medium).padding(.horizontal, 7).frame(height: 24)
+                            .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 5))
+                    }
+                    Text("for a quick command.").foregroundStyle(.secondary)
+                }.accessibilityElement(children: .ignore).accessibilityLabel("Hold Control Option Space for a quick command")
+            }
+        case .preferences:
+            title(session.configured ? "Settings" : "Choose your provider")
+            copy("Type commands or turn on voice. You can change these choices later in Settings.")
+            Spacer()
+            HStack {
+                Text("Provider")
+                Spacer()
                 SetupMenu(label: "Provider", titles: Provider.allCases.map(\.rawValue),
                           value: session.provider.rawValue) { value in
                     if let provider = Provider(rawValue: value) { session.choose(provider) }
                 }
             }
-            row("mic", "Use voice") {
+            Divider()
+            HStack {
+                Text("Use voice")
+                Spacer()
                 Toggle("Use voice", isOn: Binding(get: { session.voice }, set: { session.setVoice($0) }))
                     .labelsHidden().toggleStyle(.switch).controlSize(.small)
             }
-        }
-    }
-
-    private var access: some View {
-        ForEach(session.required, id: \.self) { item in
-            let granted = session.available.contains(item)
-            row(item == .screen ? "macwindow" : item == .access ? "accessibility" : "mic", item.rawValue) {
-                if granted {
-                    Label("Allowed", systemImage: "checkmark").foregroundStyle(.secondary)
-                } else {
-                    Text(item == .screen ? "See this window" : item == .access ?
-                         "Click and type" : "Hear commands").foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-
-    private var active: some View {
-        Group {
-            row("macwindow", "Shared window") { Text(session.scope?.rawValue ?? "Unavailable") }
-            row("mic", "Microphone") { Text(session.microphoneOn ? "On" : "Off") }
-            row("dollarsign.circle", session.cost == nil ? "Session cost" : "Sample cost") {
-                if let cost = session.cost {
-                    Text((Decimal(cost) / 1_000_000).formatted(.currency(code: "USD").precision(.fractionLength(2...6))))
-                } else { Text("Unavailable").foregroundStyle(.secondary) }
-            }
-        }
-    }
-
-    private var idle: some View {
-        Group {
-            row("macwindow", "Active app") { Text(session.scope?.rawValue ?? "Unavailable") }
-            row("keyboard", "Hold for quick use") {
-                Text(session.shortcutAvailable ? "⌃ ⌥ Space" : "Shortcut unavailable")
-                    .fontWeight(.medium).accessibilityLabel(session.shortcutAvailable ?
-                        "Control Option Space" : "Shortcut unavailable")
-            }
-            row("mic.slash", "Microphone") { Text("Off") }
-        }
-    }
-
-    private var note: String {
-        if session.issue != nil { return "Capture and mic are off. Pending actions have been canceled." }
-        if session.settings { return session.disclosure }
-        if session.mode == .quick { return "Release the shortcut to stop." }
-        if session.running { return "Free Dive stays on across commands. Click Stop or press Esc here to end." }
-        if session.scope == nil { return "Switch to an eligible app to start." }
-        return "Start keeps Free Dive on until you click Stop. Capture is off right now."
-    }
-
-    @ViewBuilder private var footer: some View {
-        if let issue = session.issue {
-            Button("Close demo") { NSApplication.shared.terminate(nil) }.buttonStyle(.plain)
             Spacer()
-            primary("Simulate recovery") { session.clear(issue) }
-        } else if session.running {
-            Menu("Demo events") {
-                Button("Switch app") { session.focus(session.scope == .mail ? .notes : .mail) }
-                ForEach(Health.allCases, id: \.self) { issue in
-                    if session.voice || issue != .microphone {
-                        Button(issue.rawValue) { session.simulate(issue) }
+            copy(session.disclosure)
+        case .permissions:
+            title("Allow Mac access")
+            copy("This demo simulates access. The app needs these permissions to work in the active window.")
+            Spacer()
+            ForEach(session.required, id: \.self) { item in
+                HStack(spacing: 14) {
+                    Image(systemName: item == .screen ? "macwindow" : item == .access ? "cursorarrow" : "mic")
+                        .font(.title3).frame(width: 22)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.rawValue).fontWeight(.medium)
+                        Text(item == .screen ? "See the active window" : item == .access ?
+                             "Click and type for you" : "Hear your commands").foregroundStyle(.secondary)
                     }
                 }
-                Button("Sample cost event") { session.receive(costMicros: 12500, session: session.id) }
-            }.fixedSize()
-            Spacer()
-            primary("Stop") { session.stop() }
-                .keyboardShortcut(.cancelAction).accessibilityHint("Stops sharing and microphone input")
-        } else if !session.settings {
-            Button { session.openSettings() } label: {
-                Label("Settings", systemImage: "gearshape")
-            }.buttonStyle(.plain)
-            Spacer()
-            primary("Start", enabled: session.ready) { session.start() }
-        } else if permissions {
-            Button("Back") { permissions = false }.buttonStyle(.plain)
-            Spacer()
-            primary("Simulate access") {
-                session.grantRequired()
-                session.save()
-                permissions = false
             }
-        } else {
-            Text("Capture and mic off").foregroundStyle(.secondary)
             Spacer()
-            primary(session.missing.isEmpty ? "Save" : "Continue") {
-                if session.missing.isEmpty { session.save() } else { permissions = true }
-            }
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(heading).font(.system(size: 21, weight: .semibold))
+        VStack(alignment: .leading, spacing: 16) {
+            if !session.configured {
+                HStack(spacing: 5) {
+                    ForEach(0..<3, id: \.self) { i in
+                        Capsule().fill(Color.primary.opacity(i <= page.rawValue ? 0.85 : 0.1)).frame(height: 3)
+                    }
+                }.accessibilityLabel("Step \(page.rawValue + 1) of 3")
+            }
+            content
+            Spacer(minLength: 4)
+            HStack {
+                if page != .welcome {
+                    Button(page == .preferences && session.configured ? "Cancel" : "Back") {
+                        if page == .permissions { page = .preferences }
+                        else if session.configured { session.cancelSettings() }
+                        else { page = .welcome }
+                    }.buttonStyle(.plain)
+                }
                 Spacer()
-                Text("Demo · No live access").font(.callout).foregroundStyle(.secondary)
-            }.padding(.bottom, 14)
-            Divider()
-            VStack(alignment: .leading, spacing: 0) {
-                if let issue = session.issue {
-                    Text(issue.remedy).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
-                } else if session.running { active }
-                else if !session.settings { idle }
-                else if permissions { access }
-                else { configuration }
-            }.frame(maxWidth: .infinity, minHeight: 138, alignment: .leading)
-            Divider()
-            Text(note)
-                .font(.callout).foregroundStyle(.secondary).lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true).frame(height: 62, alignment: .leading)
-            HStack { footer }
-        }.padding(24).frame(width: 428, height: 322)
+                ActionButton(title: page == .permissions ? "Finish setup" :
+                             page == .preferences && session.missing.isEmpty ? "Save" : "Continue") {
+                    switch page {
+                    case .welcome: page = .preferences
+                    case .preferences:
+                        if session.missing.isEmpty { session.save() } else { page = .permissions }
+                    case .permissions:
+                        session.grantRequired()
+                        session.save()
+                    }
+                }.frame(width: 142).keyboardShortcut(.defaultAction)
+            }
+        }.padding(32).frame(width: 472, height: 454)
             .background(Color(nsColor: .textBackgroundColor))
     }
 }
 
+struct RecoveryView: View {
+    let session: Setup
+    var body: some View {
+        if let issue = session.issue {
+            VStack(alignment: .leading, spacing: 18) {
+                Text(issue.title).font(.title2.bold())
+                Text(issue.remedy).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                Text("Capture and microphone are off.").foregroundStyle(.secondary)
+                ActionButton(title: "Simulate recovery") { session.clear(issue) }
+            }.padding(24).frame(width: 344).background(Color(nsColor: .textBackgroundColor))
+        }
+    }
+}
 private struct SetupMenu: NSViewRepresentable {
     let label: String
     let titles: [String]
