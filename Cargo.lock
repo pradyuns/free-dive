@@ -189,6 +189,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fd-session"
+version = "0.1.0"
+dependencies = [
+ "fd-driver-mock",
+ "fd-executor",
+ "fd-models",
+ "fd-protocol",
+ "serde_json",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
