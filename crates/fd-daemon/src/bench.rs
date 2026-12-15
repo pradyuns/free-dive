@@ -76,6 +76,38 @@ pub enum EventKind {
         word_errors: u32,
         false_trigger: bool,
     },
+    /// Provider session configured. `t_ns` counts from the connection attempt.
+    SessionReady {},
+    /// Provider detected the end of speech.
+    Recognized {},
+    /// Complete tool call that was not dispatched.
+    ToolRejected {
+        reason: crate::realtime::RejectReason,
+    },
+    /// Provider cancelled a response, for example on barge-in.
+    ResponseCancelled {},
+    /// The correction's first speech sample was sent.
+    CorrectionStarted {},
+    /// Provider-reported token usage for one realtime response, priced in integer micro-USD.
+    RealtimeUsage {
+        input_text_tokens: u64,
+        input_audio_tokens: u64,
+        input_image_tokens: u64,
+        cached_input_tokens: u64,
+        output_text_tokens: u64,
+        output_audio_tokens: u64,
+        micro_usd: u64,
+        audio_out_micro_usd: u64,
+    },
+    /// Cumulative session cost reported by OpenRouter; the last one is the session total.
+    SessionCost {
+        micro_usd: u64,
+        duration_ms: u64,
+    },
+    /// Response audio received and dropped unplayed, in milliseconds of 24 kHz PCM16.
+    AudioDiscarded {
+        ms: u64,
+    },
 }
 
 /// Closed failure codes with no payload, so free text such as a formatted driver
@@ -100,6 +132,12 @@ pub enum FailureCode {
     InvalidToolCall,
     /// The provider call failed or ended without terminal completion evidence.
     IncompleteResponse,
+    /// The provider connection failed or closed before the trial finished.
+    TransportError,
+    /// Another actionable response arrived after the one that was scored.
+    ExtraAction,
+    /// A response was still open when the trial ended, so its outcome and cost are not final.
+    ResponseOpen,
 }
 
 impl From<&AbortReason> for FailureCode {

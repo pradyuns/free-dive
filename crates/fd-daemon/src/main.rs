@@ -3,6 +3,7 @@
 
 mod bench;
 mod prefill;
+mod realtime;
 
 use fd_driver_mock::MockOsDriver;
 use fd_executor::BurstExecutor;
@@ -23,6 +24,13 @@ async fn main() {
     if args.first().is_some_and(|a| a == "prefill") {
         if let Err(e) = prefill::cli(&args[1..]).await {
             eprintln!("prefill: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("realtime") {
+        if let Err(e) = realtime::cli(args[1..].to_vec()).await {
+            eprintln!("realtime: {e}");
             std::process::exit(1);
         }
         return;
