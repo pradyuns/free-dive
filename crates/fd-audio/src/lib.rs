@@ -1,6 +1,22 @@
 //! Speech, interruption and pointer-dwell timeline on the host's monotonic millisecond clock:
 //! 512-point FFT frame features, a four-frame VAD gate and a deictic dwell binder.
 //! (Live CoreAudio capture belongs to the native host.)
+//!
+//! # Host contract
+//!
+//! - **One capture-time clock.** PCM frame starts and cursor sample times come from the same
+//!   monotonic millisecond clock, stamped when the audio was captured or the cursor was read,
+//!   not when the host delivered them. Any skew between the two moves the bound point by the
+//!   same amount. Frames arrive in order; a jump in `start_ms` is treated as dropped audio.
+//! - **Physical cursor motion only.** Moves the executor injects (tagged synthetic, see
+//!   `fd_safety::SyntheticInputLedger`) are never pushed as cursor samples, otherwise the
+//!   agent's own pointer would answer "here".
+//! - **Onset cancels the pending approval.** On every [`SpeechEvent::Onset`] the host calls
+//!   `BurstExecutor::cancel_confirmation` before it may clear the interruption.
+//! - **Clearing is not resuming.** [`SpeechTimeline::clear_interruption`] only lowers the cancel
+//!   flag once the utterance has ended, so later bursts may run. It never restarts the burst
+//!   speech aborted: the executor does not replay the rest of a burst, and continuing a paused
+//!   task takes a new, explicit instruction from the user that produces a new burst.
 
 mod features;
 
@@ -11,16 +27,19 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const GATE_FRAMES: u8 = 4;
-// Noise floor = 10th percentile of the last 1.5 s. Pauses between words reach it; steady
-// video audio and the rare shared gap in multi-talker babble do not (a plain minimum would).
+// Noise floor = 10th percentile of the last 1.5 s, updated every frame. Pauses between words
+// reach it, so a command never raises its own floor; steady video audio and the rare shared gap
+// in multi-talker babble do not (a plain minimum would). A sustained source with no dips fills
+// 68 of the 75 frames after ~1.36 s, its frames then fail the threshold and the 300 ms
+// hangover ends the utterance: the gate releases within ~1.7 s of onset at any level. The same
+// holds for a single vowel held that long, which this gate cannot tell from a steady tone.
 const NOISE_FLOOR_FRAMES: usize = 75;
-// While the gate is open the talker's own voice would drag the floor up and cut a long command
-// short, so the floor freezes; a source that holds the gate open past 8 s is not a command.
-const MAX_FROZEN_FRAMES: u32 = 400;
 // 300 ms of non-speech ends an utterance; shorter gaps are pauses between syllables or words.
 const HANGOVER_FRAMES: u32 = 15;
 // Two dwells this close in time to the deictic word are a coin toss, so neither binds.
 const AMBIGUOUS_DWELL_MS: u64 = 60;
+// A word-time dwell stays within 2.5 pt for 60 ms: a glide at 42 pt/s or faster moves farther.
+const DWELL_SPAN_PT: f64 = 2.5;
 
 /// 4-frame (`80 ms` @ 20 ms/frame) persistence gate over extracted acoustic features.
 ///
@@ -33,7 +52,6 @@ pub struct VadPersistenceGate {
     required_frames: u8,
     speech_threshold_dbfs: f32,
     recent_levels_dbfs: VecDeque<f32>,
-    frozen_frames: u32,
 }
 
 impl Default for VadPersistenceGate {
@@ -43,14 +61,15 @@ impl Default for VadPersistenceGate {
             required_frames: GATE_FRAMES,
             speech_threshold_dbfs: -50.0,
             recent_levels_dbfs: VecDeque::with_capacity(NOISE_FLOOR_FRAMES),
-            frozen_frames: 0,
         }
     }
 }
 
 impl VadPersistenceGate {
+    /// Speech must be 12 dB above ambient. No upper cap: a capped threshold lets a loud steady
+    /// source hold the gate (and the cancel flag) open forever.
     pub fn set_ambient_noise_floor(&mut self, ambient_dbfs: f32) {
-        self.speech_threshold_dbfs = (ambient_dbfs + 12.0).clamp(-55.0, -25.0);
+        self.speech_threshold_dbfs = (ambient_dbfs + 12.0).max(-55.0);
     }
 
     pub fn process_frame(
@@ -69,17 +88,13 @@ impl VadPersistenceGate {
 
     /// Adapts the threshold to the recent noise floor, then gates the frame.
     pub fn push_features(&mut self, features: &FrameFeatures) -> bool {
-        let open = self.consecutive_speech_frames >= self.required_frames;
-        self.frozen_frames = if open { self.frozen_frames + 1 } else { 0 };
-        if self.frozen_frames == 0 || self.frozen_frames > MAX_FROZEN_FRAMES {
-            if self.recent_levels_dbfs.len() == NOISE_FLOOR_FRAMES {
-                self.recent_levels_dbfs.pop_front();
-            }
-            self.recent_levels_dbfs.push_back(features.rms_dbfs);
-            let mut levels: Vec<f32> = self.recent_levels_dbfs.iter().copied().collect();
-            levels.sort_by(f32::total_cmp);
-            self.set_ambient_noise_floor(levels[levels.len() / 10]);
+        if self.recent_levels_dbfs.len() == NOISE_FLOOR_FRAMES {
+            self.recent_levels_dbfs.pop_front();
         }
+        self.recent_levels_dbfs.push_back(features.rms_dbfs);
+        let mut levels: Vec<f32> = self.recent_levels_dbfs.iter().copied().collect();
+        levels.sort_by(f32::total_cmp);
+        self.set_ambient_noise_floor(levels[levels.len() / 10]);
         self.process_frame(
             features.rms_dbfs,
             features.formant_dominates_rumble,
@@ -95,8 +110,10 @@ pub struct CursorSample {
 }
 
 /// Aligns deictic speech ("click *right here*") with monotonic cursor history.
-/// Requires an actual contiguous dwell (`>= 60 ms`, inter-sample gap `<= 40 ms`, span `<= 12 pt`);
-/// never accepts a single sparse sample or invents an interpolated midpoint.
+/// Requires an actual contiguous dwell (`>= 60 ms`, inter-sample gap `<= 40 ms`, span `<= 2.5 pt`);
+/// never accepts a single sparse sample, a slow glide or an interpolated midpoint. Dwells more
+/// than 12 pt apart are different targets. History is kept for 5 s; an utterance whose start
+/// was evicted (a long command or a late bind) abstains rather than binding what remains.
 pub struct DeicticPointerTimeline {
     samples: VecDeque<CursorSample>,
     retention_ms: u64,
@@ -136,12 +153,21 @@ impl DeicticPointerTimeline {
             .filter(|s| s.time_ms >= utterance_start_ms && s.time_ms <= utterance_end_ms)
             .collect();
 
-        if has_contiguous_dwell(&utterance_pts, 6.0, 60, 40) {
+        // Only a cursor recorded still from start to end binds without looking at the word.
+        let covered = utterance_pts
+            .first()
+            .is_some_and(|s| s.time_ms <= utterance_start_ms + 40)
+            && utterance_pts
+                .last()
+                .is_some_and(|s| s.time_ms + 40 >= utterance_end_ms);
+        if covered && has_contiguous_dwell(&utterance_pts, 6.0, 60, 40) {
             return utterance_pts.last().map(|s| s.point);
         }
 
+        // A dwell starting up to 50 ms after the word gets its full 60 ms to compete, so an
+        // arrival at onset is weighed against the dwell it left instead of losing by truncation.
         let win_start = word_start_ms.saturating_sub(250);
-        let win_end = word_start_ms + 50;
+        let win_end = word_start_ms + 50 + 60;
         let candidates: Vec<CursorSample> = self
             .samples
             .iter()
@@ -157,7 +183,7 @@ impl DeicticPointerTimeline {
                     break;
                 }
                 cluster.push(*next);
-                if bounding_span(&cluster).unwrap_or(f64::MAX) > 12.0 {
+                if bounding_span(&cluster).unwrap_or(f64::MAX) > DWELL_SPAN_PT {
                     cluster.pop();
                     break;
                 }
@@ -193,7 +219,8 @@ pub enum SpeechEvent {
 pub enum TimelineError {
     /// The user spoke again after this command's utterance ended.
     StaleCommand,
-    /// No recorded dwell, or dwells on two targets; never guess a point.
+    /// No recorded dwell, dwells on two targets, or the utterance's cursor history is no longer
+    /// complete; never guess a point. The host asks the user to clarify.
     NoUnambiguousDwell,
     UtteranceInProgress,
 }
@@ -203,7 +230,8 @@ pub enum TimelineError {
 /// Every speech onset sets `cancel`, the same flag `BurstExecutor` polls before each step.
 /// The flag stays latched until the host calls `clear_interruption` after the utterance ends,
 /// so a slow step cannot miss a short "stop". Commands derived from earlier utterances are
-/// rejected by `ensure_fresh` once a newer utterance has begun.
+/// rejected by `ensure_fresh` once a newer utterance has begun. See the crate-level host
+/// contract for what the host must do on onset and what clearing does not do.
 pub struct SpeechTimeline<'a> {
     gate: VadPersistenceGate,
     pointer: DeicticPointerTimeline,
@@ -212,6 +240,7 @@ pub struct SpeechTimeline<'a> {
     frames_since_speech: u32,
     last_speech_end_ms: u64,
     last_onset_ms: Option<u64>,
+    next_frame_ms: Option<u64>,
 }
 
 impl<'a> SpeechTimeline<'a> {
@@ -224,6 +253,7 @@ impl<'a> SpeechTimeline<'a> {
             frames_since_speech: 0,
             last_speech_end_ms: 0,
             last_onset_ms: None,
+            next_frame_ms: None,
         }
     }
 
@@ -232,6 +262,14 @@ impl<'a> SpeechTimeline<'a> {
         start_ms: u64,
         frame: &[f32; FRAME_SAMPLES],
     ) -> Option<SpeechEvent> {
+        // Dropped audio breaks the run of gated frames and ends any open utterance.
+        let gap = self
+            .next_frame_ms
+            .is_some_and(|next| start_ms > next + FRAME_MS / 2);
+        self.next_frame_ms = Some(start_ms + FRAME_MS);
+        if gap {
+            self.gate.consecutive_speech_frames = 0;
+        }
         if self.gate.push_features(&FrameFeatures::extract(frame)) {
             self.frames_since_speech = 0;
             self.last_speech_end_ms = start_ms + FRAME_MS;
@@ -244,7 +282,7 @@ impl<'a> SpeechTimeline<'a> {
             }
         } else if self.speaking {
             self.frames_since_speech += 1;
-            if self.frames_since_speech >= HANGOVER_FRAMES {
+            if gap || self.frames_since_speech >= HANGOVER_FRAMES {
                 self.speaking = false;
                 return Some(SpeechEvent::Ended {
                     time_ms: self.last_speech_end_ms,

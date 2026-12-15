@@ -356,42 +356,216 @@ fn deictic_command_from_before_a_barge_in_is_rejected_even_with_a_dwell() {
     );
 }
 
-/// 1 s room tone, `held_ms` of one vowel with no pauses, then 1 s room tone.
-fn held_vowel(tl: &mut SpeechTimeline, held_ms: u64) -> Vec<SpeechEvent> {
-    let mut rng = Rng(11);
-    let mut events = feed(tl, 0, &render(1000, |_| room(&mut rng)));
-    events.extend(feed(
-        tl,
-        1000,
-        &render(held_ms, |t| 0.05 * vowel(t, 150.0) + room(&mut rng)),
-    ));
-    events.extend(feed(tl, 1000 + held_ms, &render(1000, |_| room(&mut rng))));
-    events
+#[test]
+fn a_long_command_with_natural_pauses_is_one_utterance() {
+    let cancel = AtomicBool::new(false);
+    let mut tl = SpeechTimeline::new(&cancel);
+    let events = utterance(&mut tl, 0, 6000);
+    assert!(
+        matches!(
+            events[..],
+            [
+                SpeechEvent::Onset { .. },
+                SpeechEvent::Ended {
+                    time_ms: 6800..=7000
+                }
+            ]
+        ),
+        "{events:?}"
+    );
+}
+
+const B: LogicalPoint = LogicalPoint { x: 500.0, y: 400.0 };
+
+/// Cursor on A until `move_ms`, then on B, polled every 20 ms up to `until_ms`.
+fn a_then_b(tl: &mut SpeechTimeline, move_ms: u64, until_ms: u64) {
+    for t in (0..=until_ms).step_by(20) {
+        tl.push_cursor(t, if t < move_ms { A } else { B });
+    }
 }
 
 #[test]
-fn a_long_unbroken_command_is_one_utterance_until_it_stops() {
+fn delayed_bind_abstains_once_the_words_cursor_history_is_evicted() {
     let cancel = AtomicBool::new(false);
     let mut tl = SpeechTimeline::new(&cancel);
-    let events = held_vowel(&mut tl, 4000);
-    let ends: Vec<u64> = events
+    // "here" at 1.1 s on A, cursor moves to B at 1.5 s, utterance ends at 4 s.
+    a_then_b(&mut tl, 1500, 4100);
+    assert_eq!(tl.bind_deictic(1000, 1100, 4000), Ok(A));
+    for t in (4120..=7000).step_by(20) {
+        tl.push_cursor(t, B);
+    }
+    assert_eq!(
+        tl.bind_deictic(1000, 1100, 4000),
+        Err(TimelineError::NoUnambiguousDwell)
+    );
+}
+
+#[test]
+fn long_utterance_outliving_cursor_retention_abstains() {
+    let cancel = AtomicBool::new(false);
+    let mut tl = SpeechTimeline::new(&cancel);
+    a_then_b(&mut tl, 1500, 7100);
+    assert_eq!(
+        tl.bind_deictic(1000, 1100, 7000),
+        Err(TimelineError::NoUnambiguousDwell)
+    );
+}
+
+#[test]
+fn arriving_at_b_around_word_onset_binds_b_or_abstains() {
+    for arrival_offset in [-20_i64, 0, 20] {
+        let cancel = AtomicBool::new(false);
+        let mut tl = SpeechTimeline::new(&cancel);
+        let word = 2000;
+        a_then_b(&mut tl, (word + arrival_offset) as u64, 2600);
+        let bound = tl.bind_deictic(1900, word as u64, 2500);
+        assert!(
+            matches!(bound, Ok(B) | Err(TimelineError::NoUnambiguousDwell)),
+            "arrival {arrival_offset} ms: {bound:?}"
+        );
+    }
+}
+
+#[test]
+fn slow_continuous_glide_never_binds_a_mid_glide_point() {
+    for pt_per_s in [50.0, 100.0, 200.0] {
+        let cancel = AtomicBool::new(false);
+        let mut tl = SpeechTimeline::new(&cancel);
+        for t in (0..3000).step_by(20) {
+            tl.push_cursor(
+                t,
+                LogicalPoint::new(100.0 + pt_per_s * t as f64 / 1000.0, 400.0),
+            );
+        }
+        assert_eq!(
+            tl.bind_deictic(1000, 1400, 1900),
+            Err(TimelineError::NoUnambiguousDwell),
+            "{pt_per_s} pt/s"
+        );
+    }
+}
+
+/// Steady tonal source, e.g. a fan whine or a held synth note.
+fn tone(t: f32, amplitude: f32) -> f32 {
+    amplitude * (TAU * 440.0 * t).sin()
+}
+
+#[test]
+fn sustained_tone_releases_the_gate_within_1_7_s_at_any_level() {
+    for amplitude in [0.02, 0.3] {
+        let cancel = AtomicBool::new(false);
+        let mut tl = SpeechTimeline::new(&cancel);
+        let mut rng = Rng(23);
+        let mut events = feed(&mut tl, 0, &render(3000, |_| room(&mut rng)));
+        events.extend(feed(
+            &mut tl,
+            3000,
+            &render(9000, |t| tone(t, amplitude) + room(&mut rng)),
+        ));
+        assert!(
+            matches!(
+                events[..],
+                [
+                    SpeechEvent::Onset {
+                        time_ms: 3000..=3020
+                    },
+                    SpeechEvent::Ended { time_ms: ..=4700 }
+                ]
+            ),
+            "amplitude {amplitude}: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn louder_command_during_a_sustained_tone_gets_its_own_onset() {
+    let cancel = AtomicBool::new(false);
+    let mut tl = SpeechTimeline::new(&cancel);
+    let mut rng = Rng(29);
+    let mut events = feed(&mut tl, 0, &render(3000, |_| room(&mut rng)));
+    events.extend(feed(
+        &mut tl,
+        3000,
+        &render(2000, |t| tone(t, 0.02) + room(&mut rng)),
+    ));
+    events.extend(feed(
+        &mut tl,
+        5000,
+        &render(1000, |t| {
+            speech(t, 0.2, 0.0) + tone(t, 0.02) + room(&mut rng)
+        }),
+    ));
+    let onsets: Vec<u64> = events
         .iter()
         .filter_map(|e| match e {
-            SpeechEvent::Ended { time_ms } => Some(*time_ms),
+            SpeechEvent::Onset { time_ms } => Some(*time_ms),
             _ => None,
         })
         .collect();
-    assert_eq!(ends, vec![5000], "{events:?}");
+    assert!(matches!(onsets[..], [_, 5000..=5100]), "{events:?}");
 }
 
 #[test]
-fn a_source_holding_the_gate_past_eight_seconds_becomes_background() {
+fn a_capture_gap_never_joins_voiced_frames_across_it() {
+    let voiced = |ms| render(ms, |t| 0.05 * vowel(t, 150.0));
+    // Three voiced frames, dropped audio, one voiced frame: never four contiguous frames.
     let cancel = AtomicBool::new(false);
     let mut tl = SpeechTimeline::new(&cancel);
-    let events = held_vowel(&mut tl, 12_000);
-    let ended = events.iter().find_map(|e| match e {
-        SpeechEvent::Ended { time_ms } => Some(*time_ms),
-        _ => None,
+    let mut rng = Rng(31);
+    let mut events = feed(&mut tl, 0, &render(1000, |_| room(&mut rng)));
+    events.extend(feed(&mut tl, 1000, &voiced(60)));
+    events.extend(feed(&mut tl, 9000, &voiced(20)));
+    assert_eq!(events, vec![]);
+    assert!(!cancel.load(Ordering::Acquire));
+
+    // Speech, dropped audio, speech: two utterances, the first ending at the gap.
+    let mut tl = SpeechTimeline::new(&cancel);
+    let mut events = feed(&mut tl, 0, &render(1000, |_| room(&mut rng)));
+    events.extend(feed(&mut tl, 1000, &voiced(600)));
+    events.extend(feed(&mut tl, 4000, &voiced(600)));
+    events.extend(feed(&mut tl, 4600, &render(1000, |_| room(&mut rng))));
+    assert!(
+        matches!(
+            events[..],
+            [
+                SpeechEvent::Onset { .. },
+                SpeechEvent::Ended { time_ms: ..=1600 },
+                SpeechEvent::Onset { time_ms: 4000.. },
+                SpeechEvent::Ended { .. }
+            ]
+        ),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn speech_onset_invalidates_an_armed_approval_before_the_gate_clears() {
+    let driver = MockOsDriver::default();
+    let cancel = AtomicBool::new(false);
+    let mut exec = BurstExecutor::new(&driver, &cancel);
+    let mut tl = SpeechTimeline::new(&cancel);
+    let send = one_step(ActionStep::Shortcut {
+        modifiers: vec![KeyModifier::Cmd],
+        key: ShortcutKey::Enter,
     });
-    assert!(ended.is_some_and(|t| t < 13_000), "{events:?}");
+    exec.execute_burst(&send, "send the email");
+    let Some(HostUiCommand::PresentNativeConfirmation { approval_token, .. }) =
+        driver.host_ui_commands.lock().unwrap().last().cloned()
+    else {
+        panic!("missing native prompt")
+    };
+
+    // Host contract: every onset cancels the outstanding approval.
+    for event in utterance(&mut tl, 0, 300) {
+        if let SpeechEvent::Onset { .. } = event {
+            exec.cancel_confirmation().unwrap();
+        }
+    }
+    tl.clear_interruption().unwrap();
+    assert!(exec.resolve_confirmation(&approval_token, true).is_err());
+    assert!(driver.injected_steps.lock().unwrap().is_empty());
+    assert!(matches!(
+        driver.host_ui_commands.lock().unwrap().last(),
+        Some(HostUiCommand::DismissNativeConfirmation { .. })
+    ));
 }
