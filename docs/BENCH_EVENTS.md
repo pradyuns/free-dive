@@ -8,7 +8,7 @@ The benchmark runner (`crates/fd-daemon/src/bench.rs`) reads and writes JSON Lin
 
 | Field | Type | Meaning |
 |---|---|---|
-| `run_id` | string | One spoken command. Unique across batches, even when seeds repeat. |
+| `run_id` | string | One spoken command. Unique across batches, even when seeds repeat: each run of a benchmark prefixes it with its own batch ID and writes its own file, so traces from different runs can be summarized together. |
 | `seed` | u64 | Seed that generated the task layout. |
 | `task` | string | Benchmark name, such as `grounding`, `2048` or `approval`. |
 | `step` | u32 | 0 is the first action. Later steps count up from 1. |
@@ -31,17 +31,22 @@ Unknown fields are rejected, both at the top level and inside `event`.
 | `approval_resolved` | `approved` (bool) | Person answered the prompt. |
 | `dispatched` | | Authorized input sent to the host. |
 | `effect_observed` | | Expected change seen. Stops the step timer. |
-| `step_failed` | `reason` | Attempt ended. `reason` is one closed code with no payload: `physical_mouse_takeover`, `physical_key_interrupt`, `vad_barge_in`, `escape_pressed`, `unexpected_window_change`, `confirmation_required`, `safety_blocked`, `target_miss`, `unchanged_board` or `content_mismatch`. |
+| `step_failed` | `reason` | Attempt ended. `reason` is one closed code with no payload: `physical_mouse_takeover`, `physical_key_interrupt`, `vad_barge_in`, `escape_pressed`, `unexpected_window_change`, `confirmation_required`, `safety_blocked`, `target_miss`, `unchanged_board`, `content_mismatch` or `transport_error` (the provider connection failed or closed before the trial finished; events before it are kept). |
 | `handoff` | | Person took over the step manually. |
 | `session_ready` | | Provider session configured. Here `t_ns` counts from the connection attempt, so it is the setup time. |
 | `recognized` | | Provider detected the end of speech. |
-| `tool_rejected` | `reason` | Complete tool call that was not dispatched. `reason` is `invalid`, `wrong_target`, `mille_hit` (misses in logical points but hits when read as thousandths of the screen), `superseded` (newer speech started while the response was open) or `before_correction` (call for a command the person then corrected). |
+| `tool_rejected` | `reason` | Complete tool call that was not dispatched. `reason` is one of:<br>`invalid`: arguments did not decode or validate.<br>`wrong_target`: misses the requested control, or the wrong tool.<br>`mille_hit`: misses in logical points but hits when read as thousandths of the screen.<br>`not_single_click`: not exactly one left single click, because of extra steps or calls, another button, or a click count other than 1.<br>`superseded`: newer speech started while the response was open (client barge-in).<br>`before_correction`: answer to the command the person then corrected, complete before the correction's audio began. Already actionable: a live client would have dispatched it. Ends the trial.<br>`during_correction`: answer to the corrected command, complete after `correction_started` and neither cancelled nor superseded. A live client would have dispatched it. Ends the trial. |
 | `response_cancelled` | | Provider cancelled a response, for example on barge-in. |
+| `correction_started` | | The correction's first speech sample was sent. It starts a fixed delay after the first command's speech ends, the same for every provider. |
 | `realtime_usage` | `input_text_tokens`, `input_audio_tokens`, `input_image_tokens`, `cached_input_tokens`, `output_text_tokens`, `output_audio_tokens`, `micro_usd`, `audio_out_micro_usd` (all u64) | Provider-reported tokens for one response, priced in integer micro-USD. |
 | `session_cost` | `micro_usd`, `duration_ms` (u64) | Cumulative session cost reported by OpenRouter, sent after a response or at close. The last one is the session total. |
 | `audio_discarded` | `ms` (u64) | Response audio received and dropped unplayed. |
 
-The last seven types come from the realtime provider benchmark (`crates/fd-daemon/src/realtime.rs`). `bench::summarize` ignores them. `fd-daemon realtime summarize <file>` reads them for setup time, recognition, frame age and cost.
+The last eight types come from the realtime provider benchmark (`crates/fd-daemon/src/realtime.rs`). `bench::summarize` ignores them. `fd-daemon realtime summarize <file>` reads them for setup time, recognition, a lower bound on frame age, and cost.
+
+Realtime cost is integer micro-USD. A run's cost is the last `session_cost`, else the sum of its `realtime_usage`. A run with neither, or with `step_failed` `transport_error`, has an **unknown** cost: the summary counts it as `unknown_cost_runs` and prints `cost=unknown`, never $0.
+
+Realtime frame age is a lower bound. `frame_id` on a response's events is the newest frame sent before `response.created` arrived. The model may have used an older frame, never a newer one.
 
 ## What the report counts
 

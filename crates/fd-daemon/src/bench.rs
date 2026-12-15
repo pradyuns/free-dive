@@ -61,6 +61,8 @@ pub enum EventKind {
     },
     /// Provider cancelled a response, for example on barge-in.
     ResponseCancelled {},
+    /// The correction's first speech sample was sent.
+    CorrectionStarted {},
     /// Provider-reported token usage for one realtime response, priced in integer micro-USD.
     RealtimeUsage {
         input_text_tokens: u64,
@@ -101,6 +103,8 @@ pub enum FailureCode {
     UnchangedBoard,
     /// The step completed with the wrong content.
     ContentMismatch,
+    /// The provider connection failed or closed before the trial finished.
+    TransportError,
 }
 
 impl From<&AbortReason> for FailureCode {

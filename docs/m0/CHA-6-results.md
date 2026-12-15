@@ -2,7 +2,13 @@
 
 Runs from 2026-12-14 through OpenRouter's realtime WebSocket, which is in public alpha. **Every latency below includes the OpenRouter hop**: client → OpenRouter → provider. These are not direct-provider numbers. N is small and p95 is exploratory.
 
-Reproduce with `OPENROUTER_API_KEY=… cargo run -p fd-daemon -- realtime --trials 2 --frame-ms 1000` (and `--trials 1 --frame-ms 333`). Re-summarize the committed traces offline with `cargo run -p fd-daemon -- realtime summarize crates/fd-daemon/fixtures/live/<file>.jsonl`.
+**Review correction (PR #7).** The committed timing and cost figures reproduce from the traces. Three things they cannot support are now marked **unavailable until rerun**:
+
+- **Correction / interruption comparison.** The traced runs started the correction when the first reply's `response.created` arrived. That made the test provider-dependent: Gemini sends `response.created` together with the complete call (0.18 ms apart in the recorded session), so its first call was finished before any correction audio existed. The harness now starts every correction 1000 ms after the first command's speech ends, logs the actual onset, and treats a first-command call that was not cancelled as executed.
+- **Frame age.** The traces credit the newest frame sent before `response.created` arrived, which may be newer than anything the model used. In 28 of 30 Gemini runs (16 of 30 gpt) that frame was sent more than 500 ms after speech ended. Only a lower bound is available, and it is not comparable across providers.
+- **Click correctness.** The traced runs scored the first click in a burst. The scorer now requires exactly one left single click on the target, in a response with exactly one call. The traces record neither button, click count, extra steps nor extra calls, so the "Correct" and "Effect" columns are upper bounds under the old rule.
+
+Reproduce with `OPENROUTER_API_KEY=… cargo run -p fd-daemon -- realtime --trials 2 --frame-ms 1000` (and `--trials 1 --frame-ms 333`). Each run prints a batch ID, prefixes every `run_id` with it, and writes `<model>-<batch>.jsonl`. Re-summarize the committed traces offline with `cargo run -p fd-daemon -- realtime summarize crates/fd-daemon/fixtures/live/<file>.jsonl`.
 
 ## Endpoint and settings actually used
 
@@ -24,9 +30,9 @@ The instructions describe the screen as 960×540 logical points and ask for one 
 
 - **Speech**: macOS `say` (default voice) → `afconvert` to 24 kHz mono PCM16, generated at run time under `target/realtime/audio/` (not committed). Trailing silence is trimmed. The audio streams in 20 ms chunks at real-time pace after 200 ms of lead-in silence, then silence continues like a live mic.
 - **Screen**: `crates/fd-daemon/fixtures/realtime/screen.png`, a synthetic 960×540 PNG (33 KB) with labeled controls at known rectangles. It is sent as an `input_image` conversation item every `frame_ms` from session start.
-- **Click cases** (5): Save, Export, open the settings, search field, Share. Scored correct if the first click lands inside the requested control's rectangle.
-- **Correction cases** (5): a command, then a correction such as "No, click Cancel instead". The correction starts streaming the moment the first command's `response.created` arrives, so it overlaps the reply. Timings and scoring use the correction.
-- **Dispatch and effect**: a correct call is authorized and dispatched through `BurstExecutor` and `MockOsDriver`. There is no real desktop, so `effect_observed` equals `tool_validated` plus microseconds.
+- **Click cases** (5): Save, Export, open the settings, search field, Share. The current scorer acts on a response's calls when the response ends. It counts a call correct only if the response holds exactly one call, that call is exactly one left single click, and the click lands inside the requested control's rectangle. The traced runs used the older rule: the first click in the first call.
+- **Correction cases** (5): a command, then a correction such as "No, click Cancel instead". The current harness starts the correction 1000 ms after the first command's speech ends, for every provider, and logs `correction_started`. A first-command call that is not cancelled ends the trial as a failure, because a live client would have dispatched it: `before_correction` if it completed before the onset, `during_correction` if after. The traced runs instead started the correction when the first `response.created` arrived. They scored the first-command call as `before_correction` and kept waiting for the correction. Timings use the correction.
+- **Dispatch and effect**: a correct call is authorized and dispatched through `BurstExecutor` and `MockOsDriver`. There is no real desktop. In the traces, `effect_observed` equals `tool_validated` plus microseconds. The current scorer dispatches at `response.done`, so new runs also include the wait from the complete call to the end of the response.
 
 ## Capability matrix
 
@@ -36,39 +42,43 @@ The instructions describe the screen as 960×540 logical points and ask for one 
 | Tool calls | Yes. Arguments stream as deltas | Yes. The whole call arrives at turn end, with no deltas |
 | Image cadence | 1 fps and 3 fps accepted, no errors | 1 fps and 3 fps accepted, no errors |
 | `speech_started` (needed for client barge-in) | Yes | **Not sent** |
-| Server interruption of a reply | Yes. 15/15 first replies cancelled when the correction began | **Unavailable via OpenRouter** (model page: "Cancel a reply: No"). In 15/15 correction runs, the first command's tool call was already complete before the correction started |
+| Server interruption of a reply | Observed. 15/15 first replies cancelled. The correction started at `response.created`, before gpt's call completed. Not a comparison: see Gemini | **Untested.** In 15/15 correction runs the first call was complete before any correction audio was sent, because the correction began at `response.created`, which Gemini sends with the call. The test gave it no chance to cancel. OpenRouter's model page lists "Cancel a reply: No". Comparison unavailable until rerun |
 | Context compression | `truncation: auto` echoed (OpenAI's own). Not exercised by these short sessions | Sliding-window compression **unavailable via OpenRouter** |
 | Reconnection / resumption | No resume. A reconnect opens a new session (setup below) and must resend context | Session resumption **unavailable via OpenRouter**. A reconnect opens a new session |
 | Usage reporting | Per-response tokens. OpenRouter's `openrouter.session.cost` matched token pricing within 1 micro-USD in all 30 sessions | `usage: null`. Only OpenRouter's cumulative `openrouter.session.cost`, sent after each reply and at close |
-| Click coordinates | Logical points, as declared | **Thousandths of the screen** in 26/30 runs, even when told "x from 0 to 960 and y from 0 to 540, not normalized" |
+| Click coordinates (first click) | Logical points, as declared | **Thousandths of the screen** in 26/30 runs, even when told "x from 0 to 960 and y from 0 to 540, not normalized" |
 
 ## Results
 
-From the end of the final command's speech. `tool call*` and `first token*` count every complete call, right target or not. `effect` counts correct dispatched clicks only. Frame age runs from sending the newest frame the model had when its reply started to the validated call. Setup runs from the connection attempt to `session.updated`.
+From the end of the final command's speech. `tool call*` and `first token*` count every complete call, right target or not. `Correct` and `effect` use the old first-click rule (see the review correction above), so they are upper bounds. Exactly-one-left-single-click correctness is unavailable until rerun. Setup runs from the connection attempt to `session.updated`.
+
+Frame age is **unavailable until rerun**: the traces do not show which frame the model used. `realtime summarize` still prints `frame_age_lb`, a lower bound from sending the newest frame before `response.created` to the validated call. That bound is skewed by when each provider sends `response.created`, so it does not compare providers.
+
+Correction rows: `Correct` and `Effect` are unavailable until rerun, because the correction's onset was provider-dependent. Their latencies are reproduced as recorded, but they are not a provider comparison. The correction started when each provider's first reply began. The traces do not record that time; the click runs put it near 0.7 s after speech end for gpt (its recognition time) and 1.7–1.9 s for Gemini.
 
 ### 1 frame per second (N = 10 per row)
 
-| Model, condition | Correct | Recognition | First token* | Tool call* | Effect (n) | Frame age | Setup |
-|---|---|---|---|---|---|---|---|
-| gpt, click | 9/10 | 715 / 775 | 1429 / 2520 | 2333 / 2900 | 2331 / 2900 (9) | 2429 / 2801 | 3985 / 6553 |
-| gpt, correction | 9/10 | 727 / 1445 | 2064 / 2681 | 2622 / 3136 | 2538 / 3136 (9) | 2102 / 3035 | 3722 / 4303 |
-| gemini, click | 2/10 (+8 thousandths) | 1878 / 6964 | 1879 / 6964 | 1879 / 6964 | 4511 / 6964 (2) | 218 / 916 | 2902 / 4761 |
-| gemini, correction | 0/10 (+10 thousandths) | 1655 / 2388 | 1655 / 2391 | 1655 / 2391 | n = 0 | 609 / 1000 | 3063 / 4016 |
+| Model, condition | Correct (old rule, at most) | Recognition | First token* | Tool call* | Effect (n) | Setup |
+|---|---|---|---|---|---|---|
+| gpt, click | 9/10 | 715 / 775 | 1429 / 2520 | 2333 / 2900 | 2331 / 2900 (9) | 3985 / 6553 |
+| gpt, correction | unavailable | 727 / 1445 | 2064 / 2681 | 2622 / 3136 | unavailable | 3722 / 4303 |
+| gemini, click | 2/10 (+8 thousandths) | 1878 / 6964 | 1879 / 6964 | 1879 / 6964 | 4511 / 6964 (2) | 2902 / 4761 |
+| gemini, correction | unavailable | 1655 / 2388 | 1655 / 2391 | 1655 / 2391 | unavailable | 3063 / 4016 |
 
 Median / p95 in ms.
 
 ### 3 frames per second (N = 5 per row)
 
-| Model, condition | Correct | Recognition | First token* | Tool call* | Effect (n) | Frame age | Setup |
-|---|---|---|---|---|---|---|---|
-| gpt, click | 4/5 | 722 / 795 | 1627 / 2204 | 2396 / 2923 | 2364 / 2923 (4) | 1891 / 2377 | 3782 / 4716 |
-| gpt, correction | 5/5 | 722 / 756 | 2389 / 3511 | 2692 / 3701 | 2692 / 3701 (5) | 2223 / 3051 | 3629 / 4235 |
-| gemini, click | 1/5 (+4 thousandths) | 1889 / 4819 | 1889 / 4819 | 1889 / 4819 | 2085 (1) | 116 / 285 | 3058 / 3846 |
-| gemini, correction | 1/5 (+4 thousandths) | 1850 / 2642 | 1850 / 2642 | 1850 / 2642 | 2642 (1) | 206 / 326 | 2706 / 4752 |
+| Model, condition | Correct (old rule, at most) | Recognition | First token* | Tool call* | Effect (n) | Setup |
+|---|---|---|---|---|---|---|
+| gpt, click | 4/5 | 722 / 795 | 1627 / 2204 | 2396 / 2923 | 2364 / 2923 (4) | 3782 / 4716 |
+| gpt, correction | unavailable | 722 / 756 | 2389 / 3511 | 2692 / 3701 | unavailable | 3629 / 4235 |
+| gemini, click | 1/5 (+4 thousandths) | 1889 / 4819 | 1889 / 4819 | 1889 / 4819 | 2085 (1) | 3058 / 3846 |
+| gemini, correction | unavailable | 1850 / 2642 | 1850 / 2642 | 1850 / 2642 | unavailable | 2706 / 4752 |
 
 ### Cost
 
-The cost source is OpenRouter's reported session cost for all 60 sessions. For gpt it matches the per-response token usage priced at the model page rates, to within 1 micro-USD of rounding. Money is kept as integer micro-USD in the traces. Per hour is cost divided by the summed session wall time, so it reflects these short, mostly idle sessions with frames streaming. It does not estimate a continuously talking user.
+The cost source is OpenRouter's reported session cost for all 60 sessions, so no traced run has an unknown cost. The current harness keeps a trial whose connection fails, marks its cost unknown rather than $0, and stops further paid trials once the spend can no longer be established. For gpt it matches the per-response token usage priced at the model page rates, to within 1 micro-USD of rounding. Money is kept as integer micro-USD in the traces. Per hour is cost divided by the summed session wall time, so it reflects these short, mostly idle sessions with frames streaming. It does not estimate a continuously talking user.
 
 | Model, condition | Sessions | Total | Per session | Per hour | Audio out |
 |---|---|---|---|---|---|
@@ -85,8 +95,8 @@ At 1 fps, gpt input was 58,290 text, 22,933 image and 613 audio tokens over 30 r
 
 ## Findings
 
-- **gpt-realtime-2.1** follows the declared coordinates and cancels a reply on barge-in. Its median complete call arrives 2.3–2.7 s after speech ends. About 0.7 s of that is server VAD (500 ms of silence), and about 1.5 s is generation through OpenRouter. Going from 1 fps to 3 fps cut median click frame age by about 0.5 s; correction frame age did not improve (2.10 → 2.22 s). Per-session cost rose 15–26%.
-- **gemini-3.8-live via OpenRouter** returns end-of-speech, transcript, reply and the whole tool call within the same millisecond. So recognition, first token and tool call cannot be separated: about 1.65–1.9 s after speech ends, with outliers up to 7 s. It cannot cancel a reply and never sends `speech_started`. In every correction run, the first command's call was complete before the correction began, and a live system would have executed it. Its clicks were on target in every run once read as thousandths (26) or points (4). An adapter would need to rescale its coordinates.
+- **gpt-realtime-2.1** follows the declared coordinates and cancelled its first reply when the correction's speech started. Its median complete call arrives 2.3–2.7 s after speech ends. About 0.7 s of that is server VAD (500 ms of silence), and about 1.5 s is generation through OpenRouter. Going from 1 fps to 3 fps raised per-session cost 15–26%. The frame-age effect is unavailable until rerun.
+- **gemini-3.8-live via OpenRouter** returns end-of-speech, transcript, reply and the whole tool call within the same millisecond. So recognition, first token and tool call cannot be separated: about 1.65–1.9 s after speech ends, with outliers up to 7 s. It never sent `speech_started`. Whether it can cancel a reply is untested: in every correction run its first call was complete before any correction audio was sent, so the test gave it no chance. A rerun with the fixed 1000 ms correction delay will show whether a correction that arrives mid-reply is cancelled. Its first click was on target in every run once read as thousandths (26) or points (4). Button, click count and extra steps were not recorded. An adapter would need to rescale its coordinates.
 - **Setup is slow on both**: 2.4–6.6 s from connect to a configured session. Nearly all of it comes before `session.created`; applying the config takes 0.2–0.5 s. A reconnect costs this every time, since neither path resumes.
 
 ## Failures seen
@@ -99,4 +109,4 @@ At 1 fps, gpt input was 58,290 text, 22,933 image and 613 audio tokens over 30 r
 
 ## Raw traces
 
-`crates/fd-daemon/fixtures/live/*.jsonl` hold the `BenchEvent` traces for the four model × frame-rate runs. They have no audio, pixels, transcripts, tool arguments or credentials. `crates/fd-daemon/fixtures/realtime/gemini_click_session.tsv` is one recorded Gemini session used by the offline tests. Its final cost line was rebuilt from the trace, because raw logging did not yet cover events read after close.
+`crates/fd-daemon/fixtures/live/*.jsonl` hold the `BenchEvent` traces for the four model × frame-rate runs. They have no audio, pixels, transcripts, tool arguments or credentials. Each `run_id` is prefixed with its file's frame label (`frame1000-` or `frame333-`), so the 1 fps and 3 fps traces summarize together without merging trials. No other value changed. `crates/fd-daemon/fixtures/realtime/gemini_click_session.tsv` is one recorded Gemini session used by the offline tests. Its final cost line was rebuilt from the trace, because raw logging did not yet cover events read after close.
