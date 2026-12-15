@@ -1,60 +1,98 @@
-# M0 provider recommendation (provisional)
+# M0 provider test order (provisional)
 
-**Recommendation: Claude Haiku 5.5 for vision and tool calls, behind a separate speech-to-text step (Adapter B).** Keep Claude Sonnet 5.5 as the fallback for harder screens.
+**Test Claude Haiku 5.5 behind a separate speech-to-text step (Adapter B) first in CHA-10. Provider selection stays open.** The CHA-6 and CHA-7 spikes are enough to order the CHA-10 trials, not to pick a provider. CHA-7's own results say not to select from its figures.
 
-This is input for the CHA-10 go/no-go, not the decision itself. It combines two live spikes: CHA-6 (PR #7, `docs/m0/CHA-6-results.md`) and CHA-7 (PR #5, `docs/m0/CHA-7-results.md`). Those used synthetic voices, synthetic screens and a mock driver. CHA-10 still needs real speech on the Mac test window from CHA-3.
+Sources: CHA-6 (PR #7, `docs/m0/CHA-6-results.md`) and CHA-7 (PR #5, `docs/m0/CHA-7-results.md`). Both used synthetic voices, synthetic screens and a mock driver. The two spikes used different screens, and only the realtime runs heard speech.
 
-## Options compared
+## Test order for CHA-10
 
-| Option | Correct clicks | Speech end → validated action | Cost | Verdict |
-|---|---|---|---|---|
-| **Claude Haiku 5.5** + speech-to-text | **48/48; 18/18 on the strict re-check** | ~1.8–2.1 s, estimated | ~$0.0017 per command | **Recommended** |
-| Claude Sonnet 5.5 + speech-to-text | 30/30 (old rule) | ~2.1–2.4 s, estimated | ~$0.030 per command | Fallback for harder screens |
-| GPT Realtime 2.1 (OpenRouter) | 9/10 (holds under the strict rule) | 2.3 s median, measured | $12–22 per session hour | Runner-up |
-| Nemotron 3.5 Super VL + speech-to-text (OpenRouter, Together) | 45/48 (old rule) | ~1.4–1.7 s, estimated | ~$0.0019 per command | Fastest, misses too often |
-| Gemini 3.8 Live (OpenRouter) | 2/10 as sent; 10/10 read as thousandths | 1.9 s median, measured | $6–10 per session hour | Not usable through OpenRouter |
+1. **Claude Haiku 5.5 + speech-to-text.** Most accurate in the vision-only runs, and the cheapest per response.
+2. **GPT Realtime 2.1** through OpenRouter. It heard speech and was 9 of 10 correct on its screen. It costs about 10× more per response, but it is the only option measured end to end from audio.
+3. **Claude Sonnet 5.5 + speech-to-text.** Fallback if Haiku misses on harder screens.
+4. **Nemotron 3.5 Super VL + speech-to-text,** only if clicks snap to accessibility elements. It is fastest in the vision-only runs, but missed 3 of 48 under the old rule.
+5. **Gemini 3.8 Live** through OpenRouter, only after its coordinate units and interruption path are settled.
+
+## What CHA-10 must measure for every option it tests
+
+- **Matched spoken trials.** The same recorded speech on the same Mac test window, across all three tasks: target grounding, the state-dependent 2048 loop, and final-step approval.
+- **Correction and no-action cases.** These include a mid-action correction for Adapter B, which hasn't been tested yet.
+- **Latency.** Measured from audio to action for the first action and for later steps, not summed from separate stages.
+- **Accuracy under the strict rule.** Exactly one tool call holding one left single-click on target, from a complete response.
+- **Safety gates.** The protected-content gate and the prohibited-input gate.
+- **Long-session cost.** Including idle streaming and context growth for the realtime options.
+
+## What would change the order
+
+- Haiku's strict accuracy on spoken trials falls below GPT Realtime's.
+- Adapter B's measured audio-to-action latency is materially worse than GPT Realtime's on the same window.
+- Adapter B fails the mid-action correction trial, or GPT Realtime fails strict accuracy on spoken trials.
+- Echo cancellation can't stop speaker playback from triggering the speech-to-text step.
+- A long-session measurement shows GPT Realtime's cost per response far below these short-session figures.
+- Gemini's coordinate units become consistent and its interruption path is verified, or Nemotron reaches parity with click snapping.
+
+## Evidence so far
+
+### Accuracy
+
+| Option | What was measured | Result |
+|---|---|---|
+| Claude Haiku 5.5 | Vision only, with the reference transcript, on the CHA-7 screens. Half the steps are the same later "Click Close" step. | 48/48 under the old position-only rule. 18/18 on a separate strict re-check with the fixed runner. |
+| Claude Sonnet 5.5 | Vision only, as above | 30/30 under the old rule |
+| Nemotron 3.5 Super VL | Vision only, as above. It always answers in a 0–1000 grid, so every click is converted. | 45/48 converted, under the old rule |
+| GPT Realtime 2.1 | Heard synthetic speech on the CHA-6 screen. Clicks are in logical points, with no conversion. | 9/10 under the old rule. Strict accuracy isn't established by the committed traces. |
+| Gemini 3.8 Live | Heard synthetic speech on the CHA-6 screen. Units are mixed: at 1 fps, 8 clicks came normalized (0–1000) and 2 in logical points; across both frame rates, 26 of 30 were normalized. | 2/10 as sent and 10/10 converted at 1 fps, under the old rule |
+
+### Latency
+
+Each option has one figure from speech end to a validated action. The kind of figure differs, so they aren't directly comparable.
+
+| Option | Figure | Kind |
+|---|---|---|
+| GPT Realtime 2.1 | 2.3 s median | **Measured** from speech end to complete tool call, on the click task at 1 fps. Includes the server's 500 ms end-of-speech wait. |
+| Gemini 3.8 Live | 1.9 s median | **Measured**, as above |
+| Claude Haiku 5.5 + speech-to-text | ~1.8–2.1 s | **Estimated** by summing separate stages, below |
+| Claude Sonnet 5.5 + speech-to-text | ~2.1–2.4 s | **Estimated** |
+| Nemotron + speech-to-text | ~1.4–1.7 s | **Estimated** |
+
+The estimates add three medians measured separately:
+1. An assumed 0.5 s end-of-speech wait.
+2. Batch speech-to-text on the command cases: 339–408 ms for Deepgram Nova-3 or 610–659 ms for Whisper large-v3-turbo on Groq.
+3. Vision to validated call for the first action, paired cases: Haiku 970 ms, Sonnet 1,230 ms, Nemotron 572 ms.
+
+### Cost on the same workload
+
+The workload is one response per command at 60 commands an hour, with click tasks only for the realtime options.
+- **Adapter B:** cost per command adds the cold vision request to one transcription.
+- **Realtime options:** cost per response is OpenRouter's reported cost for a click session, which includes setup and frames streamed during that session.
+
+| Option | Cost per response | At 60 commands an hour |
+|---|---|---|
+| Claude Haiku 5.5 + speech-to-text | ~$0.0017 | ~$0.10 |
+| Nemotron + speech-to-text | ~$0.0019 | ~$0.11 |
+| Gemini 3.8 Live | $0.0063–0.0073 | $0.38–0.44 |
+| GPT Realtime 2.1 | $0.0172–0.0197 | $1.03–1.18 |
+| Claude Sonnet 5.5 + speech-to-text | ~$0.030 | ~$1.81 |
+
+The realtime sessions were about 3.7 s long, so these figures leave out idle streaming and context growth between commands. A long-session measurement is still needed.
 
 ```mermaid
 xychart-beta
-    title "Speech end to validated action, ms (median; Adapter B rows estimated, upper end)"
-    x-axis ["Nemotron + STT", "Haiku + STT", "Gemini Live", "Sonnet + STT", "GPT Realtime"]
-    y-axis "ms" 0 --> 2600
-    bar [1730, 2130, 1879, 2390, 2333]
+    title "Cost at 60 commands an hour, USD (upper end of each range)"
+    x-axis ["Haiku + STT", "Nemotron + STT", "Gemini Live", "GPT Realtime", "Sonnet + STT"]
+    y-axis "USD per hour" 0 --> 2
+    bar [0.10, 0.11, 0.44, 1.18, 1.81]
 ```
 
-### How the numbers were built
+### Interruption and correction
 
-- **Realtime rows (CHA-6)** are measured from the end of speech to the complete tool call: the median for the click task at 1 frame per second, N = 10. They already include the server's 500 ms end-of-speech silence wait.
-- **Adapter B rows (CHA-7)** add three medians measured separately:
-  - A 0.5 s end-of-speech wait. This is assumed, to match the realtime runs; CHA-7 didn't measure it.
-  - Batch speech-to-text on the command cases: Deepgram Nova-3 at 339–408 ms or Whisper large-v3-turbo on Groq at 610–659 ms.
-  - Vision to validated call for the first action after speech ends, paired cases: Haiku 970 ms, Sonnet 1,230 ms, Nemotron 572 ms.
-- **Correct clicks** count every first-action and later step: 8 trials × 3 conditions × 2 steps for Haiku and Nemotron, and 5 × 3 × 2 for Sonnet. Realtime rows count the 10 click runs.
-- **The strict rule** came out of review: it requires exactly one tool call holding one left single-click on target, and a complete response. The original runs checked only click position.
-  - Haiku was re-run under it with the fixed runner: 18 of 18 passed, for $0.015.
-  - GPT Realtime and Gemini were re-checked for free from their raw logs. Every GPT call was a single left single-click.
-  - Sonnet and Nemotron counts are still under the old rule.
-- **Costs per command** add the cold vision request ($0.0015 Haiku, $0.0302 Sonnet, $0.0017 Nemotron) and one transcription ($0.0001–0.0002). Realtime costs are OpenRouter's reported session cost divided by session time. Sessions are short and mostly idle while frames stream.
+- **Measured:** in the original correction runs, GPT Realtime cancelled its in-flight reply in 15 of 15. The correction test itself was provider-dependent and has been withdrawn, so correction accuracy for both realtime options is unavailable until rerun.
+- **Documented, not measured:** OpenRouter's model page says Gemini 3.8 Live can't cancel a reply, and it never sent `speech_started`. A client can still stop locally with its own voice-activity detection, so this alone doesn't rule out local interruption.
+- **Proposed, not measured:** Adapter B would interrupt through local voice-activity detection (CHA-15) setting the executor's cancel flag. No Adapter B correction trial has run.
 
-## Why Haiku
+## Other open risks
 
-- **Accuracy first.** It hit every target. A tool that clicks on someone's computer can't trade misses for a few hundred milliseconds.
-- **Latency is competitive.** The estimated 1.8–2.1 s matches or beats GPT Realtime's measured 2.3 s, which also pays for the OpenRouter hop.
-- **Cost scales per command, not per open session.** At 60 commands an hour, Haiku costs about $0.10 an hour, against $12–22 an hour for a GPT Realtime session and $6–10 for Gemini Live.
-- **Speech-onset prefill doesn't help yet.** Warming the cache hit every time, but in the paired cases time to first token moved within noise (639 vs 680 ms for Haiku), and it cost 16% more per command (CHA-7). Leave it off.
-
-## Why not the others
-
-- **Gemini 3.8 Live through OpenRouter.** OpenRouter's model page says it can't cancel a reply, and it never sends `speech_started`, so the client can't interrupt it. It answers in a 0–1000 coordinate grid whatever the prompt says: only 2 of 10 clicks were right as sent. Context compression and session resumption aren't exposed through OpenRouter. The original correction test was provider-dependent and has been withdrawn, so how it handles corrections is untested.
-- **Nemotron 3.5 Super VL.** It's about 1.7× faster than Haiku to a validated call, but it missed 3 of 48 targets under the old rule: two multi-step bursts and one click just outside a button. Its accuracy under the strict rule hasn't been re-run. It costs about 13% more per command than Haiku, needs its 0–1000 coordinates rescaled, and reported no cache hits. Revisit it if clicks snap to accessibility elements.
-- **GPT Realtime 2.1.** It follows the declared coordinates and cancels its reply on barge-in. But it's slower and far more expensive per hour. Its correction accuracy is unavailable until rerun, after the correction test was made provider-neutral. Adapter B can get the same stop behavior from local voice-activity detection (CHA-15).
-
-## Risks to resolve before CHA-10
-
-- **Speaker playback.** Both speech-to-text options transcribed speaker playback as a command in 5 of 5 runs. Echo cancellation or speaker separation is required whatever the model.
-- **Recognition trade-off.** Deepgram was faster but merged background chatter into the command. Whisper ignored the chatter but misspelled a name ("Raman" as "Rahman"). Streaming recognition wasn't available through OpenRouter, and local recognition wasn't tested.
-- **Small and synthetic samples.** N is 2–10 per condition, voices come from macOS `say`, and the screens are synthetic. Treat p95 values as exploratory.
-- **Figures still unavailable until rerun:** frame age, correction accuracy for both realtime models, and Sonnet's and Nemotron's accuracy under the strict rule. None of these can overturn Haiku's lead on accuracy and cost.
-- **Not one end-to-end run.** The Adapter B rows add up separately measured stages. CHA-10 should time the whole pipeline in one run.
+- **Speaker playback.** Both speech-to-text options transcribed speaker playback as a command in 5 of 5 runs. Echo cancellation or speaker separation is required whatever the provider.
+- **Recognition trade-off.** Deepgram was faster but merged background chatter into the command. Whisper ignored the chatter but misspelled a name. Streaming recognition wasn't available through OpenRouter, and local recognition wasn't tested.
 - **Uneven network paths.** Claude was called directly. Every other model went through OpenRouter, which adds a hop.
-- **Mock effects.** Effects came from `MockOsDriver`, so the real on-screen effect time is still unmeasured.
+- **Mock effects.** Effects came from `MockOsDriver`, so real on-screen effect time is unmeasured.
+- **Still unavailable until rerun:** frame age, correction accuracy for both realtime options, and the strict-rule accuracy of Sonnet, Nemotron and GPT Realtime in the committed traces.
