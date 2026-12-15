@@ -14,24 +14,22 @@ use fd_protocol::safety::{
 };
 use std::collections::VecDeque;
 
-/// Tracks physical human mouse takeover while filtering synthetic events.
+/// Requests cancellation until explicit reset. No live host consumes this ledger yet.
 ///
-/// Primary identification uses explicit per-process event tagging (`is_tagged_synthetic`,
-/// e.g. `CGEventField.eventSourceUserData` on macOS, pending live tap propagation check).
-/// Human takeover distance resets after `INACTIVITY_RESET_SEC` (`250 ms`) and at burst boundaries
-/// so isolated micro-movements separated in time never accumulate into a false abort.
-///
-/// Absolute positions cannot tell us whether a posted warp has landed. For the first
-/// physical sample after synthetic motion, count the shorter distance from the prior
-/// physical point or the latest synthetic point. This can undercount real motion.
-/// Untagged motion within 4 pt and 60 ms of a post is indistinguishable from an echo.
-/// Missing or reordered events can also make the inferred origin wrong. The host
-/// must latch a reported takeover and cancel dispatch, even if later samples go quiet.
+/// Only independently trusted physical deltas reliably measure motion across cursor
+/// warps. Absolute positions are a fallback estimate. A tag is a suppression hint,
+/// never proof of origin, and an absent tag does not establish physical input.
+/// Motion within 4 pt and 60 ms of a post can disappear entirely. After a warp
+/// the shorter distance from the prior sample or synthetic position can undercount.
+/// Delayed untagged echoes outside the filter can cause false aborts.
 pub struct SyntheticInputLedger {
     entries: VecDeque<(f64, LogicalPoint)>,
-    last_physical_sample: Option<(f64, LogicalPoint)>,
+    last_unfiltered_sample: Option<(f64, LogicalPoint)>,
     pending_synthetic_origin: Option<LogicalPoint>,
-    cumulative_human_delta_pt: f64,
+    estimated_distance_pt: f64,
+    last_trusted_sec: Option<f64>,
+    trusted_distance_pt: f64,
+    takeover_requested: bool,
 }
 
 impl Default for SyntheticInputLedger {
@@ -51,13 +49,57 @@ impl SyntheticInputLedger {
     pub fn new() -> Self {
         Self {
             entries: VecDeque::with_capacity(Self::MAX_ENTRIES),
-            last_physical_sample: None,
+            last_unfiltered_sample: None,
             pending_synthetic_origin: None,
-            cumulative_human_delta_pt: 0.0,
+            estimated_distance_pt: 0.0,
+            last_trusted_sec: None,
+            trusted_distance_pt: 0.0,
+            takeover_requested: false,
         }
     }
 
+    /// Check before dispatch, including after recording a malformed post.
+    pub fn takeover_requested(&self) -> bool {
+        self.takeover_requested
+    }
+
+    /// Supply each device displacement once, in logical points, in uptime order.
+    /// The caller must independently establish physical origin and exclude warps.
+    /// Never derive this stream from tags or differences between cursor positions.
+    /// The first displacement counts, including after a gap in physical activity.
+    #[must_use]
+    pub fn observe_trusted_physical_delta(
+        &mut self,
+        uptime_sec: f64,
+        dx_pt: f64,
+        dy_pt: f64,
+    ) -> bool {
+        if !uptime_sec.is_finite() || !dx_pt.is_finite() || !dy_pt.is_finite() {
+            self.takeover_requested = true;
+        }
+        if self.takeover_requested {
+            return true;
+        }
+        if let Some(prev) = self.last_trusted_sec {
+            if uptime_sec < prev {
+                self.takeover_requested = true;
+                return true;
+            }
+            if uptime_sec - prev > Self::INACTIVITY_RESET_SEC {
+                self.trusted_distance_pt = 0.0;
+            }
+        }
+        self.last_trusted_sec = Some(uptime_sec);
+        self.trusted_distance_pt += dx_pt.hypot(dy_pt);
+        self.takeover_requested = self.trusted_distance_pt > Self::HUMAN_TAKEOVER_DELTA_PT;
+        self.takeover_requested
+    }
+
     pub fn record_synthetic(&mut self, uptime_sec: f64, point: LogicalPoint) {
+        if !uptime_sec.is_finite() || !point.is_finite() {
+            self.takeover_requested = true;
+            return;
+        }
         self.evict_old(uptime_sec);
         if self.entries.len() >= Self::MAX_ENTRIES {
             self.entries.pop_front();
@@ -67,13 +109,20 @@ impl SyntheticInputLedger {
     }
 
     /// Observes an incoming event-tap mouse movement.
-    /// Tagged events and likely echoes can move the cursor but never extend physical activity.
+    /// Tagged events and likely echoes do not advance either distance estimate.
+    #[must_use]
     pub fn observe_monitor_event(
         &mut self,
         uptime_sec: f64,
         point: LogicalPoint,
         is_tagged_synthetic: bool,
     ) -> bool {
+        if !uptime_sec.is_finite() || !point.is_finite() {
+            self.takeover_requested = true;
+        }
+        if self.takeover_requested {
+            return true;
+        }
         self.evict_old(uptime_sec);
         if is_tagged_synthetic
             || self.entries.iter().any(|(ts, syn_pt)| {
@@ -86,28 +135,33 @@ impl SyntheticInputLedger {
         }
 
         let synthetic_origin = self.pending_synthetic_origin.take();
-        if let Some((prev_ts, prev_pt)) = self.last_physical_sample {
+        if let Some((prev_ts, prev_pt)) = self.last_unfiltered_sample {
             if uptime_sec - prev_ts > Self::INACTIVITY_RESET_SEC {
-                self.cumulative_human_delta_pt = 0.0;
+                self.estimated_distance_pt = 0.0;
             } else {
                 let mut delta = prev_pt.distance_to(point);
                 if let Some(origin) = synthetic_origin {
                     delta = delta.min(origin.distance_to(point));
                 }
-                self.cumulative_human_delta_pt += delta;
+                self.estimated_distance_pt += delta;
             }
         } else {
-            self.cumulative_human_delta_pt = 0.0;
+            self.estimated_distance_pt = 0.0;
         }
 
-        self.last_physical_sample = Some((uptime_sec, point));
-        self.cumulative_human_delta_pt > Self::HUMAN_TAKEOVER_DELTA_PT
+        self.last_unfiltered_sample = Some((uptime_sec, point));
+        self.takeover_requested = self.estimated_distance_pt > Self::HUMAN_TAKEOVER_DELTA_PT;
+        self.takeover_requested
     }
 
+    /// Begin a new burst, retaining recent posts for late echo filtering.
     pub fn reset_takeover(&mut self) {
-        self.last_physical_sample = None;
+        self.takeover_requested = false;
+        self.last_trusted_sec = None;
+        self.trusted_distance_pt = 0.0;
+        self.last_unfiltered_sample = None;
         self.pending_synthetic_origin = None;
-        self.cumulative_human_delta_pt = 0.0;
+        self.estimated_distance_pt = 0.0;
     }
 
     fn evict_old(&mut self, now_sec: f64) {
@@ -448,6 +502,106 @@ fn green(reason: &str) -> SafetyVerdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Warps replace the cursor. Delayed callbacks report historical coordinates
+    // without moving it again. The device contributes 2 pt per 4 ms throughout.
+    fn replay_warps(
+        period_ms: u32,
+        moving: bool,
+        delay_ms: u32,
+        tagged: bool,
+        trusted: bool,
+    ) -> Option<u32> {
+        let mut ledger = SyntheticInputLedger::new();
+        let target = |ms| LogicalPoint::new(500.0 + if moving { f64::from(ms) } else { 0.0 }, 0.0);
+        let mut cursor = target(0);
+        // Start posts before the device moves so even 81 ms echoes arrive
+        // during the first 40 ms of physical motion.
+        const START_MS: u32 = 120;
+        for ms in 0..=START_MS + 800 {
+            let t = f64::from(ms) / 1000.0;
+            if ms > START_MS && ms.is_multiple_of(4) {
+                cursor.x += 2.0;
+                let stop = if trusted {
+                    ledger.observe_trusted_physical_delta(t, 2.0, 0.0)
+                } else {
+                    ledger.observe_monitor_event(t, cursor, false)
+                };
+                if stop {
+                    return Some(ms - START_MS);
+                }
+            }
+            if ms.is_multiple_of(period_ms) {
+                cursor = target(ms);
+                ledger.record_synthetic(t, cursor);
+            }
+            if ms >= delay_ms && (ms - delay_ms).is_multiple_of(period_ms) {
+                assert!(!ledger.observe_monitor_event(t, target(ms - delay_ms), tagged));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn takeover_during_cursor_warps() {
+        // Repeated absolute offsets alone cannot establish physical origin.
+        assert_eq!(replay_warps(12, false, 0, true, false), None);
+        for period in [12, 8, 4] {
+            for moving in [false, true] {
+                for (delay, tagged) in [(0, true), (17, true), (17, false), (81, true)] {
+                    assert_eq!(
+                        replay_warps(period, moving, delay, tagged, true),
+                        Some(40),
+                        "period={period} moving={moving} delay={delay} tagged={tagged}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn trusted_distance_is_independent_and_takeover_latches_until_reset() {
+        let mut ledger = SyntheticInputLedger::new();
+        let p = LogicalPoint::new(500.0, 0.0);
+        assert!(!ledger.observe_trusted_physical_delta(0.0, 18.0, 0.0));
+        assert!(!ledger.observe_monitor_event(0.2, p, false));
+        assert!(!ledger.observe_trusted_physical_delta(0.3, 0.0, -18.0));
+        ledger.record_synthetic(0.31, p);
+        assert!(!ledger.observe_monitor_event(0.32, p, true));
+        assert!(ledger.observe_trusted_physical_delta(0.33, 0.0, 1.0));
+        ledger.record_synthetic(1.0, p);
+        assert!(ledger.observe_monitor_event(1.0, p, true));
+        assert!(ledger.observe_trusted_physical_delta(2.0, 0.0, 0.0));
+        assert!(ledger.takeover_requested());
+        ledger.reset_takeover();
+        assert!(!ledger.takeover_requested());
+        assert!(!ledger.observe_trusted_physical_delta(2.01, 0.0, 1.0));
+        assert!(ledger.observe_trusted_physical_delta(3.0, 12.0, 16.0));
+    }
+
+    #[test]
+    fn trusted_time_regression_stops_dispatch() {
+        let mut ledger = SyntheticInputLedger::new();
+        assert!(!ledger.observe_trusted_physical_delta(1.0, 1.0, 0.0));
+        assert!(ledger.observe_trusted_physical_delta(0.9, 1.0, 0.0));
+        assert!(ledger.takeover_requested());
+    }
+
+    #[test]
+    fn nonfinite_input_requests_takeover_even_for_echoes() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for (t, x, y) in [(bad, 0.0, 0.0), (0.0, bad, 0.0), (0.0, 0.0, bad)] {
+                let mut ledger = SyntheticInputLedger::new();
+                assert!(ledger.observe_trusted_physical_delta(t, x, y));
+                assert!(ledger.observe_trusted_physical_delta(1.0, 0.0, 0.0));
+                ledger.reset_takeover();
+                assert!(ledger.observe_monitor_event(t, LogicalPoint::new(x, y), true));
+                ledger.reset_takeover();
+                ledger.record_synthetic(t, LogicalPoint::new(x, y));
+                assert!(ledger.takeover_requested());
+            }
+        }
+    }
 
     #[test]
     fn takeover_at_500_pt_per_second_survives_interleaved_posts() {
