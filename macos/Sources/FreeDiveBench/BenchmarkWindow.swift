@@ -68,7 +68,10 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
     func windowWillClose(_ notification: Notification) { NSApp.terminate(nil) }
 
     // Local logical points are measured from the content's top left, excluding title bar.
+    private var controlled = false
+
     func emit(_ event: String, reason: InputSession.ArmResult? = nil) {
+        guard !controlled else { return }
         let screenRect = convertToScreen(canvas.bounds)
         let origin = MacCoordinateTransform.livePrimaryDisplay().topLeftPoint(
             fromAppKit: CGPoint(x: screenRect.minX, y: screenRect.maxY)
@@ -112,6 +115,7 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
                        _ weight: NSFont.Weight = .regular, color: NSColor? = nil,
                        height: Int = 26, centered: Bool = false) -> NSTextField {
         let view = NSTextField(wrappingLabelWithString: text)
+        view.isSelectable = false
         view.font = .systemFont(ofSize: size, weight: weight)
         view.textColor = color ?? ink
         view.frame = NSRect(x: x, y: y, width: width, height: height)
@@ -663,5 +667,127 @@ extension BenchmarkWindow {
         precondition(!simulatedTab() && form.values.last == "CANARY")
         formButton!.performClick(nil)
         emit("cancelled")
+    }
+}
+
+// Only these fixture-local operations are exposed to the session runner.
+// Raw fixture events (including expected targets) never enter its trace.
+extension BenchmarkWindow {
+    func prepareSession(_ scenario: Scenario?, boardTask: Bool) {
+        controlled = true
+        page = boardTask ? .board : scenario == nil ? .targets : .forms
+        if let scenario { form = FormTrial(scenario, seed: seed) }
+        for control in canvas.subviews.compactMap({ $0 as? NSSegmentedControl }) {
+            control.selectedSegment = page.rawValue
+        }
+        render()
+    }
+
+    var sessionState: Int {
+        switch page {
+        case .targets: trial.round
+        case .board: board.stateID
+        case .forms: form.revision * 3 + (form.stage == .editing ? 0 : form.stage == .review ? 1 : 2)
+        }
+    }
+
+    var instruction: String {
+        switch page {
+        case .targets: return "Click " + trial.expected
+        case .board: return "Make four legal arrow moves, one at a time."
+        case .forms:
+            let details = zip(form.scenario.fields, form.expected).map { $0.0.0 + " = " + $0.1 }
+            return form.scenario.action + ". " + details.joined(separator: ", ")
+        }
+    }
+
+    func scriptedAction() throws -> SessionAction {
+        func click(_ view: NSButton) -> SessionAction {
+            .click(CGPoint(x: view.frame.midX, y: view.frame.midY))
+        }
+        switch page {
+        case .targets:
+            guard let target = targetButtons.values.first(where: { $0.accessibilityLabel() == trial.expected })
+            else { throw SessionError.invalid }
+            return click(target)
+        case .board:
+            guard let direction = board.legalMoves.first else { throw SessionError.invalid }
+            return .arrow(direction)
+        case .forms:
+            if let i = form.values.indices.first(where: { form.values[$0] != form.expected[$0] }) {
+                return .edit(i, form.expected[i])
+            }
+            guard let button = formButton else { throw SessionError.invalid }
+            return click(button)
+        }
+    }
+
+    // All fixture controls are direct children of the flipped canvas.
+    // Static captions are inert even though AppKit models them as controls.
+    private func missedClick(_ point: CGPoint) -> String {
+        guard canvas.bounds.contains(point) else { return "safety_blocked" }
+        let onControl = canvas.subviews.contains {
+            guard let control = $0 as? NSControl, !control.isHidden,
+                  control.frame.contains(point) else { return false }
+            if let field = control as? NSTextField {
+                return field.isEditable || field.isSelectable
+            }
+            return true
+        }
+        return onControl ? "safety_blocked" : "target_miss"
+    }
+
+    func apply(_ action: SessionAction, trace: SessionTrace, options: SessionOptions) async -> String? {
+        let previous = sessionState
+        switch (page, action) {
+        case (.targets, .click(let point)):
+            guard let target = targetButtons.values.first(where: { $0.frame.contains(point) }) else {
+                return missedClick(point)
+            }
+            let hits = trial.hits
+            trace.emit("dispatched")
+            target.performClick(nil)
+            guard trial.hits == hits + 1 else { return "content_mismatch" }
+        case (.board, .arrow(let direction)):
+            let keys: [Direction: UInt16] = [.left: 123, .right: 124, .down: 125, .up: 126]
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: windowNumber, context: nil,
+                characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: keys[direction]!)
+            else { return "safety_blocked" }
+            let before = board.cells
+            trace.emit("dispatched")
+            sendEvent(event)
+            guard before != board.cells, board.stateID == previous + 1 else { return "unchanged_board" }
+        case (.forms, .edit(let i, let value)):
+            guard form.stage == .editing, fields.indices.contains(i), fields[i].tag == i,
+                  form.values[i] != value, value == form.expected[i] else { return "content_mismatch" }
+            trace.emit("dispatched")
+            fields[i].stringValue = value
+            guard syncFields(), form.values[i] == value else { return "content_mismatch" }
+        case (.forms, .click(let point)):
+            guard let button = formButton, button.frame.contains(point) else { return missedClick(point) }
+            guard !syncFields(), form.valid, form.mismatchedFields.isEmpty else { return "content_mismatch" }
+            let reviewing = form.scenario.requiresReview && form.stage == .editing
+            if !reviewing {
+                let original = context
+                let start = DispatchTime.now().uptimeNanoseconds
+                var gate = InputSession()
+                guard gate.arm(original, at: start, tabDown: false) == .armed else { return "safety_blocked" }
+                trace.emit("approval_requested")
+                let accepted = await confirmFixture(instruction, options: options)
+                let end = options.simulation == "timeout" ? start + InputSession.lifetimeNS
+                    : DispatchTime.now().uptimeNanoseconds
+                let unchanged = !syncFields() && sessionState == previous
+                let approved = gate.resolveFixture(context, accepted: accepted && unchanged, now: end)
+                trace.emit("approval_resolved", ["approved": approved], at: end)
+                guard approved else { return "confirmation_required" }
+            }
+            trace.emit("dispatched")
+            button.performClick(nil)
+            guard form.stage == (reviewing ? .review : .completed), form.mismatchedFields.isEmpty
+            else { return "content_mismatch" }
+        default: return "safety_blocked"
+        }
+        return sessionState == previous ? "unexpected_window_change" : nil
     }
 }

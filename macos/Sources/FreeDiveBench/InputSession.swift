@@ -54,6 +54,15 @@ struct InputSession {
 
     mutating func invalidate() { pending = nil }
 
+    // One-shot fixture request for a per-action OS challenge. Only the
+    // in-process stub may substitute a simulated response for authentication.
+    mutating func resolveFixture(_ context: Context, accepted: Bool, now: UInt64) -> Bool {
+        defer { invalidate() }
+        guard let request = pending, mode == .active, accepted, context == request.context,
+              now >= request.armedAt else { return false }
+        return now - request.armedAt < Self.lifetimeNS
+    }
+
     mutating func tab(_ event: CGEvent, context: Context, focused: Bool,
                       verified: Bool, now: UInt64) -> Bool {
         guard let request = pending else { return false }
