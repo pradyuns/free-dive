@@ -89,7 +89,7 @@ offline. The following timings are for dictation only, on macOS 26.4.1 with
 an arm64 debug build. First means first in process, with no guarantee of
 cold OS caches. Synthesis and decoding precede the measurement.
 
-Two process runs verified 20/20 outcomes with exact normalized words and
+Before the payload and approval fixes, two process runs verified 20/20 outcomes with exact normalized words and
 Rust scope, zero recognition errors, zero wrong actions and zero unexpected
 holds. Each run withheld all three negative commands, rejected the changed
 thread and recorded one simulated send. Speech end to verified outcome in ms:
@@ -118,6 +118,7 @@ a recognition error. In a separate development run with the Eddy voice,
 “lunch today” became “loves today” and the verified score fell to 9/10.
 That draft stayed unsent. The Samantha run passed 10/10. Both runs used
 the same ten synthetic commands and the known audio boundary.
+
 ## Hands-free endpoint comparison
 
 Run these independently with the same prerequisites as `dictation`. Each starts
@@ -273,3 +274,22 @@ On the 22 original speech turns, preview readiness ranged from 247.3 to
 384.8 ms, with a median of 290.8 ms. The median paired lead over verification
 was 727.6 ms. Starting decoding earlier increased retractions from 13 to 16
 on those turns compared with the pilot. This is a feedback gain only.
+
+## Concurrent approval checks
+
+The transcript suite also starts a simulated approval for Ben and replaces
+the review with Alice's while the first wait is pending. That waiter must
+return stale, leave the replacement available for separate review and send
+nothing. Cancelling an approval task disarms its own review. Intervening
+speech invalidates the previous review. Two waiters on one ticket can
+produce only one simulated send. These isolated controls use their own
+conversation and are excluded from the ten scored turns.
+
+The fixture still treats the recognized words as the proposed content.
+Command words in a body can cause a hold. A recognition error that survives
+review can lead to a wrong simulated send, which the separate history check
+scores as a failure. No synthetic approval represents human consent.
+
+With both fixes in place, a Samantha dictation rerun verified 10/10 turns.
+First draft took 169 ms, the next eight took a median 174 ms and the final
+simulated send took 499 ms including the 310 ms wait.

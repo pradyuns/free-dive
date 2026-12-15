@@ -89,7 +89,7 @@ enum Outcome: String, Codable {
 @MainActor
 final class Driver {
     let ui: Conversation
-    private var pending: (message: Message, revision: Int, gate: PendingApproval)?
+    private var pending: (id: UUID, message: Message, revision: Int, gate: PendingApproval)?
 
     init(_ ui: Conversation) { self.ui = ui }
 
@@ -123,7 +123,7 @@ final class Driver {
         guard ui.stage(message) else { return .withheld }
         guard scope == "review" else { return .drafted }
         let now = DispatchTime.now().uptimeNanoseconds
-        pending = (message, ui.revision, PendingApproval(revision: ui.revision, armedAt: now,
+        pending = (UUID(), message, ui.revision, PendingApproval(revision: ui.revision, armedAt: now,
                                                         expires: now + 5_000_000_000))
         return .reviewing
     }
@@ -137,9 +137,19 @@ final class Driver {
         return true
     }
 
-    func simulateApproval() async throws -> Outcome {
-        try await Task.sleep(for: .milliseconds(310))
+    func simulateApproval(onWait: () -> Void = {}) async throws -> Outcome {
         guard revalidate(), var ticket = pending else { return .stale }
+        // A replacement gets its own ticket even for identical text. An older
+        // waiter must neither consume nor cancel that replacement.
+        onWait()
+        do {
+            try await Task.sleep(for: .milliseconds(310))
+            try Task.checkCancellation()
+        } catch {
+            if pending?.id == ticket.id { invalidate() }
+            throw error
+        }
+        guard pending?.id == ticket.id, revalidate() else { return .stale }
         invalidate()
         guard ticket.gate.simulate(now: now(), revision: ui.revision) == .simulated,
               let send = ui.resolve("send", as: NSButton.self),
