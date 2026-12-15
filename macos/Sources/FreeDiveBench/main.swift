@@ -34,8 +34,9 @@ if args == ["--self-test"] {
     exit(0)
 }
 let probe = args == ["--capture-check"] || args == ["--capture-live"]
-guard args.isEmpty || args == ["--smoke-check"] || probe else {
-    FileHandle.standardError.write(Data("Usage: FreeDiveBench [--seed UINT64] [--voice] [--goals | --self-test | --smoke-check | --capture-check | --capture-live]\n".utf8))
+let sessionMode = args.first == "--session"
+guard sessionMode || args.isEmpty || args == ["--smoke-check"] || probe else {
+    FileHandle.standardError.write(Data("Usage: FreeDiveBench [--seed UINT64] [--voice] [--goals | --self-test | --smoke-check | --capture-check | --capture-live | --session [--adapter PATH [--mic] | --simulate cancel|timeout]]\n".utf8))
     exit(2)
 }
 
@@ -54,6 +55,19 @@ for (title, action, key) in [
     edit.addItem(withTitle: title, action: action, keyEquivalent: key)
 }
 app.mainMenu = menu
+if sessionMode {
+    Task { @MainActor in
+        do {
+            let options = try SessionOptions(Array(args.dropFirst()))
+            try await runSession(seed: seed, options: options)
+            exit(0)
+        } catch {
+            FileHandle.standardError.write(Data("Controlled session failed. Check adapter, arguments and permissions.\n".utf8))
+            exit(1)
+        }
+    }
+    app.run()
+}
 if probe {
     let live = args == ["--capture-live"]
     Task { @MainActor in

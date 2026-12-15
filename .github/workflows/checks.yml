@@ -33,3 +33,5 @@ jobs:
       - run: swift run --package-path macos FreeDiveBench --self-test
       - run: python3 macos/Tests/replay.py "$(swift build --package-path macos --show-bin-path)/FreeDiveBench"
       - run: python3 macos/Tests/capture.py "$(swift build --package-path macos --show-bin-path)/FreeDiveBench"
+      - run: cargo build --locked -p fd-daemon --example mac_session
+      - run: python3 macos/Tests/session.py "$(swift build --package-path macos --show-bin-path)/FreeDiveBench" target/debug/examples/mac_session

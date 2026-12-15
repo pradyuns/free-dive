@@ -1,0 +1,15 @@
+#!/bin/bash
+# Keep the provider channel private. Only CHA-4 events reach the trace.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+build=(swift build --package-path macos)
+if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]]; then
+    build=(arch -arm64 swift build --package-path macos --scratch-path macos/.build/arm-native)
+fi
+"${build[@]}" --product FreeDiveBench >&2
+bench="$("${build[@]}" --show-bin-path)/FreeDiveBench"
+cargo build --locked -p fd-daemon --example mac_session
+trace=$(mktemp "${TMPDIR:-/tmp}/free-dive.XXXXXXXX")
+echo "CHA-4 trace saved at $trace" >&2
+"$bench" --session "$@" | tee "$trace" | "${CARGO_TARGET_DIR:-target}/debug/examples/mac_session"
