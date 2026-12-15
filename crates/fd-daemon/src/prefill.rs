@@ -45,6 +45,8 @@ const SPEECH: Duration = Duration::from_millis(1500);
 const COMMANDS_PER_HOUR: u64 = 60;
 /// Stop a live invocation once known spend passes this, in micro-USD.
 const SPEND_CAP_MICRO_USD: u64 = 1_500_000;
+/// Bounds every provider request, including reading the whole response.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct Case {
     pub name: &'static str,
@@ -724,16 +726,20 @@ fn env_key(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|_| format!("{name} is not set"))
 }
 
+fn http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
 impl Live {
     fn new(provider: Provider) -> Result<Self, String> {
         let key = match provider {
             Provider::Anthropic { .. } => env_key("ANTHROPIC_API_KEY")?,
             Provider::OpenRouter { .. } => env_key("OPENROUTER_API_KEY")?,
         };
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|e| e.to_string())?;
+        let http = http_client()?;
         Ok(Self {
             http,
             provider,
@@ -1051,14 +1057,20 @@ async fn vision_trial(
     Ok(())
 }
 
-fn spent(events: &[BenchEvent]) -> u64 {
-    events
-        .iter()
-        .filter_map(|e| match e.event {
-            EventKind::Usage { cost_micro_usd, .. } => cost_micro_usd,
-            _ => None,
-        })
-        .sum()
+/// Allows another paid request only while every recorded call has a known cost and the
+/// total is within the cap.
+fn check_budget(events: &[BenchEvent]) -> Result<(), String> {
+    let mut spent = 0;
+    for e in events {
+        if let EventKind::Usage { cost_micro_usd, .. } = e.event {
+            spent +=
+                cost_micro_usd.ok_or("a call's cost is unknown, so remaining spend is unknown")?;
+        }
+    }
+    if spent > SPEND_CAP_MICRO_USD {
+        return Err(format!("spend cap reached at {}", usd(spent)));
+    }
+    Ok(())
 }
 
 fn out_path(kind: &str) -> PathBuf {
@@ -1078,7 +1090,21 @@ fn write_jsonl(path: &Path, events: &[BenchEvent]) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| e.to_string())
 }
 
-async fn run_vision(trials: u32, providers: &[Provider]) -> Result<Vec<BenchEvent>, String> {
+/// Writes whatever ran, even when the run stopped early, then returns the run's result.
+fn persist(path: &Path, events: &[BenchEvent], result: Result<(), String>) -> Result<(), String> {
+    if !events.is_empty() {
+        write_jsonl(path, events)?;
+        println!("trace: {}", path.display());
+        print_report(events);
+    }
+    result
+}
+
+async fn run_vision(
+    trials: u32,
+    providers: &[Provider],
+    events: &mut Vec<BenchEvent>,
+) -> Result<(), String> {
     let lives = providers
         .iter()
         .cloned()
@@ -1088,28 +1114,22 @@ async fn run_vision(trials: u32, providers: &[Provider]) -> Result<Vec<BenchEven
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64;
-    let mut events = Vec::new();
     // Interleave so provider and condition see the same network conditions.
     for trial in 0..trials {
         for condition in CONDITIONS {
             for live in &lives {
-                if let Err(e) = vision_trial(live, condition, trial, salt, &mut events).await {
+                check_budget(events)?;
+                if let Err(e) = vision_trial(live, condition, trial, salt, events).await {
                     eprintln!(
                         "{} {} trial {trial}: {e}",
                         condition.name(),
                         live.provider.label()
                     );
                 }
-                if spent(&events) > SPEND_CAP_MICRO_USD {
-                    return Err(format!(
-                        "spend cap reached; partial trace kept ({} events)",
-                        events.len()
-                    ));
-                }
             }
         }
     }
-    Ok(events)
+    Ok(())
 }
 
 fn wav_samples(bytes: &[u8]) -> Result<Vec<i16>, String> {
@@ -1211,18 +1231,22 @@ fn synthesize() -> Result<Vec<Vec<u8>>, String> {
         .collect()
 }
 
-async fn run_stt(trials: u32, specs: &[String]) -> Result<Vec<BenchEvent>, String> {
+async fn run_stt(
+    trials: u32,
+    specs: &[String],
+    events: &mut Vec<BenchEvent>,
+) -> Result<(), String> {
     let audio = synthesize()?;
     let key = env_key("OPENROUTER_API_KEY")?;
-    let http = reqwest::Client::new();
-    let mut events = Vec::new();
+    let http = http_client()?;
     for trial in 0..trials {
         for spec in specs {
             let (model, endpoint) = spec.split_once('@').unwrap_or((spec, ""));
             let task = format!("stt:openrouter/{spec}");
             for (case, wav) in CASES.iter().zip(&audio) {
+                check_budget(events)?;
                 let mut trace = Trace {
-                    events: &mut events,
+                    events: &mut *events,
                     run_id: format!("{task}/{}/{trial}", case.name),
                     task: task.clone(),
                     seed: u64::from(trial),
@@ -1235,17 +1259,36 @@ async fn run_stt(trials: u32, specs: &[String]) -> Result<Vec<BenchEvent>, Strin
                 if !endpoint.is_empty() {
                     body["provider"] = json!({"order": [endpoint], "allow_fallbacks": false});
                 }
-                let resp = http
-                    .post("https://openrouter.ai/api/v1/audio/transcriptions")
-                    .bearer_auth(&key)
-                    .json(&body)
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let status = resp.status();
-                let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+                let reply = async {
+                    let resp = http
+                        .post("https://openrouter.ai/api/v1/audio/transcriptions")
+                        .bearer_auth(&key)
+                        .json(&body)
+                        .send()
+                        .await?;
+                    Ok::<_, reqwest::Error>((resp.status(), resp.json::<Value>().await?))
+                }
+                .await;
+                // A failed call may still be billed, so it is recorded with unknown cost.
+                let (status, v) = match reply {
+                    Ok(reply) => reply,
+                    Err(e) => {
+                        trace.emit(0, None, Usage::default().event(UsageCall::Stt));
+                        return Err(format!("{}: {e}", trace.run_id));
+                    }
+                };
+                let usage = Usage {
+                    input: v["usage"]["input_tokens"].as_u64(),
+                    output: v["usage"]["output_tokens"].as_u64(),
+                    cache_write: None,
+                    cache_read: None,
+                    cost_micro_usd: v["usage"]["cost"]
+                        .as_number()
+                        .and_then(|c| usd_to_micros(&c.to_string())),
+                };
                 if !status.is_success() {
                     eprintln!("{} HTTP {status}: {v}", trace.run_id);
+                    trace.emit(0, None, usage.event(UsageCall::Stt));
                     continue;
                 }
                 let text = v["text"].as_str().unwrap_or_default();
@@ -1260,23 +1303,11 @@ async fn run_stt(trials: u32, specs: &[String]) -> Result<Vec<BenchEvent>, Strin
                         false_trigger: case.command.is_empty() && !words(text).is_empty(),
                     },
                 );
-                let usage = Usage {
-                    input: v["usage"]["input_tokens"].as_u64(),
-                    output: v["usage"]["output_tokens"].as_u64(),
-                    cache_write: None,
-                    cache_read: None,
-                    cost_micro_usd: v["usage"]["cost"]
-                        .as_number()
-                        .and_then(|c| usd_to_micros(&c.to_string())),
-                };
                 trace.emit(0, None, usage.event(UsageCall::Stt));
             }
         }
-        if spent(&events) > SPEND_CAP_MICRO_USD {
-            return Err("spend cap reached".into());
-        }
     }
-    Ok(events)
+    Ok(())
 }
 
 const USAGE: &str = "usage: fd-daemon prefill vision <trials> <anthropic:MODEL | openrouter:MODEL@TAG[+mille]>...\n\
@@ -1290,7 +1321,8 @@ pub async fn cli(args: &[String]) -> Result<(), String> {
             .and_then(|n| n.parse().ok())
             .ok_or_else(|| USAGE.to_owned())
     };
-    let (kind, events) = match args.first().map(String::as_str) {
+    let mut events = Vec::new();
+    let (kind, result) = match args.first().map(String::as_str) {
         Some("vision") => {
             let providers = args
                 .get(2..)
@@ -1298,12 +1330,13 @@ pub async fn cli(args: &[String]) -> Result<(), String> {
                 .iter()
                 .map(|s| Provider::parse(s))
                 .collect::<Result<Vec<_>, _>>()?;
-            ("vision", run_vision(trials()?, &providers).await?)
+            let result = run_vision(trials()?, &providers, &mut events).await;
+            ("vision", result)
         }
-        Some("stt") => (
-            "stt",
-            run_stt(trials()?, args.get(2..).unwrap_or_default()).await?,
-        ),
+        Some("stt") => {
+            let specs = args.get(2..).unwrap_or_default();
+            ("stt", run_stt(trials()?, specs, &mut events).await)
+        }
         Some("report") => {
             let mut events = Vec::new();
             for path in &args[1..] {
@@ -1315,11 +1348,7 @@ pub async fn cli(args: &[String]) -> Result<(), String> {
         }
         _ => return Err(USAGE.into()),
     };
-    let path = out_path(kind);
-    write_jsonl(&path, &events)?;
-    println!("trace: {}", path.display());
-    print_report(&events);
-    Ok(())
+    persist(&out_path(kind), &events, result)
 }
 
 #[cfg(test)]
@@ -1806,6 +1835,31 @@ event: message_delta",
             let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
             assert!(cli(&args).await.unwrap_err().starts_with("usage:"));
         }
+    }
+
+    #[test]
+    fn budget_stops_new_requests_at_the_cap_or_when_spend_is_unknown() {
+        let call = |cost| ev("a", 0, usage(UsageCall::Complete, None, None, cost));
+        assert!(check_budget(&[]).is_ok());
+        assert!(check_budget(&[call(Some(SPEND_CAP_MICRO_USD))]).is_ok());
+        assert!(check_budget(&[call(Some(SPEND_CAP_MICRO_USD)), call(Some(1))]).is_err());
+        let unknown = check_budget(&[call(Some(1)), call(None)]).unwrap_err();
+        assert!(unknown.contains("unknown"), "{unknown}");
+    }
+
+    #[test]
+    fn a_run_that_stops_early_still_writes_its_partial_trace() {
+        let dir = std::env::temp_dir().join(format!("cha7-persist-{}", std::process::id()));
+        let path = dir.join("vision.jsonl");
+        let events = vec![ev("a", 0, usage(UsageCall::Complete, None, None, None))];
+        let stopped = persist(&path, &events, Err("spend cap reached".into()));
+        assert_eq!(stopped.unwrap_err(), "spend cap reached");
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(bench::parse_jsonl(&written).unwrap(), events);
+        let empty = dir.join("empty.jsonl");
+        assert!(persist(&empty, &[], Err("no key".into())).is_err());
+        assert!(!empty.exists(), "nothing ran, so nothing to keep");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
