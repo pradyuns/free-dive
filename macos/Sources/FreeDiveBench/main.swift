@@ -7,6 +7,11 @@ if let index = args.firstIndex(of: "--seed"), index + 1 < args.count,
     seed = number
     args.removeSubrange(index...index + 1)
 }
+var voice = false
+if let index = args.firstIndex(of: "--voice") {
+    args.remove(at: index)
+    voice = true
+}
 if args == ["--goals"] {
     var goals = [String: [String: String]]()
     for scenario in Scenario.allCases {
@@ -18,11 +23,6 @@ if args == ["--goals"] {
     let data = try encoder.encode(goals)
     print(String(decoding: data, as: UTF8.self))
     exit(0)
-}
-var voice = false
-if let index = args.firstIndex(of: "--voice") {
-    args.remove(at: index)
-    voice = true
 }
 if args == ["--self-test"] {
     checkFixtures()

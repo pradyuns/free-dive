@@ -160,8 +160,16 @@ struct FormTrial {
         self.scenario = scenario
         values = scenario.fields.map { $0.1 }
         // Only synthetic goals may be exported, never text from the editor.
-        var stream = Stream(state: seed)
-        let code = String(6000 + stream.index(4000))
+        // Separate the form stream from target layouts. Draw without replacement
+        // so even a collision cannot reward reusing a prior spoken answer.
+        var stream = Stream(state: seed ^ 0x666f726d)
+        var used = Set<Int>()
+        var number = 0
+        for current in Scenario.allCases {
+            repeat { number = 6000 + stream.index(4000) } while !used.insert(number).inserted
+            if current == scenario { break }
+        }
+        let code = String(number)
         switch scenario {
         case .mail: expected = ["sam+" + code + "@example.test", values[1], "Sample " + code + " is ready."]
         case .chat: expected = ["#field-" + code, "Review sample " + code + "?"]

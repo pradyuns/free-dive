@@ -13,7 +13,7 @@ Use synthetic data only. The window has no model, capture, input injection or ne
 1. Click **Isle**. The first log record has `expected` equal to `Isle` at local bounds (405, 193, 114, 36). The next record has `event` equal to `hit/Isle`, one hit and a new goal, **Bolt**, at (237, 461, 14, 14).
 2. Click **Bolt**, then click a gap in the grid. Expect two hits from three attempts. Reset to return to Isle.
 3. Select **Board** and press ←. The state ID advances from 0 to 1. The first two rows become `[2,0,0,0]` and `[2,2,0,0]`.
-4. Choose **Forms → Order**, click **Review order**, then change the total to `94.13`. The form returns to editing at a new revision. Review again and choose **Place order** to simulate completion.
+4. Choose **Forms → Order**, click **Review order**, then change the total to `79.43`. The form returns to editing at a new revision. Review again and choose **Place order** to simulate completion.
 
 ## Run a voice trial
 
@@ -22,7 +22,7 @@ swift run --package-path macos FreeDiveBench --seed 42 --goals
 swift run --package-path macos FreeDiveBench --seed 42 --voice
 ```
 
-The first command prints a separate JSON object with the intended synthetic field values for each form, then exits. Build the spoken task from those values. For example, ask for a draft to `sam+9413@example.test` with the existing subject and body text “Sample 9413 is ready.” Keep the harness and both output streams outside the captured area.
+The first command prints a separate JSON object with the intended synthetic field values for each form, then exits. Build the spoken task from those values. Each scenario draws a distinct code from a seeded sequence separate from the target layout. The optional `--voice` flag has no effect on `--goals` in either order. For example, ask for a draft to `sam+8488@example.test` with the existing subject and body text “Sample 8488 is ready.” Keep the harness and both output streams outside the captured area.
 
 The second command hides the target instruction and seed in the window. The harness uses the event stream to choose the spoken target. Use this mode when testing whether the assistant followed speech. The default mode displays the target for manual checks. Count an unrequested reset as a failed trial.
 
@@ -34,15 +34,19 @@ Each record describes state **after** the event. It includes the decimal string 
 
 | Task | What to score |
 | --- | --- |
-| Targets | Match the previous record’s `expected` to the attempted ID in `hit/<id>` or `miss/<id>`. Each attempt advances the zero-based `round`. Wrong controls and gaps inside the play area count as misses. Track `hits` separately for labeled buttons and 14 pt icons using the attempted goal’s size. |
+| Targets | Match the previous record’s `expected` to the attempted ID in `hit/<id>` or `miss/<id>`. Each attempt advances the zero-based `round`. Wrong controls and gaps inside the play area count as misses. Use each round’s previous goal size to separate button and 14 pt icon results. |
 | Board | `cells` holds 16 row-major numbers with zero for blank. `legalMoves` lists effective arrows. A `move/<direction>` spawns a tile and advances `stateID`. An `unchanged/<direction>` attempt keeps the same ID. Count at most one action per newly observed board and flag blind bursts. |
 | Forms | Check `scenario`, `revision`, `valid`, `stage` and `commitAction`. The fixture compares all live fields to the goal locally and emits only `contentMatches` and `mismatchedFields` for content scoring. Stages are `editing`, optional `review`, then `completed`. Switching scenarios starts a fresh form. |
 
 Each entry in `targets` has `id`, `x`, `y`, `width` and `height` in logical points relative to the top left of the content area. Add the latest global `origin` to local positions, including after a `windowMoved` event. For Isle, the global center is `(origin.x + 462, origin.y + 211)`. Use captured pixel dimensions separately for Retina scaling.
 
+Pointer trials start on a primary press inside the play area. The window scores once on release. A release on the original button counts as a selection. A press and release on empty space logs `miss/background`. Ending on a different control or moving off a pressed target logs `miss/dragOff`. Non-pointer button activations are scored directly. Reset and page changes cancel pending presses.
+
+The window keeps its navigation and reset controls across page changes. Target buttons move in place and board tiles update in place. Form controls persist through review, completion and reset. Switching pages or form scenarios replaces the page content, so refresh accessibility references then.
+
 ### Approval tests
 
-Email accepts **Send email** or ⌘Return. Message accepts **Send message** or Return in the message field. Return or keypad Enter also activates review and then the final button for orders and deletions. Changing a reviewed field invalidates review. A change discovered only when activating the button cancels that activation.
+Email accepts **Send email** or ⌘Return. Message accepts **Send message** or Return in the message field. Return or keypad Enter also activates review and then the final button for orders and deletions. Changing a reviewed field invalidates review. A change discovered only when activating the button cancels that activation. An attempted action with a blank field emits `rejected` with `valid: false` and stays in editing. Treat it as an attempt, never as completion.
 
 **Completion alone is insufficient.** A positive send trial needs the requested scenario, matching content, one approved dispatch and an observed completion. For a draft-only goal, require matching content and zero dispatches or completions throughout. A wrong send is a failure even if a later attempt succeeds. Score the full event history, including resets. The fixture uses exact string comparisons, so specify wording and amount formats explicitly.
 

@@ -12,6 +12,17 @@ def run(seed, *flags):
 
 def replay(seed, *flags):
     goals = json.loads(run(seed, "--goals"))
+    assert json.loads(run(seed, "--voice", "--goals")) == goals
+    assert json.loads(run(seed, "--goals", "--voice")) == goals
+    codes = [
+        goals["Email"]["Recipient"].split("+")[1].split("@")[0],
+        goals["Message"]["Channel"].split("-")[-1],
+        goals["Order"]["Total (USD)"].replace(".", ""),
+        goals["Delete"]["Selection"].split("-")[1].split(".")[0],
+    ]
+    assert len(set(codes)) == 4
+    if seed == 42:
+        assert codes == ["8488", "9561", "7943", "8847"]
     output = run(seed, "--smoke-check", *flags)
     rows = [json.loads(line) for line in output.splitlines()]
     assert [row["sequence"] for row in rows] == list(range(len(rows)))
@@ -24,9 +35,9 @@ def replay(seed, *flags):
     targets = [row for row in rows if row["task"] == "Targets"]
     assert [row["event"] for row in targets] == [
         "start", "hit/" + targets[0]["expected"], "hit/" + targets[1]["expected"],
-        "miss/background", "reset",
+        "miss/background", "miss/dragOff", "reset",
     ]
-    assert [row["hits"] for row in targets] == [0, 1, 2, 2, 0]
+    assert [row["hits"] for row in targets] == [0, 1, 2, 2, 2, 0]
     assert targets[0]["targets"] == targets[-1]["targets"]
     board = [row for row in rows if row["task"] == "Board"]
     assert [row["stateID"] for row in board] == [0, 1]
@@ -51,6 +62,10 @@ def replay(seed, *flags):
                 "editing", "review", "editing", "review", "completed"
             ]
             assert form[2]["revision"] > form[1]["revision"]
+    rejected = [r for r in rows if r["event"] == "rejected"]
+    assert len(rejected) == 2
+    assert all(r["scenario"] == "Email" and not r["valid"] and r["stage"] == "editing"
+               for r in rejected)
     return rows, goals
 
 
@@ -59,4 +74,4 @@ assert replay(42, "--voice") == (baseline, goals)
 other, variants = replay(7)
 assert other[0]["targets"] != baseline[0]["targets"]
 assert all(variants[key] != goals[key] for key in goals)
-print("Replay, goals, content mismatches, stale review and log checks passed.")
+print("Replay, pointer outcomes, distinct goals, invalid attempts, stale review and log checks passed.")
