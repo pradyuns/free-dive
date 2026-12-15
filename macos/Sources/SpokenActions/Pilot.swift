@@ -18,6 +18,9 @@ final class Pilot: ObservableObject {
     private var surface: (any DesktopSurface)?
     private let visual = PilotVisual()
     private var visualWork: Task<Void, Never>?
+    @Published private(set) var createsNew = false
+    @Published private(set) var creating = false
+    var createDocument: (PilotTarget, String) async -> NewDocument.Outcome = NewDocument.create
     private var insertUntil: ContinuousClock.Instant?
     @Published private(set) var message = Message(thread: "", body: "")
     @Published private(set) var sent: Message?
@@ -50,6 +53,7 @@ final class Pilot: ObservableObject {
     }
 
     private enum Event: String {
+        case createRequested, createVerified, createDenied, createShared, createUncertain
         case navigate, attached, detached, watchOn, watchOff, planStart, planReady, planFailed
         case actionStart, stepVerified, targetChanged, actionFailed, confirmedInsert, insertVerified
         case flagged, opened, closed, typed, permission, denied, unavailable, listening, released, recognized, failed, starting, inputFailed
@@ -81,6 +85,7 @@ final class Pilot: ObservableObject {
         proposal = ""
         pendingText = ""
         remote = false
+        createsNew = false
         insertUntil = nil
         startingMic = false
         marked = false
@@ -101,7 +106,7 @@ final class Pilot: ObservableObject {
     func stop() {
         stopVisual()
         invalidate()
-        status = "Stopped. No pending approval."
+        status = creating ? "Creation may already be underway. Check the destination." : "Stopped. No pending approval."
         record(.stopped)
     }
 
@@ -133,7 +138,9 @@ final class Pilot: ObservableObject {
         else { status = "Use one short request."; record(.withheld); return }
         let t = now()
         do {
-            let scope = try bridge.assess(Final(text: text, start: t, speechEnd: nil, received: t, maxLateMs: nil))
+            let newBody = NewDocument.body(text, target: target, connected: connection != nil)
+            let intent = newBody.map { "draft text " + $0 } ?? text
+            let scope = try bridge.assess(Final(text: intent, start: t, speechEnd: nil, received: t, maxLateMs: nil))
             switch scope {
             case "navigate": record(.navigate)
             case "prepare": record(.prepare)
@@ -142,7 +149,11 @@ final class Pilot: ObservableObject {
             default: record(.hold)
             }
             if target != .sample {
-                routeDesktop(text, scope: scope, isVoice: voice)
+                if let newBody, scope == "prepare" {
+                    stage(newBody, new: true)
+                } else {
+                    routeDesktop(text, scope: scope, isVoice: voice)
+                }
                 return
             }
             let result = driver.apply(text, scope: scope)
@@ -311,7 +322,7 @@ extension Pilot {
         target = destination
         finalText = ""
         command = ""
-        status = destination == .sample ? "Simulation only." : "Open the intended window, then click Connect."
+        status = destination == .notes ? "Ready to draft a new note." : destination == .textEdit ? "Draft a new document or connect an existing window." : destination == .sample ? "Simulation only." : "Open the intended window, then click Connect."
         record(.detached)
     }
 
@@ -409,22 +420,27 @@ extension Pilot {
            connection?.emptyEditor != nil {
             let body = String(text.dropFirst("draft text ".count))
             if !body.trimmingCharacters(in: .whitespaces).isEmpty {
-                pendingText = body
-                let token = turn
-                let until = ContinuousClock.now + .seconds(30)
-                insertUntil = until
-                deadline = Task { [weak self] in
-                    do { try await Task.sleep(until: until, clock: .continuous) } catch { return }
-                    guard let self, token == turn, insertUntil == until else { return }
-                    expireInsert()
-                }
-                status = "Check the draft before inserting it into the empty TextEdit window."
-                record(.drafted)
+                stage(body, new: false)
                 return
             }
         }
         status = "Held. Try a listed command or request a navigation suggestion."
         record(.withheld)
+    }
+
+    private func stage(_ body: String, new: Bool) {
+        createsNew = new
+        pendingText = body
+        let token = turn
+        let until = ContinuousClock.now + .seconds(30)
+        insertUntil = until
+        deadline = Task { [weak self] in
+            do { try await Task.sleep(until: until, clock: .continuous) } catch { return }
+            guard let self, token == turn, insertUntil == until else { return }
+            expireInsert()
+        }
+        status = new ? "Review the text before creating it in \(target.rawValue)." : "Check the draft before inserting it into the empty TextEdit window."
+        record(.drafted)
     }
 
     private func expireInsert() {
@@ -434,7 +450,7 @@ extension Pilot {
     }
 
     func insertDraft() {
-        guard !pendingText.isEmpty, let surface, let before = connection, !busy else { return }
+        guard !pendingText.isEmpty, !busy, !creating else { return }
         guard let insertUntil, ContinuousClock.now < insertUntil else { expireInsert(); return }
         deadline?.cancel()
         self.insertUntil = nil
@@ -443,6 +459,38 @@ extension Pilot {
         stopVisual()
         busy = true
         let token = turn
+        if createsNew {
+            createsNew = false
+            creating = true
+            let destination = target
+            surface = nil
+            connection = nil
+            record(.createRequested)
+            status = "Creating in \(destination.rawValue)… Check for a macOS Automation prompt."
+            work = Task {
+                guard token == turn else { creating = false; return }
+                let result = await createDocument(destination, text)
+                creating = false
+                guard token == turn else { return }
+                busy = false
+                switch result {
+                case .verified:
+                    status = "Created and verified in \(destination.rawValue)."
+                    record(.createVerified)
+                case .denied:
+                    status = "Check Free Dive’s Automation access in Privacy & Security."
+                    record(.createDenied)
+                case .shared:
+                    status = "The default folder is shared. Nothing created."
+                    record(.createShared)
+                case .uncertain:
+                    status = "Couldn’t verify creation. Check \(destination.rawValue) before retrying."
+                    record(.createUncertain)
+                }
+            }
+            return
+        }
+        guard let surface, let before = connection else { busy = false; return }
         record(.confirmedInsert)
         work = Task {
             do {

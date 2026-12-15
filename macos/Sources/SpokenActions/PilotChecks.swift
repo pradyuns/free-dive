@@ -50,10 +50,8 @@ func checkPilot(_ bridge: String) async throws {
     precondition(data.components(separatedBy: "flagged").count == 2)
     precondition(data.contains("stale") && data.contains("simulated"))
     if let output = ProcessInfo.processInfo.environment["FD_PILOT_RENDER"] {
-        let target = TestSurface()
-        model.choose(.textEdit)
-        model.attach(target, state: await target.inspect(), kind: .textEdit)
-        try await run("Draft text hello world")
+        model.choose(.notes)
+        try await run("Create a note saying pick up coffee")
         let view = NSHostingView(rootView: PilotView(model: model).background(Color(nsColor: .windowBackgroundColor)))
         view.frame = CGRect(origin: .zero, size: view.fittingSize)
         view.layoutSubtreeIfNeeded()

@@ -1,6 +1,6 @@
 # Free Dive Local
 
-The development app starts in **Sample**. Typed requests and on-device dictation go through the Rust intent monitor. Sample sends are simulated. The **TextEdit** and **Safari** tabs can change a real window after you connect. No mode delivers messages.
+The development app starts in **Sample**. Typed requests and on-device dictation go through the Rust intent monitor. Sample sends are simulated. The **Notes** and **TextEdit** tabs can create real content after confirmation. TextEdit and Safari can also control an existing window after you connect. No mode delivers messages.
 
 Build with `macos/build-pilot` and open `macos/.build/Free Dive Local.app` in Finder. This is a local development bundle without distribution signing. The helper uses the default Rust toolchain architecture. On Apple Silicon use native Rust or an existing compatible Rosetta installation. Speech requires macOS 26, Swift 6.2+ and installed US English dictation. No model download or provider key is required by the app.
 
@@ -12,6 +12,14 @@ Build with `macos/build-pilot` and open `macos/.build/Free Dive Local.app` in Fi
 4. Use **Mark issue** at the first mismatch. **Show log** reveals the current file in Finder and can cancel a pending review by changing focus. Close the window to quit.
 
 Use sample data. Local recognition can mishear words, miss a correction or return a prefix. The grammar supports only the sample patterns. Speech packets are limited to 18 seconds of listening and eight seconds for finalization. Audio received after Finish may be lost. Device delivery, signing, microphone permission on a particular machine and production approval are separate acceptance checks.
+
+## Create something without connecting
+
+Choose **Notes**, click Speak, say “Create a note saying pick up coffee” and click Finish. Review the exact text and click **Create note** within 30 seconds. The app asks Notes to create a new note in the default account’s default folder and checks the new note’s plain text. Shared default folders are refused. Notes may sync through your account. Free Dive does not search existing notes.
+
+Choose **TextEdit** and try “Create a document saying hello world”. **Create document** opens a new unsaved document. When disconnected, “Draft text hello world” also creates a new document after confirmation. Connect first only to insert into an existing blank document.
+
+macOS may request Automation access after confirmation. No Accessibility or Screen Recording permission is needed for creation. Stop or switch targets before confirming to discard the draft. Once confirmed, creation may finish even if you stop. If verification fails, check the app before trying again. There is no automatic retry. The bundle checks simulate the creation destination and never write to your Notes or TextEdit.
 
 ## Try a real window
 

@@ -14,6 +14,7 @@ struct PilotView: View {
     private var examples: [String] {
         switch model.target {
         case .sample: ["Draft a message to Alice saying see you soon", "Send a message to Ben saying hello"]
+        case .notes: ["Create a note saying pick up coffee", "New note weekend plans"]
         case .textEdit: ["Draft text hello world", "Scroll down", "Scroll up"]
         case .safari: ["Next tab", "Previous tab", "Scroll down then scroll up"]
         }
@@ -34,6 +35,7 @@ struct PilotView: View {
                 ForEach(PilotTarget.allCases, id: \.self) { target in Text(target.rawValue).tag(target) }
             }.pickerStyle(.segmented).labelsHidden()
             Text(model.target == .sample ? "Simulation · Only the sample conversation can change."
+                 : model.target == .notes ? "Review the text, then create a new Apple Note. No connection needed."
                  : "Real window · Run or Finish can navigate the connected app. Escape stops the next step.")
                 .foregroundStyle(.secondary)
             HStack {
@@ -139,7 +141,7 @@ final class PilotWindow: NSObject, NSWindowDelegate, NSApplicationDelegate {
     }
     func windowDidResignKey(_ notification: Notification) {
         if model.watching { model.stopVisual() }
-        if !model.checkingAccess && (model.busy || model.review || !model.proposal.isEmpty || !model.pendingText.isEmpty) {
+        if !model.creating && !model.checkingAccess && (model.busy || model.review || !model.proposal.isEmpty || !model.pendingText.isEmpty) {
             model.stop()
         }
     }

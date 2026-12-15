@@ -2,12 +2,13 @@ import AppKit
 import ApplicationServices
 
 enum PilotTarget: String, CaseIterable, Sendable {
-    case sample = "Sample", textEdit = "TextEdit", safari = "Safari"
+    case sample = "Sample", notes = "Notes", textEdit = "TextEdit", safari = "Safari"
     var bundle: String {
         switch self {
         case .textEdit: "com.apple.TextEdit"
         case .safari: "com.apple.Safari"
         case .sample: ""
+        case .notes: "com.apple.Notes"
         }
     }
 }
@@ -54,7 +55,7 @@ actor MacSurface: DesktopSurface {
     private func root() throws -> AXUIElement {
         try Task.checkCancellation()
         guard AXIsProcessTrusted() else { throw DesktopError.permission }
-        guard kind != .sample, pid > 0, pid != getpid(),
+        guard kind != .sample, kind != .notes, pid > 0, pid != getpid(),
               let running = NSRunningApplication(processIdentifier: pid), !running.isTerminated,
               running.bundleIdentifier == kind.bundle, !running.isHidden,
               let root = child(app, "AXMainWindow"), owned(root),

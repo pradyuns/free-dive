@@ -19,6 +19,7 @@ cat > "$out/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Free Dive Local</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
+<key>NSAppleEventsUsageDescription</key><string>Create a new note or document only when you confirm the draft.</string>
 <key>NSMicrophoneUsageDescription</key><string>Transcribe a sample command locally after you select Speak. No audio is saved by Free Dive.</string>
 </dict></plist>
 PLIST
