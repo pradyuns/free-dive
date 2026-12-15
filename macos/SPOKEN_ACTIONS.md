@@ -137,3 +137,21 @@ scores as a failure. No synthetic approval represents human consent.
 With both fixes in place, a Samantha dictation rerun verified 10/10 turns.
 First draft took 169 ms, the next eight took a median 174 ms and the final
 simulated send took 499 ms including the 310 ms wait.
+
+## Immediate padding experiment
+
+Run `macos/run-spoken-actions flush` and compare with `macos/run-spoken-actions dictation`.
+Both pace every source packet through the packet containing the last voiced
+sample. The experimental mode then delivers all seven synthetic silence
+packets immediately, preserving the recognizer's audio timeline. It relies
+on the fixture's known end and cannot decide when someone has finished talking.
+
+On one arm64 rerun after the approval fix, both modes verified 10/10 Samantha
+turns. First draft took 79 vs 181 ms, median of the next eight took 48 vs
+179 ms, and the simulated final send took 394 vs 514 ms including 310 ms
+of approval delay (flush vs paced). Total post-speech waits were 853 and
+2108 ms. The paired target test in Integration/PacedSpeech also checks
+confusing names. Three false activations per arm remain. A separate Eddy
+run still misheard “lunch today” as “loves today” in a draft, scoring 9/10.
+These are local synthetic tests with detached controls. The experiment
+does not change hands-free timing or enable live dispatch.

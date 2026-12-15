@@ -130,6 +130,7 @@ func recognize(_ clip: Clip, using recognizer: SFSpeechRecognizer, paced: Bool) 
 struct DictationClip {
     let samples: [Int16]
     let endNs: UInt64
+    let captureCount: Int
     let decodeMs: Double
 
     init(_ text: String, directory: URL, index: Int) throws {
@@ -153,12 +154,14 @@ struct DictationClip {
         // Match PacedSpeech's leading silence, endpoint and explicit release tail.
         var data = [Int16](repeating: 0, count: 3200) + Array(pcm[...last])
         endNs = UInt64(data.count) * 62_500
-        data += [Int16](repeating: 0, count: (320 - data.count % 320) % 320 + 2240)
+        data += [Int16](repeating: 0, count: (320 - data.count % 320) % 320)
+        captureCount = data.count
+        data += [Int16](repeating: 0, count: 2240)
         samples = data
         decodeMs = ms(now() - start)
     }
 
-    func recognize() async throws -> Final {
+    func recognize(flushPadding: Bool) async throws -> Final {
         #if compiler(>=6.2)
         guard #available(macOS 26, *) else { throw SpeechPackets.Failure.unavailable }
         let packets = SpeechPackets()
@@ -170,7 +173,10 @@ struct DictationClip {
         do {
             for offset in stride(from: 0, to: samples.count, by: 320) {
                 let stamp = UInt64(offset) * 62_500
-                let deadline = start + stamp + 20_000_000
+                // All source packets retain their original deadlines. Only
+                // synthetic post-release zeros can be delivered immediately.
+                let due = flushPadding ? min(offset + 320, captureCount) : offset + 320
+                let deadline = start + UInt64(due) * 62_500
                 let time = now()
                 if time < deadline { try await Task.sleep(nanoseconds: deadline - time) }
                 try packets.append(startNs: stamp, samples: Array(samples[offset..<(offset + 320)]))

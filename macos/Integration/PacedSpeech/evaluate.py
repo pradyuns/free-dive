@@ -29,12 +29,13 @@ def synthesize(work):
         (work / f"{i}.pcm").write_bytes(bytes(6400) + data[:2 * (last + 1)])
 
 
-def sequence():
-    return [(i, mode) for i in range(len(CASES)) for mode in MODES[::(-1)**i]]
+def sequence(modes=MODES):
+    return [(i, mode) for i in range(len(CASES)) for mode in modes[::(-1)**i]]
 
 
-def score(lines):
-    if not lines or lines[0] != "cancelled 0" or len(lines) != 1 + len(sequence()):
+def score(lines, modes=MODES):
+    baseline, candidate = modes
+    if not lines or lines[0] != "cancelled 0" or len(lines) != 1 + len(sequence(modes)):
         raise ValueError("missing cancellation or incomplete run")
     labels = set("Atlas Beacon Cove Drift Echo Foam Gale Harbor Isle Star Heart Moon Flag Bell Bolt Cloud Leaf Bookmark".split())
     expected = {}
@@ -43,13 +44,13 @@ def score(lines):
         words = case.split()[1:]
         if len(words) == 2 and words[0] == "Click" and words[1] in labels:
             expected[i] = words[1]
-    times = {mode: {} for mode in MODES}
-    errors = {mode: [] for mode in MODES}
-    totals = {mode: 0 for mode in MODES}
-    for (i, mode), line in zip(sequence(), lines[1:]):
+    times = {mode: {} for mode in modes}
+    errors = {mode: [] for mode in modes}
+    totals = {mode: 0 for mode in modes}
+    for (i, mode), line in zip(sequence(modes), lines[1:]):
         index, arm, wait, decode, elapsed, hit = line.split("\t")
         wait, decode, elapsed = int(wait), int(decode), int(elapsed)
-        if (int(index), arm) != (i, mode) or wait < (1000 if mode == "silence" else 140) or (
+        if (int(index), arm) != (i, mode) or wait < {"silence": 1000, "release": 140, "flush": 0}[mode] or (
                 decode < 0 or elapsed < wait + decode):
             raise ValueError(f"invalid timing or order at {i} {mode}")
         if elapsed > 5000:
@@ -61,7 +62,7 @@ def score(lines):
             times[mode][i] = elapsed
         else:
             errors[mode].append((i, hit))
-    for mode in MODES:
+    for mode in modes:
         hits = times[mode]
         wrong = errors[mode]
         false_actions = sum(i not in expected for i, _ in wrong)
@@ -75,10 +76,10 @@ def score(lines):
                   "overall p50/p95 ms", statistics.median(ordered), ordered[math.ceil(.95*len(hits))-1])
         if wrong:
             print("Wrong synthetic actions (case, hit)", wrong)
-    paired = times["silence"].keys() & times["release"].keys()
+    paired = times[baseline].keys() & times[candidate].keys()
     if paired:
         print("Paired correct cases", len(paired), "median savings ms",
-              statistics.median(times["silence"][i]-times["release"][i] for i in paired))
+              statistics.median(times[baseline][i]-times[candidate][i] for i in paired))
     return not any(errors.values()) and all(len(hits) == len(expected) for hits in times.values())
 
 
@@ -86,9 +87,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--replay", type=Path, help="score an existing TSV without running speech")
     parser.add_argument("--output", type=Path, help="write raw result rows to a new file")
+    parser.add_argument("--flush", action="store_true", help="compare timed and immediate padding after release")
     args = parser.parse_args()
+    modes = ("release", "flush") if args.flush else MODES
     if args.replay:
-        return score(args.replay.read_text().splitlines())
+        return score(args.replay.read_text().splitlines(), modes)
     with contextlib.ExitStack() as stack:
         output = stack.enter_context(args.output.open("x+")) if args.output else subprocess.PIPE
         scratch = stack.enter_context(tempfile.TemporaryDirectory())
@@ -96,12 +99,12 @@ def main():
         subprocess.run(["bash", str(HERE / "build.sh"), "trial", str(work)], check=True)
         synthesize(work)
         run = subprocess.run([str(work / "trial"), "0:cancel", "23:truncate", "0:task-cancel",
-                              *(f"{i}:{m}" for i, m in sequence())], cwd=work,
+                              *(f"{i}:{m}" for i, m in sequence(modes))], cwd=work,
                              check=True, stdout=output, text=True, timeout=900)
         if args.output:
             output.seek(0)
-            return score(output.read().splitlines())
-        return score(run.stdout.splitlines())
+            return score(output.read().splitlines(), modes)
+        return score(run.stdout.splitlines(), modes)
 
 
 if __name__ == "__main__":

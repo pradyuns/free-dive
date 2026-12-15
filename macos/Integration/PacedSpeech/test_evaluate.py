@@ -26,6 +26,21 @@ class Scoring(unittest.TestCase):
             rows[1] = rows[1].replace("Atlas", "-")
             self.assertFalse(score(rows))
 
+    def test_padding_modes_are_distinct(self):
+        modes = ("release", "flush")
+        rows = [trace()[0]]
+        for i, mode in sequence(modes):
+            hit = CASES[i].split()[-1] if i < 18 or 26 <= i < 44 else "-"
+            wait = 140 if mode == "release" else 0
+            rows.append(f"{i}\t{mode}\t{wait}\t10\t{wait+11}\t{hit}")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(score(rows, modes))
+        with self.assertRaises(ValueError):
+            score(rows)
+        rows[1] = rows[1].replace("140", "0")
+        with self.assertRaises(ValueError):
+            score(rows, modes)
+
     def test_reject_incomplete_or_forged_trace(self):
         rows = trace()
         for bad in (rows[:-1], rows[1:], rows + [rows[-1]], [rows[0], rows[2]] + rows[2:],

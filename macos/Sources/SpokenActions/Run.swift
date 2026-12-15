@@ -31,7 +31,7 @@ final class IntentBridge {
     }
 }
 
-enum Mode: String { case transcript, fixtures, file, paced, dictation }
+enum Mode: String { case transcript, fixtures, file, paced, dictation, flush }
 enum Intervention { case none, changeThread, approve }
 
 struct Turn {
@@ -99,10 +99,11 @@ func run(_ mode: Mode, bridgePath: String) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: directory) }
-    let dictation = mode != .dictation ? [] : try turns.enumerated().map {
+    let local = mode == .dictation || mode == .flush
+    let dictation = !local ? [] : try turns.enumerated().map {
         try DictationClip($0.element.utterance, directory: directory, index: $0.offset)
     }
-    let clips = mode == .transcript || mode == .dictation ? [] : try turns.enumerated().map {
+    let clips = mode == .transcript || local ? [] : try turns.enumerated().map {
         try Clip($0.element.utterance, directory: directory, index: $0.offset)
     }
     if mode == .fixtures {
@@ -128,9 +129,9 @@ func run(_ mode: Mode, bridgePath: String) async throws {
         // Invalidate the previous ticket even if this utterance fails to decode.
         driver.invalidate()
         let final: Final
-        if mode == .dictation {
+        if local {
             do {
-                final = try await dictation[index].recognize()
+                final = try await dictation[index].recognize(flushPadding: mode == .flush)
             } catch {
                 recognitionErrors += 1
                 let record = RecognitionFailure(turn: turn.name, phase: index == 0 ? "first" : "later",
@@ -183,7 +184,7 @@ func run(_ mode: Mode, bridgePath: String) async throws {
         let record = Record(mode: mode.rawValue, phase: index == 0 ? "first" : "later", turn: turn.name,
                             transcript: final.text, scope: scope, outcome: result, exactIntent: exactIntent, verified: verified,
                             ui: ui.current, simulatedSends: ui.sends,
-                            decodeMs: mode == .dictation ? dictation[index].decodeMs : (clips.isEmpty ? nil : clips[index].decodeMs),
+                            decodeMs: local ? dictation[index].decodeMs : (clips.isEmpty ? nil : clips[index].decodeMs),
                             maxLateMs: final.maxLateMs,
                             fileRecognitionMs: mode == .file ? ms(final.received - final.start) : nil,
                             speechEndToFinalMs: final.speechEnd.map { ms(final.received - $0) },
@@ -200,7 +201,7 @@ struct SpokenActions {
     @MainActor static func main() async {
         let args = CommandLine.arguments
         guard args.count == 3, let mode = Mode(rawValue: args[1]) else {
-            print("usage: SpokenActions transcript|fixtures|file|paced|dictation /path/to/spoken_intent")
+            print("usage: SpokenActions transcript|fixtures|file|paced|dictation|flush /path/to/spoken_intent")
             exit(64)
         }
         do { try await run(mode, bridgePath: args[2]) }

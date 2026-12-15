@@ -76,3 +76,20 @@ Start recognition before feeding audio. If startup or a slow consumer fills
 the queue, discard the turn and retry. The released flag is transient during
 finalization and clears when the consumer cleans up. An interrupted run with
 --output leaves partial evidence, which the scorer refuses as incomplete.
+
+## Immediate padding after explicit release
+
+Use `python3 evaluate.py --flush --output /tmp/flush.tsv` and replay with
+`python3 evaluate.py --flush --replay /tmp/flush.tsv`. Both arms pace the
+same speech to the end of its last 20 ms packet. Both supply seven additional
+zero packets with the same sample timestamps. Only the flush arm delivers
+those zeros immediately. This requires an external end signal and a drained
+source. Never accelerate recorded speech or infer a release from a pause.
+
+In one alternating run with two synthetic voices, first hit latency fell
+from 186 to 70 ms and later correct-hit median from 174 to 38 ms. The paired
+median saving was 134 ms on 32 common successes. Correct hits were 32/36
+and 33/36 respectively. Both arms activated on 3/40 negative commands
+(aisle twice and cloudless once), so both still fail the acceptance check.
+Removing the padding entirely in a separate experiment dropped coverage
+to 25/36. The result measures local dispatch in a fixture only.

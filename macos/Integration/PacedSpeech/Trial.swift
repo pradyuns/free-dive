@@ -26,12 +26,13 @@ import FreeDiveMacCore
         for argument in CommandLine.arguments.dropFirst() {
             let fields = argument.split(separator: ":")
             guard fields.count == 2, let id = Int(fields[0]), id >= 0,
-                  ["release", "silence", "cancel", "truncate", "task-cancel"].contains(fields[1]) else { throw SpeechPackets.Failure.invalid }
+                  ["release", "flush", "silence", "cancel", "truncate", "task-cancel"].contains(fields[1]) else { throw SpeechPackets.Failure.invalid }
             let mode = fields[1]
             var bytes = try Data(contentsOf: URL(fileURLWithPath: "\(id).pcm"))
             guard !bytes.isEmpty, bytes.count.isMultiple(of: 2) else { throw SpeechPackets.Failure.invalid }
             let speechNs = UInt64(bytes.count) * 31_250
             bytes.append(Data(count: (640 - bytes.count % 640) % 640))
+            let captureEnd = UInt64(bytes.count) * 31_250
             bytes.append(Data(count: mode == "silence" ? 32_000 : 4_480))
             let expectedSamples = bytes.count / 2
             if mode == "truncate" {
@@ -45,7 +46,7 @@ import FreeDiveMacCore
             let origin = now()
             for offset in stride(from: 0, to: bytes.count, by: 640) {
                 let stamp = UInt64(offset) * 31_250
-                let deadline = origin + stamp + 20_000_000
+                let deadline = origin + min(stamp + 20_000_000, mode == "flush" ? captureEnd : UInt64.max)
                 let time = now()
                 if time < deadline { try await Task.sleep(nanoseconds: deadline - time) }
                 let samples = bytes[offset..<(offset + 640)].withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
