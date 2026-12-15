@@ -4,6 +4,15 @@
 //!
 //! `ClaudeSession` does no I/O, so recorded or synthetic streams drive it offline.
 //! `ClaudeClient` adds the HTTP calls.
+//!
+//! Host contract, provisional until the native host confirms it:
+//! - The overview JPEG has one pixel per logical point: exactly `bounds.width` by
+//!   `bounds.height` pixels. The host resamples the capture before `push_frame`. Anything
+//!   else is refused at `begin_turn`, such as the Mac bench's 1024 px overview of an
+//!   864-point region. A Retina display is fine once the host has resampled.
+//! - Each `Proposal` names the frame its turn was built on. The session discards a turn
+//!   only when the policy generation changes, not when a newer frame arrives under the same
+//!   policy. Before dispatch, the host revalidates each target against its latest frame.
 
 use crate::{
     ModelSession, ModelSessionError, VisionSttConfig, decode_ink_tool_call,
@@ -197,8 +206,6 @@ enum Block {
         id: String,
         name: String,
         json: String,
-        /// Set by `content_block_stop`. An unterminated block may have lost arguments.
-        done: bool,
     },
     /// Audio or any other block type we did not ask for. Its tokens are still billed.
     Dropped,
@@ -208,21 +215,27 @@ enum Block {
 #[derive(Debug, Default)]
 struct Stream {
     pending: Vec<u8>,
-    blocks: BTreeMap<u64, Block>,
+    /// Each block and whether `content_block_stop` closed it. An unclosed block may have
+    /// lost content.
+    blocks: BTreeMap<u64, (Block, bool)>,
     usage: Usage,
     stop_reason: Option<String>,
     complete: bool,
+    /// Set at the first terminal event, `message_stop` or `error`. Nothing after it is read,
+    /// so a chunk boundary after it cannot change the turn.
+    ended: bool,
     error: Option<String>,
 }
 
 impl Stream {
     fn push(&mut self, bytes: &[u8]) {
         self.pending.extend_from_slice(bytes);
-        while let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
+        while !self.ended
+            && let Some(end) = self.pending.iter().position(|&b| b == b'\n')
+        {
             let line: Vec<u8> = self.pending.drain(..=end).collect();
             let Ok(line) = std::str::from_utf8(&line) else {
-                self.error
-                    .get_or_insert_with(|| "stream is not UTF-8".into());
+                self.malformed("stream is not UTF-8");
                 continue;
             };
             let Some(data) = line.trim_end().strip_prefix("data:") else {
@@ -231,18 +244,28 @@ impl Stream {
             match serde_json::from_str::<Value>(data.trim()) {
                 Ok(event) => self.event(&event),
                 // A lost delta could change tool arguments and still leave valid JSON.
-                Err(_) => {
-                    self.error
-                        .get_or_insert_with(|| "unparseable stream event".into());
-                }
+                Err(_) => self.malformed("unparseable stream event"),
             }
         }
+        if self.ended {
+            self.pending.clear();
+        }
+    }
+
+    /// The turn is rejected at `finish`. Reading goes on so the usage stays accurate.
+    fn malformed(&mut self, why: &str) {
+        self.error.get_or_insert_with(|| why.into());
     }
 
     fn event(&mut self, e: &Value) {
         let index = e["index"].as_u64();
         let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
-        match e["type"].as_str().unwrap_or_default() {
+        let kind = e["type"].as_str().unwrap_or_default();
+        // `message_delta` closes the content, so a block event after it is out of order.
+        if kind.starts_with("content_block_") && self.usage.final_usage {
+            return self.malformed("content after message_delta");
+        }
+        match kind {
             "message_start" => self.add_usage(&e["message"]["usage"]),
             "content_block_start" => {
                 let b = &e["content_block"];
@@ -252,12 +275,15 @@ impl Stream {
                         id: text(&b["id"]),
                         name: text(&b["name"]),
                         json: String::new(),
-                        done: false,
                     },
                     _ => Block::Dropped,
                 };
-                if let Some(i) = index {
-                    self.blocks.insert(i, block);
+                // A second start for an index would replace a block already read.
+                match index {
+                    Some(i) if !self.blocks.contains_key(&i) => {
+                        self.blocks.insert(i, (block, false));
+                    }
+                    _ => self.malformed("content block started twice or without an index"),
                 }
             }
             "content_block_delta" => {
@@ -266,33 +292,36 @@ impl Stream {
                     index.and_then(|i| self.blocks.get_mut(&i)),
                     delta["type"].as_str(),
                 ) {
-                    (Some(Block::Text(t)), Some("text_delta")) => t.push_str(&text(&delta["text"])),
-                    (
-                        Some(Block::ToolUse {
-                            json, done: false, ..
-                        }),
-                        Some("input_json_delta"),
-                    ) => json.push_str(&text(&delta["partial_json"])),
-                    _ => {}
+                    (Some((Block::Text(t), false)), Some("text_delta")) => {
+                        t.push_str(&text(&delta["text"]));
+                    }
+                    (Some((Block::ToolUse { json, .. }, false)), Some("input_json_delta")) => {
+                        json.push_str(&text(&delta["partial_json"]));
+                    }
+                    (Some((Block::Dropped, false)), _) => {}
+                    _ => self.malformed("delta for no open block of its type"),
                 }
             }
-            "content_block_stop" => {
-                if let Some(Block::ToolUse { done, .. }) =
-                    index.and_then(|i| self.blocks.get_mut(&i))
-                {
-                    *done = true;
-                }
-            }
+            "content_block_stop" => match index.and_then(|i| self.blocks.get_mut(&i)) {
+                Some((_, done)) if !*done => *done = true,
+                _ => self.malformed("stop for no open block"),
+            },
             "message_delta" => {
                 self.stop_reason = e["delta"]["stop_reason"].as_str().map(str::to_owned);
                 self.add_usage(&e["usage"]);
                 self.usage.final_usage = true;
             }
-            "message_stop" => self.complete = true,
+            "message_stop" => {
+                self.complete = true;
+                self.ended = true;
+            }
             "error" => {
                 let err = &e["error"];
-                self.error = Some(format!("{}: {}", text(&err["type"]), text(&err["message"])));
+                let why = format!("{}: {}", text(&err["type"]), text(&err["message"]));
+                self.error.get_or_insert(why);
+                self.ended = true;
             }
+            // Pings, and event types added to the API later, which change no block.
             _ => {}
         }
     }
@@ -314,10 +343,22 @@ impl Stream {
     }
 }
 
+/// A model output and the observation it was proposed against.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Proposal {
+    /// The tool call it came from, for `report_tool_result`. `None` for ignored text.
+    pub tool_use_id: Option<String>,
+    /// The frame the turn was built on. A newer frame under the same policy does not discard
+    /// the turn, so the host revalidates targets against its latest frame before dispatch.
+    pub source_frame_id: u64,
+    pub event: ModelOutputEvent,
+}
+
 struct Turn {
     id: u64,
     body: Value,
     user: Value,
+    frame_id: u64,
     policy_generation: u64,
     display: LogicalRect,
     stream: Stream,
@@ -338,7 +379,8 @@ pub struct ClaudeSession {
     turn: Option<Turn>,
     turns_started: u64,
     last_prompt_tokens: u64,
-    events: Vec<ModelOutputEvent>,
+    /// Finished outputs the host has not drained yet.
+    proposals: Vec<Proposal>,
     usage: Vec<Usage>,
 }
 
@@ -357,7 +399,7 @@ impl ClaudeSession {
             turn: None,
             turns_started: 0,
             last_prompt_tokens: 0,
-            events: Vec::new(),
+            proposals: Vec::new(),
             usage: Vec::new(),
         }
     }
@@ -425,6 +467,7 @@ impl ClaudeSession {
             id: self.turns_started,
             body: body.clone(),
             user,
+            frame_id: frame.frame_id,
             policy_generation: frame.policy_generation,
             display: b,
             stream: Stream::default(),
@@ -439,11 +482,13 @@ impl ClaudeSession {
             .ok_or(ModelSessionError::Stale("turn"))
     }
 
-    /// Returns true once `message_stop` has arrived; `finish` then validates the message.
+    /// Returns true once the attempt has ended at `message_stop` or a stream `error`. Bytes
+    /// after that, in the same chunk or a later one, are never read. Then call `finish`, or
+    /// `reconnect` if the message did not complete.
     pub fn feed(&mut self, turn_id: u64, bytes: &[u8]) -> Result<bool, ModelSessionError> {
         let stream = &mut self.turn_mut(turn_id)?.stream;
         stream.push(bytes);
-        Ok(stream.complete)
+        Ok(stream.ended)
     }
 
     /// After a dropped stream: `None` if the message had already completed (call `finish`),
@@ -459,31 +504,29 @@ impl ClaudeSession {
         Ok(Some(body))
     }
 
-    /// Drops the unfinished turn and any undrained action bursts on barge-in or cancellation.
-    /// Their late output is stale. Usage records are kept.
+    /// Drops the unfinished turn and every undrained output (bursts, recalls, ink, chatter)
+    /// on barge-in, cancellation, a new command or a policy change. The model is told those
+    /// calls never ran. Usage records are kept.
     pub fn interrupt(&mut self) {
         if let Some(turn) = self.turn.take() {
             self.record(turn.stream.usage);
         }
-        let open = &mut self.open_results;
-        self.events.retain(|e| {
-            let ModelOutputEvent::ActionBurst(b) = e else {
-                return true;
-            };
-            if let Some((_, r)) = open.iter_mut().find(|(id, _)| *id == b.burst_id) {
+        for id in self.proposals.drain(..).filter_map(|p| p.tool_use_id) {
+            if let Some((_, r)) = self.open_results.iter_mut().find(|(i, _)| *i == id) {
                 r["content"] = json!("not run: cancelled before execution");
                 r["is_error"] = json!(true);
             }
-            false
-        });
+        }
     }
 
-    /// Ends the turn. Actions are emitted only for a complete message whose frame is still
-    /// current, and each tool-use id at most once per session.
+    /// Ends the turn. Outputs are queued only for a complete, well-formed message built
+    /// under the current policy generation, and each tool-use id at most once per session.
+    /// A newer frame under the same policy does not discard them; see `Proposal`.
     pub fn finish(&mut self, turn_id: u64) -> Result<(), ModelSessionError> {
         self.turn_mut(turn_id)?;
         let Turn {
             user,
+            frame_id,
             policy_generation,
             display,
             stream: s,
@@ -508,23 +551,24 @@ impl ClaudeSession {
         if policy_generation != self.policy_generation {
             return Err(ModelSessionError::Stale("policy generation"));
         }
-        if s.blocks
-            .values()
-            .any(|b| matches!(b, Block::ToolUse { done: false, .. }))
-        {
+        if s.blocks.values().any(|(_, done)| !done) {
             return Err(ModelSessionError::Incomplete(
-                "unterminated tool call".into(),
+                "unterminated content block".into(),
             ));
         }
         let mut assistant = Vec::new();
         let mut results = Vec::new();
         // Later actions in a reply may depend on earlier calls, so one rejection stops them.
         let mut rejected = false;
-        for block in s.blocks.into_values() {
+        for (block, _) in s.blocks.into_values() {
             match block {
                 Block::Text(text) if !text.is_empty() => {
                     assistant.push(json!({"type": "text", "text": text}));
-                    self.events.push(ModelOutputEvent::NoOpChatterIgnored);
+                    self.proposals.push(Proposal {
+                        tool_use_id: None,
+                        source_frame_id: frame_id,
+                        event: ModelOutputEvent::NoOpChatterIgnored,
+                    });
                 }
                 Block::ToolUse { id, name, json, .. } => {
                     if self.dispatched.contains(&id) {
@@ -549,7 +593,11 @@ impl ClaudeSession {
                     let (content, is_error) = match decoded {
                         Ok(event) => {
                             self.dispatched.insert(id.clone());
-                            self.events.push(event);
+                            self.proposals.push(Proposal {
+                                tool_use_id: Some(id.clone()),
+                                source_frame_id: frame_id,
+                                event,
+                            });
                             ("dispatched; no result reported".to_owned(), false)
                         }
                         Err(e) => (e.to_string(), true),
@@ -588,6 +636,12 @@ impl ClaudeSession {
         result["content"] = json!(content);
         result["is_error"] = json!(is_error);
         true
+    }
+
+    /// Drains finished outputs with their source frames. Prefer this to `drain_events`,
+    /// which drops the source the host needs to revalidate targets.
+    pub fn drain_proposals(&mut self) -> Vec<Proposal> {
+        std::mem::take(&mut self.proposals)
     }
 
     pub fn drain_usage(&mut self) -> Vec<Usage> {
@@ -630,12 +684,8 @@ fn decode_tool(
     match name {
         "execute_action_burst" => {
             let a: BurstArgs = serde_json::from_value(args).map_err(|e| invalid(e.to_string()))?;
-            let inside = |p: &LogicalPoint| {
-                p.x >= display.x
-                    && p.y >= display.y
-                    && p.x <= display.x + display.width
-                    && p.y <= display.y + display.height
-            };
+            // Half-open, so a point on the far edge cannot land on a neighboring display.
+            let inside = |p: &LogicalPoint| display.contains_half_open(*p);
             if !(1..=8).contains(&a.steps.len())
                 || !a.steps.iter().all(|s| points(s).iter().all(inside))
             {
@@ -707,7 +757,10 @@ impl ModelSession for ClaudeSession {
     }
 
     fn drain_events(&mut self) -> Vec<ModelOutputEvent> {
-        std::mem::take(&mut self.events)
+        self.drain_proposals()
+            .into_iter()
+            .map(|p| p.event)
+            .collect()
     }
 }
 
@@ -798,7 +851,8 @@ impl ClaudeClient {
 
     /// Runs one command turn, resending once if the stream drops before the message
     /// completes. The session is locked only between reads, so the host can push frames or
-    /// call `interrupt()` meanwhile; either ends the turn without dispatching.
+    /// call `interrupt()` meanwhile. An interrupt or a policy change ends the turn without
+    /// dispatching; a newer frame under the same policy does not.
     pub async fn run_turn(
         &self,
         session: &Mutex<ClaudeSession>,
@@ -831,7 +885,7 @@ impl ClaudeClient {
         let mut resp = self.send(self.http.post(url).json(body)).await?;
         while let Some(chunk) = resp.chunk().await.map_err(transport)? {
             let mut session = session.lock().expect("session lock poisoned");
-            // The turn ends at message_stop even if the server keeps the connection open.
+            // The attempt ends at message_stop or error even if the connection stays open.
             if session.feed(turn, &chunk).map_err(|e| (e, false))? {
                 break;
             }
@@ -1367,23 +1421,302 @@ mod tests {
     }
 
     #[test]
-    fn interruption_and_policy_change_cancel_undrained_actions_but_keep_usage() {
-        let cancels: [fn(&mut ClaudeSession); 2] =
-            [|s| s.interrupt(), |s| s.push_frame(&frame(2, 2)).unwrap()];
-        for cancel in cancels {
+    fn interruption_and_policy_change_cancel_every_undrained_output_but_keep_usage() {
+        // Prad's probe: a recall of frame 1 queued, then policy generation 2, then a drain.
+        let recall = tool_reply(&[("toolu_recall", "recall_frame", r#"{"frame_id":1}"#)]);
+        let cancels: [fn(&mut ClaudeSession); 3] = [
+            |s| s.interrupt(),
+            |s| s.push_frame(&frame(2, 2)).unwrap(),
+            |s| drop(s.begin_turn("No, stop.").unwrap()),
+        ];
+        // A burst, a recall, and text plus ink (MALFORMED's accepted calls).
+        for (reply, id) in [
+            (BURST, "toolu_fixture_click"),
+            (recall.as_bytes(), "toolu_recall"),
+            (MALFORMED, "toolu_fixture_ink"),
+        ] {
+            for cancel in cancels {
+                let mut s = session();
+                let (turn, _) = s.begin_turn("Click the first contact.").unwrap();
+                feed(&mut s, turn, reply);
+                s.finish(turn).unwrap();
+                cancel(&mut s);
+                assert!(s.drain_events().is_empty(), "{id}");
+                assert_eq!(s.drain_usage().len(), 1);
+                // The model is told the call never ran.
+                let (_, next) = s.begin_turn("Again.").unwrap();
+                let results = next["messages"][2]["content"].as_array().unwrap();
+                let result = results.iter().find(|r| r["tool_use_id"] == id).unwrap();
+                assert_eq!(result["is_error"], true, "{result}");
+            }
+        }
+    }
+
+    #[test]
+    fn proposals_name_their_source_frame_and_survive_a_newer_frame_under_the_same_policy() {
+        let mut s = session();
+        let (turn, _) = s.begin_turn("Click the first contact.").unwrap();
+        feed(&mut s, turn, BURST);
+        // Newer frames under the same policy, before finish and before the drain.
+        s.push_frame(&frame(2, 1)).unwrap();
+        s.finish(turn).unwrap();
+        s.push_frame(&frame(3, 1)).unwrap();
+        assert_eq!(
+            s.drain_proposals(),
+            vec![Proposal {
+                tool_use_id: Some("toolu_fixture_click".into()),
+                source_frame_id: 1,
+                event: click_burst("toolu_fixture_click"),
+            }]
+        );
+
+        let (turn, _) = s.begin_turn("Label compose.").unwrap();
+        feed(&mut s, turn, MALFORMED);
+        s.finish(turn).unwrap();
+        let sources: Vec<_> = s
+            .drain_proposals()
+            .into_iter()
+            .map(|p| (p.tool_use_id, p.source_frame_id))
+            .collect();
+        assert_eq!(
+            sources,
+            vec![(None, 3), (Some("toolu_fixture_ink".into()), 3)]
+        );
+    }
+
+    #[test]
+    fn burst_points_on_a_far_display_edge_are_refused_for_every_step_kind() {
+        // Prad's probe: a click at (800, 500) on the 800x500 capture.
+        let mut s = session();
+        let (turn, _) = s.begin_turn("Click the corner.").unwrap();
+        let corner = click_args(800., 500.);
+        let reply = tool_reply(&[("toolu_corner", "execute_action_burst", &corner)]);
+        feed(&mut s, turn, reply.as_bytes());
+        s.finish(turn).unwrap();
+        assert!(s.drain_events().is_empty());
+
+        let p = |(x, y): (f64, f64)| json!({"x": x, "y": y});
+        // (display, an inside point, accepted points, refused points)
+        let cases = [
+            (
+                LogicalRect::new(0., 0., 800., 500.),
+                (1., 1.),
+                vec![(0., 0.), (799.5, 499.5)],
+                vec![(800., 0.), (0., 500.), (800., 500.), (-0.5, 0.), (0., -0.5)],
+            ),
+            // Above and left of the primary: maxX and maxY are both 0.
+            (
+                LogicalRect::new(-1600., -900., 1600., 900.),
+                (-1599., -899.),
+                vec![(-1600., -900.), (-0.5, -0.5)],
+                vec![
+                    (0., -900.),
+                    (-1600., 0.),
+                    (0., 0.),
+                    (-1600.5, -900.),
+                    (-1600., -900.5),
+                ],
+            ),
+        ];
+        for (display, inner, accepted, refused) in cases {
+            let points = accepted
+                .into_iter()
+                .map(|pt| (pt, true))
+                .chain(refused.into_iter().map(|pt| (pt, false)));
+            for (pt, ok) in points {
+                for step in [
+                    json!({"kind": "click", "at": p(pt), "button": "left", "count": 1}),
+                    json!({"kind": "move", "to": p(pt)}),
+                    json!({"kind": "scroll", "at": p(pt), "delta_x": 0, "delta_y": -3}),
+                    json!({"kind": "drag", "from": p(pt), "to": p(inner), "interpolation_steps": 8}),
+                    json!({"kind": "drag", "from": p(inner), "to": p(pt), "interpolation_steps": 8}),
+                ] {
+                    let args = json!({"burst_id": "b", "steps": [step]});
+                    let decoded = decode_tool("toolu_t", "execute_action_burst", args, display);
+                    assert_eq!(decoded.is_ok(), ok, "{display:?} {step}");
+                }
+            }
+        }
+    }
+
+    fn sse(events: &[Value]) -> String {
+        events.iter().map(|e| format!("data: {e}\n\n")).collect()
+    }
+
+    /// Events that must never be read once the message has stopped.
+    fn trailing_events() -> [Vec<Value>; 5] {
+        let enter =
+            r#"{"burst_id":"b","steps":[{"kind":"shortcut","key":"enter","modifiers":[]}]}"#;
+        let call = |index: u64, id: &str, args: &str| {
+            vec![
+                json!({"type": "content_block_start", "index": index,
+                    "content_block": {"type": "tool_use", "id": id, "name": "execute_action_burst", "input": {}}}),
+                json!({"type": "content_block_delta", "index": index,
+                    "delta": {"type": "input_json_delta", "partial_json": args}}),
+                json!({"type": "content_block_stop", "index": index}),
+            ]
+        };
+        [
+            // Prad's probe: another tool call.
+            call(1, "toolu_trailing", enter),
+            // A replacement for the call at index 0.
+            call(0, "toolu_replaced", &click_args(10., 10.)),
+            vec![
+                json!({"type": "content_block_start", "index": 1,
+                    "content_block": {"type": "text", "text": ""}}),
+                json!({"type": "content_block_delta", "index": 1,
+                    "delta": {"type": "text_delta", "text": "Done."}}),
+                json!({"type": "content_block_stop", "index": 1}),
+            ],
+            vec![json!({"type": "error", "error": {"type": "overloaded_error", "message": "x"}})],
+            vec![
+                json!({"type": "message_delta", "delta": {"stop_reason": "refusal"},
+                "usage": {"output_tokens": 999}}),
+            ],
+        ]
+    }
+
+    #[test]
+    fn nothing_after_message_stop_is_read_with_or_without_a_chunk_boundary() {
+        let mut reference = Stream::default();
+        reference.push(BURST);
+        let state = |s: &Stream| {
+            format!(
+                "{:?} {:?} {:?} {} {:?}",
+                s.blocks, s.usage, s.stop_reason, s.complete, s.error
+            )
+        };
+        for trailing in trailing_events() {
+            let bytes = [BURST, b"\n", sse(&trailing).as_bytes()].concat();
+            // A chunk boundary anywhere, including right after message_stop, or none.
+            for split in 0..=bytes.len() {
+                let mut s = Stream::default();
+                s.push(&bytes[..split]);
+                s.push(&bytes[split..]);
+                assert_eq!(state(&s), state(&reference), "split at {split}");
+            }
+            let after_stop = BURST.len();
+            for chunks in [
+                vec![&bytes[..]],
+                vec![&bytes[..after_stop], &bytes[after_stop..]],
+            ] {
+                let mut s = session();
+                let (turn, _) = s.begin_turn("Click the first contact.").unwrap();
+                for chunk in chunks {
+                    s.feed(turn, chunk).unwrap();
+                }
+                s.finish(turn).unwrap();
+                assert_eq!(s.drain_events(), vec![click_burst("toolu_fixture_click")]);
+                assert_eq!(s.drain_usage()[0].output_tokens, 58);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_error_ends_the_attempt_and_nothing_after_it_is_read() {
+        let error = sse(&[json!({"type": "error",
+            "error": {"type": "overloaded_error", "message": "busy"}})]);
+        let bytes = String::from_utf8(BURST.to_vec()).unwrap().replacen(
+            "event: message_delta",
+            &(error + "event: message_delta"),
+            1,
+        );
+        let mut s = session();
+        let (turn, body) = s.begin_turn("Click the first contact.").unwrap();
+        assert!(s.feed(turn, bytes.as_bytes()).unwrap(), "the error ends it");
+        // The message_stop after the error is not read, so the same body is resent.
+        assert_eq!(s.reconnect(turn).unwrap(), Some(body));
+
+        let (turn, _) = s.begin_turn("Click the first contact.").unwrap();
+        s.feed(turn, bytes.as_bytes()).unwrap();
+        let result = s.finish(turn);
+        assert!(
+            matches!(&result, Err(ModelSessionError::Transport(e)) if e.contains("overloaded")),
+            "{result:?}"
+        );
+        assert!(s.drain_events().is_empty());
+    }
+
+    #[test]
+    fn out_of_order_block_events_reject_the_turn() {
+        let base = String::from_utf8(BURST.to_vec()).unwrap();
+        let before = |marker: &str, extra: Vec<Value>| {
+            let mut s = base.clone();
+            s.insert_str(base.find(marker).unwrap(), &sse(&extra));
+            s
+        };
+        let pre_delta = |extra| before("event: message_delta", extra);
+        let start = |index: u64, id: &str| {
+            json!({"type": "content_block_start", "index": index,
+                "content_block": {"type": "tool_use", "id": id, "name": "execute_action_burst", "input": {}}})
+        };
+        let args = |index: u64, args: &str| {
+            json!({"type": "content_block_delta", "index": index,
+                "delta": {"type": "input_json_delta", "partial_json": args}})
+        };
+        let stop = |index: u64| json!({"type": "content_block_stop", "index": index});
+        let cases = [
+            // A second start for index 0 would replace the terminated call.
+            pre_delta(vec![
+                start(0, "toolu_other"),
+                args(0, &click_args(10., 10.)),
+                stop(0),
+            ]),
+            // A delta or stop for a block that never started.
+            pre_delta(vec![args(5, "{}")]),
+            pre_delta(vec![stop(5)]),
+            // Arguments, or a second stop, after the call's stop.
+            pre_delta(vec![args(0, " ")]),
+            pre_delta(vec![stop(0)]),
+            // A text block that never stopped.
+            pre_delta(vec![json!({"type": "content_block_start", "index": 1,
+                "content_block": {"type": "text", "text": ""}})]),
+            // A call after the final message_delta.
+            before(
+                "event: message_stop",
+                vec![
+                    start(1, "toolu_late"),
+                    args(1, &click_args(10., 10.)),
+                    stop(1),
+                ],
+            ),
+        ];
+        for case in cases {
             let mut s = session();
             let (turn, _) = s.begin_turn("Click the first contact.").unwrap();
-            feed(&mut s, turn, BURST);
-            s.finish(turn).unwrap();
-            cancel(&mut s);
-            assert!(s.drain_events().is_empty());
-            assert_eq!(s.drain_usage().len(), 1);
-            // The model is told the click never ran.
-            let (_, next) = s.begin_turn("Again.").unwrap();
-            let result = &next["messages"][2]["content"][0];
-            assert_eq!(result["tool_use_id"], "toolu_fixture_click");
-            assert_eq!(result["is_error"], true, "{result}");
+            feed(&mut s, turn, case.as_bytes());
+            assert!(s.finish(turn).is_err(), "{case}");
+            assert!(s.drain_events().is_empty(), "{case}");
         }
+    }
+
+    #[test]
+    fn a_fixture_sized_overview_is_refused_until_the_host_resamples_it_to_one_pixel_per_point() {
+        // The Mac bench captures an 864x566-point region at 2x and encodes a 1024 px overview.
+        let bounds = LogicalRect::new(-1200., -650., 864., 566.);
+        let mut retina = frame_of(bounds, fake_jpeg(1024, 670));
+        retina.display.backing_scale_x = 2.;
+        retina.display.backing_scale_y = 2.;
+        let mut s = ClaudeSession::new(&config());
+        s.push_frame(&retina).unwrap();
+        assert!(matches!(
+            s.begin_turn("Click Save."),
+            Err(ModelSessionError::Capability(_))
+        ));
+        // The same Retina capture, after the host's conversion, is accepted.
+        s.push_frame(&host_normalized(&retina)).unwrap();
+        let (_, body) = s.begin_turn("Click Save.").unwrap();
+        assert!(mentions(&body, "x=-1200 y=-650 width=864 height=566"));
+    }
+
+    /// The host-side step the contract requires before `push_frame`: resample the overview
+    /// to one pixel per logical point. `fake_jpeg` stands in for the resampled image.
+    fn host_normalized(f: &CaptureFramePacket) -> CaptureFramePacket {
+        let b = f.display.bounds;
+        let mut out = f.clone();
+        out.frame_id += 1;
+        out.overview_jpeg = fake_jpeg(b.width as u16, b.height as u16);
+        out
     }
 
     #[test]
