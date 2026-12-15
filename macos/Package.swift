@@ -5,12 +5,14 @@ let package = Package(
     name: "FreeDiveMac",
     platforms: [.macOS(.v14)],
     products: [
+        .executable(name: "FreeDiveBench", targets: ["FreeDiveBench"]),
         .library(name: "FreeDiveMacCore", targets: ["FreeDiveMacCore"]),
         .executable(name: "FreeDiveMacHost", targets: ["FreeDiveMacHost"]),
         .executable(name: "FreeDiveMacCoreTests", targets: ["FreeDiveMacCoreTests"])
     ],
     targets: [
         .target(name: "FreeDiveMacCore"),
+        .executableTarget(name: "FreeDiveBench", dependencies: ["FreeDiveMacCore"]),
         .executableTarget(
             name: "FreeDiveMacHost",
             dependencies: ["FreeDiveMacCore"]

@@ -1,6 +1,8 @@
 //! Headless mock test harness exercising the portable Rust safety, memory, and tool contracts.
 //! (Production macOS runtime links the Rust core into the signed `FreeDive.app` Swift host via C-ABI.)
 
+mod bench;
+
 use fd_driver_mock::MockOsDriver;
 use fd_executor::BurstExecutor;
 use fd_memory::FourTierMemory;
@@ -60,5 +62,15 @@ async fn main() {
         hot_frames = memory.hot_frames().len(),
         registered_tools = tools.as_array().map(Vec::len).unwrap_or(0),
         "free-dive headless mock harness smoke check passed"
+    );
+
+    let mock = bench::summarize(&bench::run_mock(0..20, 3));
+    assert_eq!(mock.first_try_successes, mock.steps);
+    println!("mock benchmark, 20 runs x 3 steps\n{mock}");
+    let fixture = bench::parse_jsonl(include_str!("../fixtures/failed_step_and_approval.jsonl"))
+        .expect("fixture parses");
+    println!(
+        "fixture replay, one failed step and one approval wait\n{}",
+        bench::summarize(&fixture)
     );
 }

@@ -49,7 +49,12 @@ node --test ui/overlay/overlay.test.mjs
 swift build --package-path macos
 swift run --package-path macos FreeDiveMacCoreTests
 swift run --package-path macos FreeDiveMacHost --smoke-check
+
+# 4. Open the local benchmark window with a repeatable layout
+swift run --package-path macos FreeDiveBench --seed 42
 ```
+
+See [the benchmark guide](macos/BENCHMARK.md) for replay instructions, example results and the JSON event format.
 
 ## License
 
