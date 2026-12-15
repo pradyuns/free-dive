@@ -35,9 +35,9 @@ def replay(seed, *flags):
     targets = [row for row in rows if row["task"] == "Targets"]
     assert [row["event"] for row in targets] == [
         "start", "hit/" + targets[0]["expected"], "hit/" + targets[1]["expected"],
-        "miss/background", "miss/dragOff", "reset",
+        "miss/background", "miss/dragOff", "miss/dragOff", "reset",
     ]
-    assert [row["hits"] for row in targets] == [0, 1, 2, 2, 2, 0]
+    assert [row["hits"] for row in targets] == [0, 1, 2, 2, 2, 2, 0]
     assert targets[0]["targets"] == targets[-1]["targets"]
     board = [row for row in rows if row["task"] == "Board"]
     assert [row["stateID"] for row in board] == [0, 1]

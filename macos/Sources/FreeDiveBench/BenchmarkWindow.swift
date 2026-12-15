@@ -372,26 +372,27 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
         emit("reset")
     }
 
+    // Only gaps inside the play area count as background.
+    private func targetID(for event: NSEvent) -> String? {
+        let point = canvas.convert(event.locationInWindow, from: nil)
+        guard CGRect(x: 32, y: 174, width: 536, height: 336).contains(point) else { return nil }
+        return trial.targets.first { $0.frame.contains(point) }?.id ?? "background"
+    }
+
     override func sendEvent(_ event: NSEvent) {
         // Track the entire press here. NSButton would otherwise consume the
         // release and silently drop attempts that end outside its bounds.
         if page == .targets {
             switch event.type {
             case .leftMouseDown:
-                pressedTarget = nil
-                let point = canvas.convert(event.locationInWindow, from: nil)
-                if CGRect(x: 32, y: 174, width: 536, height: 336).contains(point) {
-                    pressedTarget = trial.targets.first { $0.frame.contains(point) }?.id ?? "background"
-                    return
-                }
+                pressedTarget = targetID(for: event)
+                if pressedTarget != nil { return }
             case .leftMouseDragged where pressedTarget != nil:
                 return
             case .leftMouseUp:
                 if let pressed = pressedTarget {
                     pressedTarget = nil
-                    let point = canvas.convert(event.locationInWindow, from: nil)
-                    let released = trial.targets.first { $0.frame.contains(point) }?.id ?? "background"
-                    selectTarget(pressed == released ? pressed : "dragOff")
+                    selectTarget(targetID(for: event) == pressed ? pressed : "dragOff")
                     return
                 }
             default: break
@@ -481,6 +482,12 @@ extension BenchmarkWindow {
         pointer(.leftMouseDragged, gap)
         pointer(.leftMouseUp, gap)
         precondition(trial.hits == 2 && trial.round == 4)
+        let resetButton = canvas.subviews.compactMap { $0 as? NSButton }.first { $0.action == #selector(reset) }!
+        let resetCenter = CGPoint(x: resetButton.frame.midX, y: resetButton.frame.midY)
+        pointer(.leftMouseDown, gap)
+        pointer(.leftMouseDragged, resetCenter)
+        pointer(.leftMouseUp, resetCenter)
+        precondition(trial.hits == 2 && trial.round == 5)
         precondition(selectors()[0] === pageSelector && originalTargets == targetButtons)
         for target in trial.targets { precondition(targetButtons[target.id]?.frame == target.frame) }
         key(15, "r", .command)

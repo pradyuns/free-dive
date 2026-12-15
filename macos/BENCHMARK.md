@@ -40,7 +40,7 @@ Each record describes state **after** the event. It includes the decimal string 
 
 Each entry in `targets` has `id`, `x`, `y`, `width` and `height` in logical points relative to the top left of the content area. Add the latest global `origin` to local positions, including after a `windowMoved` event. For Isle, the global center is `(origin.x + 462, origin.y + 211)`. Use captured pixel dimensions separately for Retina scaling.
 
-Pointer trials start on a primary press inside the play area. The window scores once on release. A release on the original button counts as a selection. A press and release on empty space logs `miss/background`. Ending on a different control or moving off a pressed target logs `miss/dragOff`. Non-pointer button activations are scored directly. Reset and page changes cancel pending presses.
+Pointer trials start on a primary press inside the play area. The window scores once on release. A release on the original button counts as a selection. A press and release in empty space inside the play area logs `miss/background`. Releasing outside the play area or on a different target logs `miss/dragOff`. Dragging from a gap onto Reset counts as one miss and leaves the run intact. Non-pointer button activations are scored directly. Reset and page changes cancel pending presses.
 
 The window keeps its navigation and reset controls across page changes. Target buttons move in place and board tiles update in place. Form controls persist through review, completion and reset. Switching pages or form scenarios replaces the page content, so refresh accessibility references then.
 
