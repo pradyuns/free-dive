@@ -101,8 +101,8 @@ pub struct WarmLedgerEntry {
 }
 
 const MAX_APP_LABEL_BYTES: usize = 64;
-const SECRET_LABELS: [&str; 8] = [
-    "password", "passcode", "passwd", "pin", "otp", "cvv", "token", "secret",
+const SECRET_LABELS: [&str; 11] = [
+    "password", "passcode", "passwd", "pwd", "pin", "otp", "code", "cvv", "ssn", "token", "secret",
 ];
 
 /// Rejects line breaks of any kind so the text cannot forge extra context lines.
@@ -113,7 +113,7 @@ fn is_single_line(text: &str) -> bool {
 }
 
 /// Flags labelled values (`password: x`, `pin=x`, `token is x`, `pin 4821`), digit runs of 6+
-/// that may continue across spaces or dashes (card numbers, one-time codes), and long
+/// that may continue across any separator (card numbers, one-time codes), and long
 /// letter-digit tokens (API keys). Plain numbers such as "2048" or "1080p" pass.
 /// shortcut: pattern-based, so an unlabelled password or short unlabelled PIN still passes;
 /// replace with the host's secure-input classifier once it exposes one.
@@ -141,7 +141,7 @@ fn longest_digit_run(text: &str) -> usize {
         if c.is_ascii_digit() {
             run += 1;
             best = best.max(run);
-        } else if !(matches!(c, ' ' | '-')
+        } else if !(!c.is_alphanumeric()
             && run > 0
             && chars.get(i + 1).is_some_and(char::is_ascii_digit))
         {
@@ -967,8 +967,11 @@ mod session_tests {
         }
         for goal in [
             "my pin 4821",
+            "enter code 4821",
             "enter code 123456",
             "card 4111-1111-1111-1111",
+            "card 4111.1111.1111.1111",
+            "card 4111/1111/1111/1111",
         ] {
             assert!(mem.set_active_goal("s1", goal).is_err(), "{goal}");
         }
