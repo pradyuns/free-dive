@@ -224,11 +224,18 @@ impl FourTierMemory {
     }
 
     /// Every stored frame predates the new generation, so a privacy change drops them all.
+    /// Raw ledger arguments may hold what the new policy hides, so only redacted history survives.
     pub fn advance_policy_generation(&mut self, policy_generation: u64) {
         if policy_generation <= self.policy_generation {
             return;
         }
         self.policy_generation = policy_generation;
+        if let Some(job) = self.begin_compaction() {
+            self.finish_compaction(job.run())
+                .expect("job built from current state");
+        }
+        self.warm_ledger.clear();
+        self.warm_bytes_used = 0;
         self.hot_frames.clear();
         self.hot_bytes_used = 0;
         self.vault_order.clear();
@@ -302,6 +309,9 @@ impl FourTierMemory {
         self.hot_bytes_used = 0;
         self.warm_ledger.clear();
         self.warm_bytes_used = 0;
+        // Skipping a sequence number makes any in-flight compaction stale, even if the next
+        // session reuses this session ID.
+        self.next_warm_seq += 1;
         self.compacted_through_seq = self.next_warm_seq - 1;
         self.vault_order.clear();
         self.keyframe_vault.clear();
@@ -626,6 +636,37 @@ mod session_tests {
         mem.finish_compaction(newer.run()).unwrap();
         assert_eq!(mem.finish_compaction(older.run()), Err(ContextError::Stale));
         assert!(mem.cold_summary().contains("scroll"));
+    }
+
+    #[test]
+    fn compaction_from_ended_session_is_rejected_when_session_id_is_reused() {
+        let mut mem = session_mem();
+        mem.record_warm_event(entry(1_000, "click(1, 2)", None));
+        let first = mem.begin_compaction().unwrap();
+        mem.finish_compaction(first.run()).unwrap();
+        let leftover = mem.begin_compaction().unwrap();
+        mem.begin_session("s1");
+        assert_eq!(
+            mem.finish_compaction(leftover.run()),
+            Err(ContextError::Stale)
+        );
+        assert!(mem.cold_summary().is_empty());
+    }
+
+    #[test]
+    fn privacy_change_keeps_only_redacted_history() {
+        let mut mem = session_mem();
+        mem.set_active_goal("log in");
+        mem.record_warm_event(entry(
+            1_000,
+            "type_text(\"hunter2\")",
+            Some("my pin is 9921"),
+        ));
+        mem.advance_policy_generation(2);
+        assert!(mem.render_warm_context().is_empty());
+        let ctx = mem.rollover_context();
+        assert!(ctx.contains("log in") && ctx.contains("type_text"));
+        assert!(!ctx.contains("hunter2") && !ctx.contains("9921"));
     }
 
     #[test]
