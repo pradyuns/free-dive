@@ -1,0 +1,88 @@
+import Foundation
+
+enum DesktopStep: String, Sendable, CaseIterable {
+    case up = "scroll up", down = "scroll down", next = "next tab", previous = "previous tab"
+    var tab: Bool { self == .next || self == .previous }
+
+    static func parse(_ text: String) -> [Self]? {
+        var words = text.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if words.hasSuffix(".") { words.removeLast() }
+        let parts = words.components(separatedBy: " then ")
+        let steps = parts.compactMap(Self.init(rawValue:))
+        return (1...4).contains(parts.count) && steps.count == parts.count ? steps : nil
+    }
+}
+
+// The title is for local confirmation only. Never log it or send it to a provider.
+struct DesktopState: Equatable, Sendable {
+    let title: String
+    let document: Int
+    let tabs: [Int]
+    let selection: Int?
+    let scrollbar: Int?
+    let position: Double?
+    let emptyEditor: Int?
+
+    func destination(_ step: DesktopStep) throws -> Double {
+        if step.tab {
+            guard let selection, tabs.indices.contains(selection) else { throw DesktopError.unavailable }
+            let next = selection + (step == .next ? 1 : -1)
+            guard tabs.indices.contains(next) else { throw DesktopError.boundary }
+            return Double(next)
+        }
+        guard let position, scrollbar != nil, (0...1).contains(position) else { throw DesktopError.unavailable }
+        let next = min(1, max(0, position + (step == .down ? 0.15 : -0.15)))
+        guard abs(next - position) > 0.001 else { throw DesktopError.boundary }
+        return next
+    }
+
+    func verifies(_ step: DesktopStep, from before: Self, target: Double) -> Bool {
+        if step.tab { return tabs == before.tabs && selection == Int(target) }
+        guard let position, let old = before.position else { return false }
+        return document == before.document && tabs == before.tabs && selection == before.selection &&
+            scrollbar == before.scrollbar && abs(position - target) < min(0.015, abs(target - old) / 2)
+    }
+}
+
+enum DesktopError: String, Error {
+    case permission = "Allow Accessibility for Free Dive in System Settings, then connect again."
+    case window = "Open one standard window in the selected app and connect again."
+    case changed = "The target changed. Reconnect before continuing."
+    case unavailable = "No unique supported control here. Try TextEdit or a standard tab bar."
+    case boundary = "Already at the edge. No change made."
+    case unverified = "Couldn’t verify the change. Check the window before retrying."
+    case notEmpty = "Use an empty, unsaved TextEdit document."
+}
+
+protocol DesktopSurface: Actor {
+    func inspect() throws -> DesktopState
+    func perform(_ step: DesktopStep, before: DesktopState, target: Double) throws
+    func write(_ text: String, before: DesktopState) throws
+}
+
+enum DesktopPlan {
+    static func execute(_ steps: [DesktopStep], on surface: any DesktopSurface, starting: DesktopState,
+                        verified: @MainActor @Sendable (Int) -> Void) async throws -> DesktopState {
+        guard (1...4).contains(steps.count) else { throw DesktopError.unavailable }
+        var state = starting
+        for (index, step) in steps.enumerated() {
+            try Task.checkCancellation()
+            let target = try state.destination(step)
+            try await surface.perform(step, before: state, target: target)
+            let end = ContinuousClock.now + .milliseconds(450)
+            while true {
+                try Task.checkCancellation()
+                let observed = try await surface.inspect()
+                if observed.verifies(step, from: state, target: target) {
+                    state = observed
+                    break
+                }
+                guard observed == state, ContinuousClock.now < end else { throw DesktopError.unverified }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try Task.checkCancellation()
+            await verified(index + 1)
+        }
+        return state
+    }
+}

@@ -8,6 +8,17 @@ final class Pilot: ObservableObject {
     private let bridge: IntentBridge
     private let driver = Driver(Conversation(names: ["Alice", "Ben", "Sam", "Sam"]))
     @Published var command = ""
+    @Published private(set) var target: PilotTarget = .sample
+    @Published private(set) var connection: DesktopState?
+    @Published private(set) var watching = false
+    @Published private(set) var changes = 0
+    @Published private(set) var proposal = ""
+    @Published private(set) var pendingText = ""
+    @Published private(set) var remote = false
+    private var surface: (any DesktopSurface)?
+    private let visual = PilotVisual()
+    private var visualWork: Task<Void, Never>?
+    private var insertUntil: ContinuousClock.Instant?
     @Published private(set) var message = Message(thread: "", body: "")
     @Published private(set) var sent: Message?
     @Published private(set) var review = false
@@ -39,15 +50,18 @@ final class Pilot: ObservableObject {
     }
 
     private enum Event: String {
+        case navigate, attached, detached, watchOn, watchOff, planStart, planReady, planFailed
+        case actionStart, stepVerified, targetChanged, actionFailed, confirmedInsert, insertVerified
         case flagged, opened, closed, typed, permission, denied, unavailable, listening, released, recognized, failed, starting, inputFailed
         case stale, stopped, expired, approving, simulated, withheld, drafted, reviewing, cancelled
         case prepare, review, cancel, hold, mismatch, timedOut, bridgeFailed
     }
 
-    private func record(_ event: Event, audioFault: Microphone.Fault? = nil) {
+    private func record(_ event: Event, audioFault: Microphone.Fault? = nil, desktopFault: DesktopError? = nil) {
         guard logging else { return }
         var row: [String: Any] = ["v": 2, "seq": sequence, "turn": turn, "ms": ms(now()-start),
             "event": event.rawValue, "revision": driver.ui.revision, "simulatedSends": sendCount]
+        if let desktopFault { row["desktopFault"] = String(describing: desktopFault) }
         if let audioFault { row["audioFault"] = audioFault.rawValue }
         do {
             var data = try JSONSerialization.data(withJSONObject: row, options: .sortedKeys)
@@ -64,6 +78,10 @@ final class Pilot: ObservableObject {
     }
 
     private func invalidate() {
+        proposal = ""
+        pendingText = ""
+        remote = false
+        insertUntil = nil
         startingMic = false
         marked = false
         checkingAccess = false
@@ -81,12 +99,14 @@ final class Pilot: ObservableObject {
     }
 
     func stop() {
+        stopVisual()
         invalidate()
         status = "Stopped. No pending approval."
         record(.stopped)
     }
 
     func shutdown() {
+        stopVisual()
         invalidate()
         record(.closed)
         try? file.close()
@@ -101,7 +121,7 @@ final class Pilot: ObservableObject {
         accept(text, for: turn)
     }
 
-    func accept(_ text: String, for token: Int) {
+    func accept(_ text: String, for token: Int, voice: Bool = false) {
         guard token == turn else { record(.stale); return }
         deadline?.cancel()
         microphone = nil
@@ -115,10 +135,15 @@ final class Pilot: ObservableObject {
         do {
             let scope = try bridge.assess(Final(text: text, start: t, speechEnd: nil, received: t, maxLateMs: nil))
             switch scope {
+            case "navigate": record(.navigate)
             case "prepare": record(.prepare)
             case "review": record(.review)
             case "cancel": record(.cancel)
             default: record(.hold)
+            }
+            if target != .sample {
+                routeDesktop(text, scope: scope, isVoice: voice)
+                return
             }
             let result = driver.apply(text, scope: scope)
             message = driver.ui.current
@@ -231,7 +256,7 @@ final class Pilot: ObservableObject {
                 guard token == turn else { mic.cancel(); return }
                 guard !listening else { throw Failure("Recognition ended before Finish") }
                 record(.recognized)
-                accept(text, for: token)
+                accept(text, for: token, voice: true)
             } catch {
                 guard turn == token else { return }
                 mic.cancel()
@@ -273,5 +298,220 @@ final class Pilot: ObservableObject {
         record(.released)
         timeout(turn, seconds: 8)
         microphone?.finish()
+    }
+}
+
+extension Pilot {
+    func choose(_ destination: PilotTarget) {
+        stop()
+        surface = nil
+        connection = nil
+        do { try bridge.newTarget() }
+        catch { status = "Local intent check failed. Restart the app."; return }
+        target = destination
+        finalText = ""
+        command = ""
+        status = destination == .sample ? "Simulation only." : "Open the intended window, then click Connect."
+        record(.detached)
+    }
+
+    func connect() {
+        let kind = target
+        choose(kind)
+        guard kind != .sample, AXIsProcessTrusted() else { failed(DesktopError.permission, turn); return }
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: kind.bundle)
+        guard apps.count == 1, let app = apps.first else { failed(DesktopError.window, turn); return }
+        let selected = MacSurface(pid: app.processIdentifier, kind: kind)
+        busy = true
+        let token = turn
+        work = Task {
+            do {
+                let state = try await selected.connect()
+                guard token == turn else { return }
+                attach(selected, state: state, kind: kind)
+            } catch { failed(error, token) }
+        }
+    }
+
+    func attach(_ selected: any DesktopSurface, state: DesktopState, kind: PilotTarget) {
+        surface = selected
+        connection = state
+        target = kind
+        busy = false
+        status = "Connected to \(kind.rawValue). Run acts on this window."
+        record(.attached)
+    }
+
+    func stopVisual() {
+        visualWork?.cancel()
+        visualWork = nil
+        visual.stop()
+        if watching { record(.watchOff) }
+        watching = false
+        changes = 0
+    }
+
+    func toggleVisual() {
+        if watching { stopVisual(); return }
+        guard let mac = surface as? MacSurface, let baseline = connection, target == .textEdit else { return }
+        watching = true
+        record(.watchOn)
+        visualWork = Task {
+            do {
+                let id = try await mac.visualID()
+                try Task.checkCancellation()
+                try await visual.start(pid: mac.pid, windowID: id, validate: {
+                    guard let fresh = try? await mac.inspect() else { return false }
+                    return fresh.document == baseline.document && fresh.selection == baseline.selection
+                }) { [weak self] changed in
+                    guard let self else { return }
+                    if changed { changes += 1 }
+                    else { stopVisual(); status = "Window observation stopped. Check scope and Screen Recording permission." }
+                }
+                try await Task.sleep(for: .seconds(30))
+                stopVisual()
+            } catch {
+                guard !Task.isCancelled else { return }
+                stopVisual()
+                status = "Couldn’t watch this window. Check Screen Recording permission."
+            }
+        }
+    }
+
+    private func failed(_ error: Error, _ token: Int) {
+        guard token == turn else { return }
+        stopVisual()
+        busy = false
+        let reason = error as? DesktopError ?? .unverified
+        status = reason.rawValue
+        if [.window, .changed, .unverified, .permission].contains(reason) {
+            surface = nil
+            connection = nil
+            record(.targetChanged)
+        }
+        record(.actionFailed, desktopFault: reason)
+    }
+
+    private func routeDesktop(_ text: String, scope: String, isVoice: Bool) {
+        guard surface != nil, connection != nil else { status = "Connect a window first."; return }
+        if scope == "cancel" || ["stop", "cancel"].contains(text.lowercased()) { stop(); return }
+        if scope == "navigate", let steps = DesktopStep.parse(text) {
+            // Spoken "tap" has previously decoded as "tab". Require a separate choice.
+            if isVoice && steps.contains(where: \.tab) {
+                proposal = steps.map(\.rawValue).joined(separator: " then ")
+                status = "Check the tab request before running it."
+                return
+            }
+            execute(steps)
+            return
+        }
+        if target == .textEdit, scope == "prepare", text.lowercased().hasPrefix("draft text "),
+           connection?.emptyEditor != nil {
+            let body = String(text.dropFirst("draft text ".count))
+            if !body.trimmingCharacters(in: .whitespaces).isEmpty {
+                pendingText = body
+                let token = turn
+                let until = ContinuousClock.now + .seconds(30)
+                insertUntil = until
+                deadline = Task { [weak self] in
+                    do { try await Task.sleep(until: until, clock: .continuous) } catch { return }
+                    guard let self, token == turn, insertUntil == until else { return }
+                    expireInsert()
+                }
+                status = "Check the draft before inserting it into the empty TextEdit window."
+                record(.drafted)
+                return
+            }
+        }
+        status = "Held. Try a listed command or request a navigation suggestion."
+        record(.withheld)
+    }
+
+    private func expireInsert() {
+        invalidate()
+        status = "Insert expired. Repeat the request to try again."
+        record(.expired)
+    }
+
+    func insertDraft() {
+        guard !pendingText.isEmpty, let surface, let before = connection, !busy else { return }
+        guard let insertUntil, ContinuousClock.now < insertUntil else { expireInsert(); return }
+        deadline?.cancel()
+        self.insertUntil = nil
+        let text = pendingText
+        pendingText = ""
+        stopVisual()
+        busy = true
+        let token = turn
+        record(.confirmedInsert)
+        work = Task {
+            do {
+                try await surface.write(text, before: before)
+                guard token == turn else { return }
+                busy = false
+                status = "Verified the text in TextEdit. Reconnect for the next command."
+                self.surface = nil
+                connection = nil
+                record(.insertVerified)
+            } catch {
+                failed(error, token)
+                if token == turn && error as? DesktopError == .unverified {
+                    status = "Text may already be inserted. Check TextEdit before retrying."
+                }
+            }
+        }
+    }
+
+    private func execute(_ steps: [DesktopStep]) {
+        guard let surface, let before = connection else { return }
+        let token = turn
+        busy = true
+        record(.actionStart)
+        work = Task {
+            do {
+                let after = try await DesktopPlan.execute(steps, on: surface, starting: before) { [weak self] count in
+                    guard let self, token == self.turn else { return }
+                    self.status = "Verified \(count) of \(steps.count) steps."
+                    self.record(.stepVerified)
+                }
+                guard token == turn else { return }
+                connection = after
+                busy = false
+            } catch { failed(error, token) }
+        }
+    }
+
+    func useProposal() {
+        guard !proposal.isEmpty, !busy else { return }
+        command = proposal
+        submit()
+    }
+
+    func suggest(_ text: String, apiModel: String, key: String) {
+        guard !text.isEmpty, text.utf8.count <= 1024, target != .sample, !key.isEmpty, !busy else { return }
+        invalidate()
+        let token = turn
+        finalText = text
+        remote = true
+        status = "Preparing a suggestion. No actions will run."
+        record(.planStart)
+        busy = true
+        work = Task {
+            do {
+                let actions = try await PilotPlanner.plan(request: text, model: apiModel, key: key)
+                guard turn == token else { return }
+                proposal = actions.joined(separator: " then ")
+                busy = false
+                remote = false
+                status = proposal.isEmpty ? "No API suggestion." : "Check the proposed steps before running."
+                record(.planReady)
+            } catch {
+                guard turn == token else { return }
+                remote = false
+                busy = false
+                status = "Couldn’t obtain a plan. No action taken."
+                record(.planFailed)
+            }
+        }
     }
 }

@@ -12,6 +12,10 @@ final class IntentBridge {
         try child.run()
     }
 
+    func newTarget() throws {
+        try input.fileHandleForWriting.write(contentsOf: Data("new-target\n".utf8))
+    }
+
     func assess(_ final: Final) throws -> String {
         let timestamp = (final.speechEnd ?? final.received) / 1_000_000
         let text = final.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")

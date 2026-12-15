@@ -6,9 +6,17 @@ struct PilotView: View {
     private let accent = Color(red: 0.02, green: 0.46, blue: 0.42)
     private var input: Binding<String> {
         Binding(get: { model.command }, set: {
-            if model.review || model.busy { model.stop() }
+            if model.review || model.busy || !model.proposal.isEmpty || !model.pendingText.isEmpty { model.stop() }
             model.command = $0
         })
+    }
+
+    private var examples: [String] {
+        switch model.target {
+        case .sample: ["Draft a message to Alice saying see you soon", "Send a message to Ben saying hello"]
+        case .textEdit: ["Draft text hello world", "Scroll down", "Scroll up"]
+        case .safari: ["Next tab", "Previous tab", "Scroll down then scroll up"]
+        }
     }
 
     var body: some View {
@@ -17,13 +25,19 @@ struct PilotView: View {
                 Image(systemName: "waveform.circle.fill").font(.system(size: 32)).foregroundStyle(accent)
                 Text("Free Dive").font(.title.bold())
                 Spacer()
-                Label(model.startingMic ? "Starting mic…" : model.listening ? "Listening" : model.busy ? "Working locally" : "Mic off",
+                if model.watching { Label("Window watch", systemImage: "eye.fill").foregroundStyle(.orange) }
+                Label(model.remote ? "OpenRouter" : model.startingMic ? "Starting mic…" : model.listening ? "Listening" : model.busy ? "Working locally" : "Mic off",
                       systemImage: model.startingMic || model.listening ? "mic.fill" : "lock.fill")
                     .foregroundStyle(model.startingMic || model.listening ? Color.orange : Color.secondary)
             }
-            Text("Local test · Only the sample conversation below can change.").foregroundStyle(.secondary)
+            Picker("Target", selection: Binding(get: { model.target }, set: { model.choose($0) })) {
+                ForEach(PilotTarget.allCases, id: \.self) { target in Text(target.rawValue).tag(target) }
+            }.pickerStyle(.segmented).labelsHidden()
+            Text(model.target == .sample ? "Simulation · Only the sample conversation can change."
+                 : "Real window · Run or Finish can navigate the connected app. Escape stops the next step.")
+                .foregroundStyle(.secondary)
             HStack {
-                TextField("Draft a message to Alice saying see you soon", text: input)
+                TextField(examples[0], text: input)
                     .textFieldStyle(.roundedBorder).onSubmit { model.submit() }
                     .disabled(model.busy)
                 Button("Run") { model.submit() }.disabled(model.command.isEmpty || model.busy)
@@ -34,8 +48,8 @@ struct PilotView: View {
             }.controlSize(.large)
             HStack {
                 Text("Try").foregroundStyle(.secondary)
-                ForEach(["Draft a message to Alice saying see you soon", "Send a message to Ben saying hello"], id: \.self) { example in
-                    Button(example.hasPrefix("Draft") ? "Draft to Alice" : "Send to Ben") { input.wrappedValue = example }
+                ForEach(examples, id: \.self) { example in
+                    Button(model.target == .sample ? (example.hasPrefix("Draft") ? "Draft to Alice" : "Send to Ben") : example) { input.wrappedValue = example }
                 }
             }.disabled(model.busy)
             VStack(alignment: .leading, spacing: 7) {
@@ -43,37 +57,43 @@ struct PilotView: View {
                 Text(model.finalText.isEmpty ? "No request yet" : model.finalText).lineLimit(2)
                 Text(model.status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            Divider()
-            HStack {
-                Text("Sample conversation").font(.headline)
-                Spacer()
-                Text("Simulated sends  \(model.sendCount)").monospacedDigit().foregroundStyle(.secondary)
-            }
-            VStack(alignment: .leading, spacing: 12) {
-                Label(model.message.thread.isEmpty ? "No contact selected" : model.message.thread.capitalized,
-                      systemImage: "person.crop.circle.fill").font(.title3.weight(.medium))
+            if model.target != .sample {
                 ScrollView {
-                    Text(model.message.body.isEmpty ? "No draft" : model.message.body)
-                        .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-                }.frame(height: 68)
-                if model.review {
-                    HStack {
-                        Button("Cancel") { model.stop() }
-                        Spacer()
-                        Button("Simulate send to " + model.message.thread.capitalized) { model.approve() }
-                            .buttonStyle(.borderedProminent).tint(accent)
-                    }
+                    DesktopPanel(model: model).id(model.target)
                 }
-            }.padding(18).background(.background, in: RoundedRectangle(cornerRadius: 14))
-            if let sent = model.sent {
-                Text("Last simulation · \(sent.thread.capitalized) — \(sent.body)").lineLimit(2)
+            } else {
+                Divider()
+                HStack {
+                    Text("Sample conversation").font(.headline)
+                    Spacer()
+                    Text("Simulated sends  \(model.sendCount)").monospacedDigit().foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 12) {
+                    Label(model.message.thread.isEmpty ? "No contact selected" : model.message.thread.capitalized,
+                          systemImage: "person.crop.circle.fill").font(.title3.weight(.medium))
+                    ScrollView {
+                        Text(model.message.body.isEmpty ? "No draft" : model.message.body)
+                            .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                    }.frame(height: 68)
+                    if model.review {
+                        HStack {
+                            Button("Cancel") { model.stop() }
+                            Spacer()
+                            Button("Simulate send to " + model.message.thread.capitalized) { model.approve() }
+                                .buttonStyle(.borderedProminent).tint(accent)
+                        }
+                    }
+                }.padding(18).background(.background, in: RoundedRectangle(cornerRadius: 14))
+                if let sent = model.sent {
+                    Text("Last simulation · \(sent.thread.capitalized) — \(sent.body)").lineLimit(2)
+                }
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
             Divider()
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("On this Mac only").fontWeight(.semibold)
-                    Text("No screen capture or cloud calls. No message text in logs.")
+                    Text(model.remote ? "Sharing request text" : "Local by default").fontWeight(.semibold)
+                    Text("No audio, images, or request text in logs.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -83,7 +103,7 @@ struct PilotView: View {
                     NSWorkspace.shared.activateFileViewerSelecting([model.log])
                 }.disabled(!model.logging)
             }
-        }.padding(28).frame(width: 680, height: 610, alignment: .topLeading)
+        }.padding(28).frame(width: 680, height: 680, alignment: .topLeading)
     }
 }
 
@@ -95,7 +115,7 @@ final class PilotWindow: NSObject, NSWindowDelegate, NSApplicationDelegate {
         self.model = model
         window = NSWindow(contentViewController: NSHostingController(rootView: PilotView(model: model)))
         super.init()
-        window.title = "Free Dive · Local test"
+        window.title = "Free Dive · Pilot"
         window.styleMask = [.titled, .closable, .miniaturizable]
         window.isRestorable = false
         window.isReleasedWhenClosed = false
@@ -118,7 +138,10 @@ final class PilotWindow: NSObject, NSWindowDelegate, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
     func windowDidResignKey(_ notification: Notification) {
-        if !model.checkingAccess && (model.busy || model.review) { model.stop() }
+        if model.watching { model.stopVisual() }
+        if !model.checkingAccess && (model.busy || model.review || !model.proposal.isEmpty || !model.pendingText.isEmpty) {
+            model.stop()
+        }
     }
     func windowWillClose(_ notification: Notification) { NSApp.terminate(nil) }
     func applicationWillTerminate(_ notification: Notification) { model.shutdown() }

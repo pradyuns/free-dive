@@ -50,6 +50,10 @@ func checkPilot(_ bridge: String) async throws {
     precondition(data.components(separatedBy: "flagged").count == 2)
     precondition(data.contains("stale") && data.contains("simulated"))
     if let output = ProcessInfo.processInfo.environment["FD_PILOT_RENDER"] {
+        let target = TestSurface()
+        model.choose(.textEdit)
+        model.attach(target, state: await target.inspect(), kind: .textEdit)
+        try await run("Draft text hello world")
         let view = NSHostingView(rootView: PilotView(model: model).background(Color(nsColor: .windowBackgroundColor)))
         view.frame = CGRect(origin: .zero, size: view.fittingSize)
         view.layoutSubtreeIfNeeded()
@@ -58,6 +62,7 @@ func checkPilot(_ bridge: String) async throws {
         try rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: output))
     }
     model.shutdown()
+    try await checkDesktop(bridge)
     print("Connected workflow, interruption, stale result, one-shot approval and log checks passed")
 }
 
@@ -68,7 +73,8 @@ func checkAudioPilot(_ bridge: String) async throws {
     defer { try? FileManager.default.removeItem(at: dir) }
     let model = try Pilot(path: bridge, log: dir.appendingPathComponent("events.jsonl"))
     defer { model.shutdown() }
-    for (i, request) in ["Draft a message to Alice saying see you soon", "Send a message to Ben saying hello"].enumerated() {
+    let target = TestSurface()
+    for (i, request) in ["Draft a message to Alice saying see you soon", "Send a message to Ben saying hello", "Scroll down"].enumerated() {
         let clip = try DictationClip(request, directory: dir, index: i)
         let mic = Microphone()
         let result = Task { try await mic.recognize() }
@@ -83,7 +89,20 @@ func checkAudioPilot(_ bridge: String) async throws {
         mic.finish()
         mic.replay([0], offset: 0) // A callback after release must be ignored.
         let text = try await result.value
-        model.accept(text, for: model.turn)
+        if i == 2 {
+            model.choose(.textEdit)
+            model.attach(target, state: await target.inspect(), kind: .textEdit)
+            model.accept(text, for: model.turn, voice: true)
+            let endTime = ContinuousClock.now + .seconds(2)
+            while model.busy && ContinuousClock.now < endTime { try await Task.sleep(for: .milliseconds(1)) }
+            let actions = await target.actions
+            guard actions == [.down], model.connection?.position == 0.55, !model.busy else {
+                throw Failure("Synthetic speech navigation failed")
+            }
+            print("Speech to verified simulated scroll ms after finish", ms(now()-end))
+            continue
+        }
+        model.accept(text, for: model.turn, voice: true)
         let expected = i == 0 ? Message(thread: "alice", body: "see you soon") : Message(thread: "ben", body: "hello")
         guard model.message == expected, model.review == (i == 1), model.sendCount == 0 else {
             throw Failure("Synthetic outcome mismatch at turn " + String(i))

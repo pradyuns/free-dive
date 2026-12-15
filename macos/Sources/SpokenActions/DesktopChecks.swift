@@ -1,0 +1,134 @@
+import Foundation
+
+actor TestSurface: DesktopSurface {
+    enum Mode { case normal, drift, ignore, wrong, pause, failedReadback }
+    let mode: Mode
+    var actions = [DesktopStep]()
+    var body = ""
+    var document = 7
+    var position = 0.4
+    var index = 1
+    init(_ mode: Mode = .normal) { self.mode = mode }
+
+    func inspect() -> DesktopState {
+        DesktopState(title: "Untitled", document: document, tabs: [4, 5, 6], selection: index, scrollbar: 10,
+                     position: position, emptyEditor: body.isEmpty ? 9 : nil)
+    }
+
+    func changeWindow() { document += 1 }
+
+    func perform(_ step: DesktopStep, before: DesktopState, target: Double) throws {
+        guard inspect() == before else { throw DesktopError.changed }
+        try Task.checkCancellation()
+        actions.append(step)
+        if mode == .ignore || mode == .pause { return }
+        if step.tab { index = Int(target) }
+        else { position = mode == .wrong ? 0.01 : target }
+        if mode == .drift { document += 1 }
+    }
+
+    func write(_ text: String, before: DesktopState) throws {
+        guard before == inspect(), body.isEmpty else { throw DesktopError.notEmpty }
+        body = text
+        if mode == .failedReadback { throw DesktopError.unverified }
+    }
+}
+
+@MainActor
+func checkDesktop(_ bridge: String) async throws {
+    try PilotVisual.check()
+    try await PilotPlanner.check()
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: file) }
+    let model = try Pilot(path: bridge, log: file)
+    defer { model.shutdown() }
+
+    func settle() async throws {
+        let end = ContinuousClock.now + .seconds(3)
+        while model.busy && ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(5)) }
+        precondition(!model.busy)
+    }
+    func run(_ text: String) async throws {
+        try await Task.sleep(for: .milliseconds(2))
+        model.command = text
+        model.submit()
+        try await settle()
+    }
+    let target = TestSurface()
+    try await run("Send a message to Alice saying test")
+    precondition(model.review)
+    model.choose(.textEdit)
+    precondition(!model.review)
+    model.attach(target, state: await target.inspect(), kind: .textEdit)
+    try await run("Scroll down then next tab then previous tab then scroll up")
+    let actions = await target.actions
+    precondition(actions == [.down, .next, .previous, .up], "Full plan failed")
+    for invalid in ["Do not scroll down", "next tap", "scroll down then send", "next tab?", "tap",
+                    "scroll down then scroll down then scroll up then scroll up then next tab"] {
+        try await run(invalid)
+        let current = await target.actions
+        precondition(current == actions && model.proposal.isEmpty)
+    }
+    try await run("Draft text Exact test payload!")
+    let before = await target.body
+    precondition(before.isEmpty && model.pendingText == "Exact test payload!")
+    await target.changeWindow()
+    model.insertDraft()
+    try await settle()
+    let afterChange = await target.body
+    precondition(afterChange.isEmpty)
+    model.attach(target, state: await target.inspect(), kind: .textEdit)
+    try await run("Draft text Exact test payload!")
+    model.insertDraft()
+    try await settle()
+    let after = await target.body
+    precondition(after == "Exact test payload!" && model.connection == nil && model.sendCount == 0)
+
+    let uncertain = TestSurface(.failedReadback)
+    model.attach(uncertain, state: await uncertain.inspect(), kind: .textEdit)
+    try await run("Draft text test")
+    model.insertDraft()
+    try await settle()
+    model.insertDraft()
+    let contents = await uncertain.body
+    precondition(contents == "test" && model.connection == nil && model.status.contains("may already"))
+    model.attach(uncertain, state: await uncertain.inspect(), kind: .textEdit)
+    try await run("Draft text replacement")
+    precondition(model.pendingText.isEmpty)
+
+    let speech = TestSurface()
+    model.choose(.safari)
+    model.attach(speech, state: await speech.inspect(), kind: .safari)
+    try await Task.sleep(for: .milliseconds(2))
+    model.accept("Next tab", for: model.turn, voice: true)
+    let pending = await speech.actions
+    precondition(pending.isEmpty && model.proposal == "next tab")
+    try await Task.sleep(for: .milliseconds(2))
+    model.useProposal()
+    try await settle()
+    let approved = await speech.actions
+    precondition(approved == [.next])
+    model.choose(.textEdit)
+    for mode in [TestSurface.Mode.drift, .ignore, .wrong] {
+        let subject = TestSurface(mode)
+        model.attach(subject, state: await subject.inspect(), kind: .textEdit)
+        try await run("Scroll down then next tab")
+        let seen = await subject.actions
+        precondition(seen == [.down] && model.connection == nil, "Continued after unverified result")
+    }
+    let paused = TestSurface(.pause)
+    model.attach(paused, state: await paused.inspect(), kind: .safari)
+    model.command = "Scroll up then next tab"
+    model.submit()
+    let limit = ContinuousClock.now + .seconds(2)
+    while await paused.actions.isEmpty && ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(2)) }
+    model.stop()
+    try await Task.sleep(for: .milliseconds(40))
+    let seen = await paused.actions
+    precondition(seen == [.up] && !model.busy)
+    let log = try String(contentsOf: file, encoding: .utf8)
+    precondition(log.contains("unverified") && !log.contains("Untitled"))
+    precondition(!log.contains("payload") && !log.contains("Alice") && !log.contains("scroll"))
+    precondition(log.components(separatedBy: "stepVerified").count == 6)
+    print("Verified four ordered steps, cancellation, changed window, no-op, wrong readback, draft and privacy checks")
+}
