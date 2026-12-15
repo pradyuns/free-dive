@@ -19,6 +19,8 @@ None of the committed figures changed: re-summarizing the four traces gives iden
 
 Reproduce with `OPENROUTER_API_KEY=… cargo run -p fd-daemon -- realtime --trials 2 --frame-ms 1000` (and `--trials 1 --frame-ms 333`). Each run prints a batch ID, prefixes every `run_id` with it, and writes `<model>-<batch>.jsonl`. Re-summarize the committed traces offline with `cargo run -p fd-daemon -- realtime summarize crates/fd-daemon/fixtures/live/<file>.jsonl`.
 
+For a separate experiment on a stateful connection, add `--suppress-identical`. The default sends every frame at a 1000 ms interval. Use a positive integer for `--frame-ms`. The experiment sends the first image and every change, skipping at most two consecutive identical ticks before refreshing. At 333 ms per tick that is a nominal 999 ms between static images. Audio continues every 20 ms. Only successful image sends count toward frame age and frame totals. Batch IDs, run IDs and output filenames include `suppress-identical-refresh3-<interval>ms` for this mode. The fixture is static and cannot establish dynamic desktop accuracy or a latency improvement.
+
 ## Endpoint and settings actually used
 
 | | `openai/gpt-realtime-2.1` | `google/gemini-3.8-live` |
@@ -62,6 +64,8 @@ The instructions describe the screen as 960×540 logical points and ask for one 
 From the end of the final command's speech. `tool call*` and `first token*` count every complete call, right target or not. `Correct` and `effect` use the old first-click rule (see the review correction above), so they are upper bounds. Exactly-one-left-single-click correctness is unavailable until rerun. Setup runs from the connection attempt to `session.updated`.
 
 Frame age is **unavailable until rerun**: the traces do not show which frame the model used. `realtime summarize` still prints `frame_age_lb`, a lower bound from sending the newest frame before `response.created` to the validated call. That bound is skewed by when each provider sends `response.created`, so it does not compare providers.
+
+Both live and replayed summaries label `frame_mode` from the run IDs. All untagged run IDs, including legacy traces, are assumed to be `frame_mode=every-tick`. This label describes the send policy and does not confirm that every scheduled frame reached the provider. Empty summaries show `unknown`. With `suppress-identical-refresh3`, `frame_age_lb` grows between refreshes even when every pixel is unchanged. A larger bound can simply reflect fewer sends. Compare this metric only within the same provider, frame mode and tick interval. Split `mixed` summaries by mode first.
 
 Correction rows: `Correct` and `Effect` are unavailable until rerun, because the correction's onset was provider-dependent. Their latencies are reproduced as recorded, but they are not a provider comparison. The correction started when each provider's first reply began. The traces do not record that time; the click runs put it near 0.7 s after speech end for gpt (its recognition time) and 1.7–1.9 s for Gemini.
 
