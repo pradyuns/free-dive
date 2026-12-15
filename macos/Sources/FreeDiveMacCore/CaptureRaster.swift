@@ -10,6 +10,7 @@ struct FrameFingerprint: Equatable, Sendable {
     let overview: SHA256.Digest
     let detail: SHA256.Digest?
     let crop: CGRect?
+    let visibleElements: [CaptureElement]
 }
 
 struct CaptureRaster: Sendable {
@@ -102,7 +103,8 @@ struct CaptureRaster: Sendable {
             detail = try freeze(zoom)
             aligned = actual
         }
-        let fingerprint = FrameFingerprint(overview: small.digest, detail: detail?.digest, crop: aligned)
+        let fingerprint = FrameFingerprint(overview: small.digest, detail: detail?.digest,
+                                           crop: aligned, visibleElements: elements)
         return CaptureRaster(overview: small.image, detail: detail?.image, elements: elements,
                              generation: scope.generation, masks: masks, fingerprint: fingerprint)
     }

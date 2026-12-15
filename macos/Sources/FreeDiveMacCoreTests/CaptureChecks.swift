@@ -44,6 +44,17 @@ func checkCapturePolicy() async throws {
     precondition(gate.take(.prefill) != nil)
     try await offer(image(secret: 1))
     precondition(gate.take(.upload) == nil && gate.take(.prefill) == nil)
+    // AX churn behind a mask must not reveal activity through extra deliveries.
+    scope.elements = [visible]
+    observe()
+    try await offer(image(secret: 1))
+    precondition(gate.take(.upload) == nil && gate.take(.prefill) == nil, "Masked AX change triggered a delivery")
+    scope.elements = [hidden]
+    observe()
+    try await offer(image(secret: 1))
+    precondition(gate.take(.upload)?.elements == [] && gate.take(.prefill)?.elements == [])
+    scope.elements = [hidden, visible]
+    observe()
     try await offer(image(secret: 1), refresh: true)
     let refreshed = gate.take(.upload)!
     precondition(first.overview == refreshed.overview && first.detail == refreshed.detail)

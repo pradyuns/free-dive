@@ -105,10 +105,10 @@ package final class WindowCaptureGate {
 
     package init(selected: CaptureWindow) { self.selected = selected }
 
-    private func invalidate() {
+    private func invalidate(keepDeliveries: Bool = false) {
         active = nil
         queued.removeAll()
-        delivered.removeAll()
+        if !keepDeliveries { delivered.removeAll() }
         fingerprint = nil
         stagedAt = nil
         scope = nil
@@ -135,7 +135,12 @@ package final class WindowCaptureGate {
             suspended = false
             resumeRequested = false
         }
-        if scope != next { invalidate() }
+        if var previous = scope, previous != next {
+            // Always discard in-flight work. For AX-only changes the raster
+            // fingerprint compares visible elements after masking off-main.
+            previous.elements = next.elements
+            invalidate(keepDeliveries: previous == next)
+        }
         scope = next
     }
 
