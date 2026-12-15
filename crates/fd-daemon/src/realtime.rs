@@ -25,6 +25,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 
+mod turns;
+
 pub const ENDPOINT: &str = "wss://openrouter.ai/api/alpha/realtime";
 const AUTH_SCHEME: &str = "Bearer";
 const SAMPLE_RATE: usize = 24_000;
@@ -1086,10 +1088,21 @@ async fn send(ws: &mut Ws, v: &Value) -> Result<(), Box<dyn Error>> {
     Ok(ws.send(Message::text(v.to_string())).await?)
 }
 
+async fn open_session(request: Request, model: &Model) -> Result<Ws, Box<dyn Error>> {
+    let connect = tokio_tungstenite::connect_async(request);
+    let (mut ws, _) = tokio::time::timeout(Duration::from_secs(10), connect).await??;
+    send(&mut ws, &session_update(model)).await?;
+    Ok(ws)
+}
+
+fn model_request(endpoint: &str, model: &Model) -> Result<Request, Box<dyn Error>> {
+    let url = format!("{endpoint}?model={}", model.slug.replace('/', "%2F"));
+    Ok(url.into_client_request()?)
+}
+
 /// The WebSocket request for `model` at `endpoint`, authorized with `key`.
 fn connect_request(endpoint: &str, key: &str, model: &Model) -> Result<Request, Box<dyn Error>> {
-    let url = format!("{endpoint}?model={}", model.slug.replace('/', "%2F"));
-    let mut request = url.into_client_request()?;
+    let mut request = model_request(endpoint, model)?;
     request
         .headers_mut()
         .insert("Authorization", format!("{AUTH_SCHEME} {key}").parse()?);
@@ -1217,12 +1230,10 @@ async fn stream(
     origin: Instant,
 ) -> Result<Ws, Box<dyn Error>> {
     let now = || origin.elapsed().as_nanos() as u64;
-    let connect = tokio_tungstenite::connect_async(request);
-    let (mut ws, _) = tokio::time::timeout(Duration::from_secs(10), connect).await??;
+    let mut ws = open_session(request, model).await?;
     if audio.len() == 1 {
         trial.final_command_started();
     }
-    send(&mut ws, &session_update(model)).await?;
 
     let image = image_item(&format!("data:image/png;base64,{}", B64.encode(SCREEN_PNG)));
     let mut feed = FrameFeed::default();
@@ -1299,6 +1310,9 @@ fn arg_value(args: &[String], name: &str) -> Option<String> {
 
 /// `fd-daemon realtime [--models a,b] [--trials N] [--frame-ms MS] [--suppress-identical] [--max-usd USD] [--out DIR] [--raw]`
 pub async fn cli(args: Vec<String>) -> Result<(), Box<dyn Error>> {
+    if args.first().is_some_and(|arg| arg == "turns") {
+        return turns::cli(&args[1..]).await;
+    }
     let arg = |name: &str| arg_value(&args, name);
     if args.first().map(String::as_str) == Some("summarize") {
         for path in &args[1..] {
