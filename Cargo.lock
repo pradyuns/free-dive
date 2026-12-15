@@ -256,6 +256,7 @@ dependencies = [
  "fd-executor",
  "fd-models",
  "fd-protocol",
+ "fd-safety",
  "serde_json",
 ]
 
