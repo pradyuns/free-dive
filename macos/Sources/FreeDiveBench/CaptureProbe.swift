@@ -91,6 +91,15 @@ final class CaptureProbe {
         return image
     }
 
+    // Offscreen fixture only. No display discovery or other app surfaces.
+    func sessionImage() throws -> CGImage {
+        let policy = snapshot()
+        guard !live, policy.allowsCapture, policy.vault == nil else { throw ProbeFailure.sensitivity }
+        let image = try bitmap(canvas)
+        guard snapshot() == policy else { throw ProbeFailure.staleFrame }
+        return image
+    }
+
     private func screenshot(_ policy: CapturePolicy) async throws -> CGImage {
         guard live else { return try bitmap(canvas) }
         guard CGPreflightScreenCaptureAccess() else { throw ProbeFailure.permission }

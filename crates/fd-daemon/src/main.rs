@@ -1,9 +1,7 @@
 //! Headless mock test harness exercising the portable Rust safety, memory, and tool contracts.
 //! (Production macOS runtime links the Rust core into the signed `FreeDive.app` Swift host via C-ABI.)
 
-mod bench;
-mod prefill;
-mod realtime;
+use fd_daemon::{bench, prefill, realtime};
 
 use fd_driver_mock::MockOsDriver;
 use fd_executor::BurstExecutor;
