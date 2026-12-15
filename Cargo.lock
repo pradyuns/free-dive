@@ -167,6 +167,7 @@ dependencies = [
  "fd-protocol",
  "fd-safety",
  "futures-util",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
