@@ -7,15 +7,18 @@
 //! - **One capture-time clock.** PCM frame starts and cursor sample times come from the same
 //!   monotonic millisecond clock, stamped when the audio was captured or the cursor was read,
 //!   not when the host delivered them. Any skew between the two moves the bound point by the
-//!   same amount. The clock must never step back; each stream is checked on arrival:
+//!   same amount. The clock must never step back, and each stream is pushed in capture order
+//!   (merge event-tap and polled cursor samples before pushing). Checked on arrival:
 //!   - a cursor sample not newer than the newest one is dropped, so a late sample can never
 //!     change a bind that history already decided;
-//!   - a PCM frame starting more than half a frame (10 ms) before the previous frame's end is a
-//!     duplicate or late delivery and is dropped; one starting more than 10 ms after it marks
-//!     dropped audio.
+//!   - a PCM frame is in order when it starts within 10 ms of the previous frame's end, so stamp
+//!     jitter must stay within ±5 ms. One starting later marks dropped audio. One starting
+//!     earlier is dropped: a copy of the previous frame silently; anything older (out of order,
+//!     or a clock step back) also holds the cancel flag until frames are in order again,
+//!     because voice cannot interrupt meanwhile.
 //!
-//!   A clock that steps back would make both streams, speech interruption included, ignore
-//!   input until it passes the last accepted time.
+//!   After a clock step back the cancel flag therefore stays set, and cursor samples are dropped,
+//!   until the clock passes the last accepted time.
 //! - **Physical cursor motion only.** Moves the executor injects (tagged synthetic, see
 //!   `fd_safety::SyntheticInputLedger`) are never pushed as cursor samples, otherwise the
 //!   agent's own pointer would answer "here".
@@ -121,10 +124,10 @@ pub struct CursorSample {
 /// Requires an actual contiguous dwell (`>= 60 ms`, inter-sample gap `<= 40 ms`, span `<= 2.5 pt`);
 /// never accepts a single sparse sample, a slow glide or an interpolated midpoint. Dwells more
 /// than 12 pt apart are different targets. Sample times must strictly increase (see the host
-/// contract). History is kept for 5 s. A bind abstains unless its evidence window, the
-/// utterance plus 250 ms before to 110 ms after the word, is fully recorded and still retained.
-/// So the answer for a command is fixed from the first sample past the window until the
-/// window's start ages out, then it abstains for good.
+/// contract). History is kept for 5 s. A bind's evidence window is the utterance plus 250 ms
+/// before to 110 ms after the word. Until a sample at or past its end arrives the bind is
+/// pending; from then on the answer for a command is fixed until the window's start ages out,
+/// after which it abstains for good.
 pub struct DeicticPointerTimeline {
     samples: VecDeque<CursorSample>,
     retention_ms: u64,
@@ -163,19 +166,22 @@ impl DeicticPointerTimeline {
         utterance_start_ms: u64,
         word_start_ms: u64,
         utterance_end_ms: u64,
-    ) -> Option<LogicalPoint> {
+    ) -> Result<LogicalPoint, TimelineError> {
         // A dwell starting up to 50 ms after the word gets its full 60 ms to compete, so an
         // arrival at onset is weighed against the dwell it left instead of losing by truncation.
         let win_start = word_start_ms.saturating_sub(250);
         let win_end = word_start_ms.saturating_add(50 + 60);
 
-        // Retained history is [newest - retention, newest]. A window reaching outside it may
-        // have lost, or not yet received, a rival dwell, so neither path may bind from it.
-        let newest = self.samples.back()?.time_ms;
-        if utterance_start_ms.min(win_start) < newest.saturating_sub(self.retention_ms)
-            || utterance_end_ms.max(win_end) > newest
-        {
-            return None;
+        // Retained history is [newest - retention, newest]. Evidence that aged out may have held
+        // a rival dwell: abstain for good. Evidence not yet recorded is only pending.
+        let newest = self.samples.back().map(|s| s.time_ms);
+        if newest.is_some_and(|n| {
+            utterance_start_ms.min(win_start) < n.saturating_sub(self.retention_ms)
+        }) {
+            return Err(TimelineError::NoUnambiguousDwell);
+        }
+        if newest.is_none_or(|n| utterance_end_ms.max(win_end) > n) {
+            return Err(TimelineError::CursorHistoryPending);
         }
 
         let utterance_pts: Vec<CursorSample> = self
@@ -193,7 +199,7 @@ impl DeicticPointerTimeline {
                 .last()
                 .is_some_and(|s| s.time_ms.saturating_add(40) >= utterance_end_ms);
         if covered && has_contiguous_dwell(&utterance_pts, 6.0, 60, 40) {
-            return utterance_pts.last().map(|s| s.point);
+            return Ok(utterance_pts.last().unwrap().point);
         }
 
         let candidates: Vec<CursorSample> = self
@@ -228,11 +234,17 @@ impl DeicticPointerTimeline {
                 }
             }
         }
-        let &(best_dist, best) = dwells.iter().min_by_key(|(dist, _)| *dist)?;
+        let &(best_dist, best) = dwells
+            .iter()
+            .min_by_key(|(dist, _)| *dist)
+            .ok_or(TimelineError::NoUnambiguousDwell)?;
         let rival = dwells.iter().any(|&(dist, p)| {
             dist <= best_dist + AMBIGUOUS_DWELL_MS && (p.x - best.x).hypot(p.y - best.y) > 12.0
         });
-        (!rival).then_some(best)
+        if rival {
+            return Err(TimelineError::NoUnambiguousDwell);
+        }
+        Ok(best)
     }
 }
 
@@ -249,11 +261,17 @@ pub enum SpeechEvent {
 pub enum TimelineError {
     /// The user spoke again after this command's utterance ended.
     StaleCommand,
-    /// No recorded dwell, dwells on two targets, or cursor history that does not span the
-    /// evidence window (not yet recorded or already evicted); never guess a point. The host asks
+    /// No recorded dwell, dwells on two targets, or evidence that aged out of retention; never
+    /// guess a point. Final for this command: binding it later returns this again. The host asks
     /// the user to clarify.
     NoUnambiguousDwell,
+    /// No cursor sample at or past the end of the evidence window yet. Not an answer: bind again
+    /// after the next cursor sample.
+    CursorHistoryPending,
     UtteranceInProgress,
+    /// PCM frames are arriving stamped before audio already accepted, so voice cannot interrupt;
+    /// the cancel flag stays set until a frame arrives in order.
+    AudioOutOfOrder,
 }
 
 /// Binds PCM frames, cursor samples and commands on one host clock (ms).
@@ -272,6 +290,7 @@ pub struct SpeechTimeline<'a> {
     last_speech_end_ms: u64,
     last_onset_ms: Option<u64>,
     next_frame_ms: Option<u64>,
+    audio_behind: bool,
 }
 
 impl<'a> SpeechTimeline<'a> {
@@ -285,6 +304,7 @@ impl<'a> SpeechTimeline<'a> {
             last_speech_end_ms: 0,
             last_onset_ms: None,
             next_frame_ms: None,
+            audio_behind: false,
         }
     }
 
@@ -293,14 +313,20 @@ impl<'a> SpeechTimeline<'a> {
         start_ms: u64,
         frame: &[f32; FRAME_SAMPLES],
     ) -> Option<SpeechEvent> {
-        // A duplicate or late frame counted again could pass the four-frame gate on 40 ms of
-        // audio, and would stamp events in the past.
-        if self
+        // An early frame counted again could pass the four-frame gate on 40 ms of audio and
+        // would stamp events in the past, so it is dropped. A copy of the previous frame is
+        // harmless; anything older leaves voice unable to interrupt, so hold the cancel flag.
+        let early_ms = self
             .next_frame_ms
-            .is_some_and(|next| start_ms.saturating_add(FRAME_MS / 2) < next)
-        {
+            .map_or(0, |next| next.saturating_sub(start_ms));
+        if early_ms > FRAME_MS / 2 {
+            if early_ms > FRAME_MS + FRAME_MS / 2 {
+                self.audio_behind = true;
+                self.cancel.store(true, Ordering::Release);
+            }
             return None;
         }
+        self.audio_behind = false;
         // Dropped audio breaks the run of gated frames and ends any open utterance.
         let gap = self
             .next_frame_ms
@@ -340,6 +366,9 @@ impl<'a> SpeechTimeline<'a> {
         if self.speaking {
             return Err(TimelineError::UtteranceInProgress);
         }
+        if self.audio_behind {
+            return Err(TimelineError::AudioOutOfOrder);
+        }
         self.cancel.store(false, Ordering::Release);
         Ok(())
     }
@@ -364,7 +393,6 @@ impl<'a> SpeechTimeline<'a> {
         self.ensure_fresh(utterance_end_ms)?;
         self.pointer
             .resolve_deictic_point(utterance_start_ms, word_start_ms, utterance_end_ms)
-            .ok_or(TimelineError::NoUnambiguousDwell)
     }
 }
 
@@ -430,7 +458,12 @@ mod tests {
     fn single_sparse_sample_cannot_bypass_dwell_requirement() {
         let mut tl = DeicticPointerTimeline::default();
         tl.push_sample(1000, LogicalPoint::new(300.0, 400.0));
-        assert_eq!(tl.resolve_deictic_point(950, 1000, 1050), None);
+        // A later poll elsewhere completes the history.
+        tl.push_sample(1200, LogicalPoint::new(720.0, 800.0));
+        assert_eq!(
+            tl.resolve_deictic_point(950, 1000, 1050),
+            Err(TimelineError::NoUnambiguousDwell)
+        );
     }
 
     #[test]
@@ -445,7 +478,7 @@ mod tests {
         tl.push_sample(1120, LogicalPoint::new(720.0, 800.0));
 
         let bound = tl.resolve_deictic_point(850, 1000, 1120);
-        assert_eq!(bound, Some(LogicalPoint::new(300.0, 400.0)));
+        assert_eq!(bound, Ok(LogicalPoint::new(300.0, 400.0)));
     }
 
     #[test]
@@ -455,9 +488,13 @@ mod tests {
         for t in (900..=960).step_by(20) {
             tl.push_sample(t, LogicalPoint::new(300.0, 400.0));
         }
-        for t in (980..=1040).step_by(20) {
+        // Polled until past the word window's end at 1110 ms, so the history is complete.
+        for t in (980..=1120).step_by(20) {
             tl.push_sample(t, LogicalPoint::new(340.0, 400.0));
         }
-        assert_eq!(tl.resolve_deictic_point(850, 1000, 1100), None);
+        assert_eq!(
+            tl.resolve_deictic_point(850, 1000, 1100),
+            Err(TimelineError::NoUnambiguousDwell)
+        );
     }
 }

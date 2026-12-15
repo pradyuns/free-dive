@@ -333,7 +333,8 @@ fn ambiguous_dwell_between_two_targets_binds_neither() {
     for t in (900..=960).step_by(20) {
         tl.push_cursor(t, A);
     }
-    for t in (980..=1040).step_by(20) {
+    // Polled until past the word window's end at 1110 ms, so the history is complete.
+    for t in (980..=1120).step_by(20) {
         tl.push_cursor(t, LogicalPoint::new(340.0, 400.0));
     }
     assert_eq!(
@@ -405,6 +406,12 @@ fn delayed_bind_abstains_once_the_words_cursor_history_is_evicted() {
 fn long_utterance_outliving_cursor_retention_abstains() {
     let cancel = AtomicBool::new(false);
     let mut tl = SpeechTimeline::new(&cancel);
+    a_then_b(&mut tl, 1500, 6500);
+    // The start already aged out, so this is final even before the end is recorded.
+    assert_eq!(
+        tl.bind_deictic(1000, 1100, 7000),
+        Err(TimelineError::NoUnambiguousDwell)
+    );
     a_then_b(&mut tl, 1500, 7100);
     assert_eq!(
         tl.bind_deictic(1000, 1100, 7000),
@@ -619,27 +626,55 @@ fn waiting_never_turns_an_abstention_into_a_target_for_any_hop_time() {
 }
 
 #[test]
-fn bind_abstains_until_cursor_history_reaches_the_window_end() {
+fn bind_is_pending_until_cursor_history_reaches_the_window_end() {
     let cancel = AtomicBool::new(false);
     let mut tl = SpeechTimeline::new(&cancel);
     // At 2080 ms B's dwell is still forming; it competes with A once recorded through 2100 ms.
     a_then_b(&mut tl, 2030, 2080);
     assert_eq!(
         tl.bind_deictic(1900, 2000, 2050),
-        Err(TimelineError::NoUnambiguousDwell)
+        Err(TimelineError::CursorHistoryPending)
     );
-    for t in (2100..=2200).step_by(20) {
+    for t in (2100..=8000).step_by(20) {
         tl.push_cursor(t, B);
+        let expected = if t < 2110 {
+            TimelineError::CursorHistoryPending
+        } else {
+            TimelineError::NoUnambiguousDwell
+        };
         assert_eq!(
             tl.bind_deictic(1900, 2000, 2050),
-            Err(TimelineError::NoUnambiguousDwell),
+            Err(expected),
             "newest sample {t} ms"
         );
     }
 }
 
 #[test]
-fn out_of_order_cursor_samples_cannot_create_a_dwell() {
+fn a_word_ending_the_utterance_waits_for_its_window_then_binds_until_evicted() {
+    let cancel = AtomicBool::new(false);
+    let mut tl = SpeechTimeline::new(&cancel);
+    for t in (0..=2500).step_by(20) {
+        tl.push_cursor(t, A);
+    }
+    // "here" 50 ms before the end: its window runs to 2560 ms, its utterance from 1900 ms.
+    for t in (2510..=8000).step_by(10) {
+        tl.push_cursor(t, A);
+        let expected = match t {
+            ..2560 => Err(TimelineError::CursorHistoryPending),
+            2560..=6900 => Ok(A),
+            _ => Err(TimelineError::NoUnambiguousDwell),
+        };
+        assert_eq!(
+            tl.bind_deictic(1900, 2450, 2500),
+            expected,
+            "newest sample {t} ms"
+        );
+    }
+}
+
+#[test]
+fn prads_out_of_order_sequence_neither_panics_nor_creates_a_dwell() {
     let cancel = AtomicBool::new(false);
     let mut tl = SpeechTimeline::new(&cancel);
     for t in [1100, 1000, 1020] {
@@ -686,7 +721,7 @@ fn duplicated_pcm_frames_cannot_open_the_gate() {
 }
 
 #[test]
-fn late_pcm_frames_are_dropped_without_events() {
+fn replayed_pcm_raises_no_events_and_holds_the_cancel_flag() {
     let cancel = AtomicBool::new(false);
     let mut tl = SpeechTimeline::new(&cancel);
     utterance(&mut tl, 0, 600);
@@ -694,7 +729,26 @@ fn late_pcm_frames_are_dropped_without_events() {
     // A buffer replayed with timestamps inside the finished utterance.
     let replay = render(600, |t| speech(t, 0.05, 0.0));
     assert_eq!(feed(&mut tl, 1000, &replay), vec![]);
-    assert!(!cancel.load(Ordering::Acquire));
+    assert!(cancel.load(Ordering::Acquire));
+    assert_eq!(tl.clear_interruption(), Err(TimelineError::AudioOutOfOrder));
+    feed(&mut tl, 2600, &render(20, |_| 0.0));
+    assert_eq!(tl.clear_interruption(), Ok(()));
+}
+
+#[test]
+fn one_frame_stamped_ahead_cannot_silence_barge_in() {
+    let cancel = AtomicBool::new(false);
+    let mut tl = SpeechTimeline::new(&cancel);
+    let mut rng = Rng(41);
+    feed(&mut tl, 0, &render(1000, |_| room(&mut rng)));
+    feed(&mut tl, 5000, &render(20, |_| room(&mut rng)));
+    // Speech on the real clock is now behind accepted audio and can't be heard: hold the cancel.
+    let command = render(900, |t| speech(t, 0.05, 0.0) + room(&mut rng));
+    assert_eq!(feed(&mut tl, 1000, &command), vec![]);
+    assert!(cancel.load(Ordering::Acquire));
+    assert_eq!(tl.clear_interruption(), Err(TimelineError::AudioOutOfOrder));
+    feed(&mut tl, 5020, &render(20, |_| room(&mut rng)));
+    assert_eq!(tl.clear_interruption(), Ok(()));
 }
 
 #[test]
