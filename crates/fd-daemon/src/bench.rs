@@ -51,6 +51,63 @@ pub enum EventKind {
         reason: FailureCode,
     },
     Handoff {},
+    /// Speculative prefix warm-up sent at speech onset. Its output is never used.
+    PrefillSent {},
+    /// The frame changed after warm-up, so the warmed prefix was rejected.
+    PrefixStale {},
+    /// The warm-up call returned, with or without usage.
+    PrefillDone {},
+    /// The completion was sent. `ready` is true only if the warm-up had already returned.
+    PrefixReady {
+        ready: bool,
+    },
+    /// One provider call. `call` is `warm`, `complete` or `stt`. Null means not reported.
+    Usage {
+        call: UsageCall,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cache_write_tokens: Option<u64>,
+        cache_read_tokens: Option<u64>,
+        cost_micro_usd: Option<u64>,
+    },
+    /// Recognizer returned its final transcript. Counts only, never the text.
+    TranscriptFinal {
+        ref_words: u32,
+        word_errors: u32,
+        false_trigger: bool,
+    },
+    /// Provider session configured. `t_ns` counts from the connection attempt.
+    SessionReady {},
+    /// Provider detected the end of speech.
+    Recognized {},
+    /// Complete tool call that was not dispatched.
+    ToolRejected {
+        reason: crate::realtime::RejectReason,
+    },
+    /// Provider cancelled a response, for example on barge-in.
+    ResponseCancelled {},
+    /// The correction's first speech sample was sent.
+    CorrectionStarted {},
+    /// Provider-reported token usage for one realtime response, priced in integer micro-USD.
+    RealtimeUsage {
+        input_text_tokens: u64,
+        input_audio_tokens: u64,
+        input_image_tokens: u64,
+        cached_input_tokens: u64,
+        output_text_tokens: u64,
+        output_audio_tokens: u64,
+        micro_usd: u64,
+        audio_out_micro_usd: u64,
+    },
+    /// Cumulative session cost reported by OpenRouter; the last one is the session total.
+    SessionCost {
+        micro_usd: u64,
+        duration_ms: u64,
+    },
+    /// Response audio received and dropped unplayed, in milliseconds of 24 kHz PCM16.
+    AudioDiscarded {
+        ms: u64,
+    },
 }
 
 /// Closed failure codes with no payload, so free text such as a formatted driver
@@ -71,6 +128,16 @@ pub enum FailureCode {
     UnchangedBoard,
     /// The step completed with the wrong content.
     ContentMismatch,
+    /// The model's response was not exactly one valid tool call for the step.
+    InvalidToolCall,
+    /// The provider call failed or ended without terminal completion evidence.
+    IncompleteResponse,
+    /// The provider connection failed or closed before the trial finished.
+    TransportError,
+    /// Another actionable response arrived after the one that was scored.
+    ExtraAction,
+    /// A response was still open when the trial ended, so its outcome and cost are not final.
+    ResponseOpen,
 }
 
 impl From<&AbortReason> for FailureCode {
@@ -85,6 +152,15 @@ impl From<&AbortReason> for FailureCode {
             AbortReason::SafetyBlocked { .. } => Self::SafetyBlocked,
         }
     }
+}
+
+/// Which provider call a `usage` event describes. Closed, like every other event field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageCall {
+    Warm,
+    Complete,
+    Stt,
 }
 
 /// `ActionStep` kinds only. A closed set, so arguments such as typed text cannot ride along.
@@ -336,15 +412,20 @@ impl fmt::Display for Report {
     }
 }
 
-/// Click a seeded target per step through the real executor and the mock driver.
-/// The model is not involved yet, so `first_token` is stamped right after observing.
-pub fn run_mock(seeds: std::ops::Range<u64>, steps_per_run: u32) -> Vec<BenchEvent> {
+/// A namespace unique to one benchmark invocation. Seeds and trial numbers repeat across
+/// invocations, so every `run_id` starts with one of these.
+pub fn batch_id() -> String {
     static BATCHES: AtomicU64 = AtomicU64::new(0);
-    // Seeds repeat across invocations; a per-invocation namespace keeps their runs distinct.
     let epoch_ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let batch = format!("{epoch_ns:x}-{}", BATCHES.fetch_add(1, Ordering::Relaxed));
+    format!("{epoch_ns:x}-{}", BATCHES.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Click a seeded target per step through the real executor and the mock driver.
+/// The model is not involved yet, so `first_token` is stamped right after observing.
+pub fn run_mock(seeds: std::ops::Range<u64>, steps_per_run: u32) -> Vec<BenchEvent> {
+    let batch = batch_id();
     let mut events = Vec::new();
     for seed in seeds {
         let driver = MockOsDriver::default();
