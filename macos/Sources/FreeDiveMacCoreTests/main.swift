@@ -140,6 +140,26 @@ for pre: [(Float, Int)] in [[(room, 50), (voice, 4), (room, 75)], [(room, 15), (
     precondition(firstStop == nil && e.speechEndNs == t)
 }
 
+// Trough-modulated continuous speech (4.5 Hz syllables) never lets the floor climb into it, from
+// the first buffer or after a room lead-in (PR #27 re-review).
+func syllables(peak: Float, trough: Float, seconds: Double) -> [(Float, Int)] {
+    (0..<Int(seconds * 50)).map { i in
+        let phase = 2 * Double.pi * 4.5 * Double(i) * 0.02
+        return (peak * (trough + (1 - trough) * Float(0.5 - 0.5 * cos(phase))), 1)
+    }
+}
+for (peak, trough): (Float, Float) in [(0.03, 0.05), (0.03, 0.15), (0.05, 0.05), (0.06, 0.10)] {
+    for lead in [0, 50] {
+        e = fresh()
+        t = feed(&e, [(room, lead)] + syllables(peak: peak, trough: trough, seconds: 5))
+        precondition(firstStop == nil, "stopped mid-speech at peak \(peak), trough \(trough)")
+        let end = e.speechEndNs!
+        precondition(end + 250 * ms >= t)
+        _ = feed(&e, [(room, 100)], from: t)
+        precondition(firstStop == end + 1_000 * ms)
+    }
+}
+
 // Continuous speech is cut at 20 s.
 e = SpeechEndpointer(startNs: 0)
 _ = feed(&e, [(room, 5), (voice, 1000)])
