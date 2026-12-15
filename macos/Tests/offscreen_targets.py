@@ -33,9 +33,14 @@ def summarize(binary):
                     require(row["task"] == arm and row["seed"] == seed and row["run_id"] == run)
                     require(row["step"] == step and row["frame_id"] == step + 1 and row["attempt"] == 0)
                 require(dispatch["event"]["type"] == "dispatched" and verified["event"]["type"] == "verified")
-                elapsed = verified["event"]["elapsed_ns"]
-                start = verified["event"]["start_ns"]
+                event = verified["event"]
+                elapsed = event["elapsed_ns"]
+                start = event["start_ns"]
                 require(previous_end < start < dispatch["t_ns"] <= verified["t_ns"])
+                if arm == "render_ax":
+                    require(start <= event["render_start_ns"] <= event["render_end_ns"] <= dispatch["t_ns"])
+                else:
+                    require("render_start_ns" not in event and "render_end_ns" not in event)
                 require(elapsed == verified["t_ns"] - start)
                 previous_end = verified["t_ns"]
                 batch.append(elapsed)

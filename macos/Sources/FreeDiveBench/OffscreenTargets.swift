@@ -39,6 +39,10 @@ private func checkRejections(_ options: SessionOptions) async throws {
     let trace = SessionTrace(seed: 42, task: "controls")
     let label = String(window.instruction.dropFirst("Click ".count))
     let state = window.sessionState
+    do {
+        _ = try measuredRender(probe, state: state + 1, command: window.instruction)
+        throw ProbeFailure.accessibility
+    } catch ProbeFailure.staleFrame {}
     // Supply a stale round token with identity, geometry and label unchanged.
     guard try await !click(label, state: state + 1, window: window, trace: trace, options: options),
           let (target, original) = locate(label, in: window),
@@ -100,6 +104,26 @@ private func checkPixels(_ image: CGImage, seen: inout Set<Data>) throws {
 }
 
 @MainActor
+private func measuredRender(_ probe: CaptureProbe, state: Int, command: String) throws
+    -> (image: CGImage, start: UInt64, end: UInt64) {
+    let window = probe.window
+    func matchesRequest() -> Bool {
+        !window.isVisible && window.sessionState == state && window.instruction == command
+    }
+    return try autoreleasepool {
+        guard matchesRequest() else { throw ProbeFailure.staleFrame }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let image = try probe.sessionImage()
+        let end = DispatchTime.now().uptimeNanoseconds
+        guard matchesRequest() else { throw ProbeFailure.staleFrame }
+        guard let size = window.contentView?.bounds.size,
+              image.width == Int(size.width) * 2, image.height == Int(size.height) * 2
+        else { throw ProbeFailure.bitmap }
+        return (image, start, end)
+    }
+}
+
+@MainActor
 private func measure(seed: UInt64, render: Bool, options: SessionOptions,
                      seen: inout Set<Data>) async throws -> [String] {
     let trace = SessionTrace(seed: seed, task: render ? "render_ax" : "ax")
@@ -118,25 +142,18 @@ private func measure(seed: UInt64, render: Bool, options: SessionOptions,
         commands.append(command)
         let label = String(command.dropFirst("Click ".count))
         let ready = DispatchTime.now().uptimeNanoseconds
-        let image: CGImage? = try autoreleasepool {
-            if render {
-                let image = try probe.sessionImage()
-                guard let size = window.contentView?.bounds.size,
-                      image.width == Int(size.width) * 2, image.height == Int(size.height) * 2
-                else { throw ProbeFailure.bitmap }
-                return image
-            }
-            return nil
-        }
+        let frame = render ? try measuredRender(probe, state: state, command: command) : nil
         guard try await click(label, state: state, window: window, trace: trace, options: options)
         else { throw ProbeFailure.accessibility }
         let end = DispatchTime.now().uptimeNanoseconds
-        if render {
-            guard let image else { throw ProbeFailure.bitmap }
-            try checkPixels(image, seen: &seen)
+        var fields = ["start_ns": ready, "elapsed_ns": end - ready]
+        if let frame {
+            try checkPixels(frame.image, seen: &seen)
             validationNS += DispatchTime.now().uptimeNanoseconds - end
+            fields["render_start_ns"] = frame.start
+            fields["render_end_ns"] = frame.end
         }
-        trace.emit("verified", ["start_ns": ready, "elapsed_ns": end - ready], at: end)
+        trace.emit("verified", fields, at: end)
     }
     trace.emit("batch", ["wall_ns": DispatchTime.now().uptimeNanoseconds - start, "validation_ns": validationNS])
     return commands
