@@ -1,4 +1,5 @@
 import Carbon
+import Network
 import Security
 import Foundation
 
@@ -180,14 +181,80 @@ func checkLocal() async throws {
     precondition(keys.write("fixture-two", for: .openAI))
     precondition(keys.remove(.openAI) && !keys.contains(.openAI))
     print("Temporary Keychain add, replace, isolation and removal passed.")
-    let loop = try Loopback()
+}
+
+@MainActor
+func checkLoginStorage() async throws {
+    let suite = "LoginTests." + UUID().uuidString
+    let store = UserDefaults(suiteName: suite)!
+    defer { store.removePersistentDomain(forName: suite) }
+    let keys = MemoryKeys()
+    let setup = Setup(store: store, keys: keys)
+    let credential = ChatGPTLogin.Credential(record: "synthetic", client: "issued", subject: "fixture")
+    keys.fail = true
+    try setup.saveLogin(credential)
+    precondition(setup.keyError && !setup.hasKey)
+    keys.fail = false
+    let cancelled = Task { @MainActor in try setup.saveLogin(credential) }
+    cancelled.cancel()
+    do { try await cancelled.value; preconditionFailure() } catch is CancellationError {}
+    precondition(!keys.contains(.chatGPT))
+    precondition(store.string(forKey: "fd.oauth.client") == nil && store.string(forKey: "fd.oauth.subject") == nil)
+    try setup.saveLogin(credential)
+    precondition(keys.values[.chatGPT] == "synthetic" && setup.hasKey)
+    precondition(store.string(forKey: "fd.oauth.client") == "issued" && store.string(forKey: "fd.oauth.subject") == "fixture")
+    precondition(keys.remove(.chatGPT))
+    let stale = Setup(store: store, keys: keys)
+    precondition(stale.canDisconnectSavedAccount)
+    keys.fail = true
+    stale.removeKey()
+    precondition(stale.canDisconnectSavedAccount && stale.keyError)
+    keys.fail = false
+    stale.removeKey()
+    precondition(!stale.canDisconnectSavedAccount && !stale.keyError)
+    precondition(store.string(forKey: "fd.oauth.client") == nil && store.string(forKey: "fd.oauth.subject") == nil)
+    print("Login storage, cancellation and saved account recovery passed.")
+}
+
+@MainActor
+func checkLoopback() async throws {
+    let loop = try Loopback(state: "fixture", readTimeout: .seconds(1))
     defer { loop.close() }
     let url = try await loop.start()
     precondition(url.hasPrefix("http://127.0.0.1:"))
-    let (_, response) = try await URLSession.shared.data(from: URL(string: url + "?state=fixture")!)
-    let path = try await loop.receive()
-    precondition((response as? HTTPURLResponse)?.statusCode == 200 && path == "/auth/callback?state=fixture")
-    print("Loopback callback passed.")
+    let session = URLSession(configuration: .ephemeral)
+    defer { session.invalidateAndCancel() }
+    func request(_ query: String, status: Int) async throws {
+        let request = URLRequest(url: URL(string: url + "?" + query)!, timeoutInterval: 4)
+        let (_, response) = try await session.data(for: request)
+        precondition((response as? HTTPURLResponse)?.statusCode == status)
+    }
+    for _ in 0..<4 {
+        for query in ["code=a", "state=other", "state=fixture&state=other"] {
+            try await request(query, status: 400)
+        }
+    }
+    let port = NWEndpoint.Port(rawValue: UInt16(URL(string: url)!.port!))!
+    var idle = [NWConnection]()
+    defer { for connection in idle { connection.cancel() } }
+    for _ in 0..<8 {
+        let connection = NWConnection(host: "127.0.0.1", port: port, using: .tcp)
+        idle.append(connection)
+        connection.start(queue: .main)
+        await withCheckedContinuation { continuation in
+            connection.send(content: Data("GET /auth/callback?".utf8), completion: .contentProcessed { error in
+                precondition(error == nil)
+                continuation.resume()
+            })
+        }
+    }
+    try await Task.sleep(for: .milliseconds(1500))
+    for query in ["state=fixture&code=ok", "state=fixture&error=access_denied"] {
+        try await request(query, status: 200)
+        let path = try await loop.receive()
+        precondition(path == "/auth/callback?" + query)
+    }
+    print("Loopback connection retirement, read timeout and callback state routing passed.")
 }
 
 // Generate an ephemeral signing key so the real JWT verifier runs without a login.

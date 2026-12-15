@@ -3,7 +3,17 @@ import SwiftUI
 
 if CommandLine.arguments.contains("--check") {
     checkSetup()
-    exit(0)
+    Task { @MainActor in
+        do {
+            try await checkLoginStorage()
+            try await checkLoopback()
+            exit(0)
+        } catch {
+            print("Offline login checks failed.")
+            exit(1)
+        }
+    }
+    dispatchMain()
 }
 
 let app = NSApplication.shared
@@ -16,9 +26,11 @@ if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--screenshot
     let directory = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let vault = MemoryKeys()
+    let suite = "SetupScreenshots." + UUID().uuidString
+    let store = UserDefaults(suiteName: suite)!
     let state = Setup(keys: vault)
-    @MainActor func capture(_ name: String) throws {
-        let view = NSHostingView(rootView: SetupView(session: state, preview: true))
+    @MainActor func capture(_ name: String, model: Setup? = nil) throws {
+        let view = NSHostingView(rootView: SetupView(session: model ?? state, preview: true))
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize),
                               styleMask: .borderless, backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: .darkAqua)
@@ -31,6 +43,9 @@ if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--screenshot
             .write(to: directory.appendingPathComponent(name + ".png"))
     }
     try capture("signin")
+    store.set("fixture", forKey: "fd.oauth.subject")
+    try capture("stale", model: Setup(store: store, keys: vault))
+    store.removePersistentDomain(forName: suite)
     vault.values[.chatGPT] = "fixture"
     state.choose(.chatGPT)
     state.setVoice(true)
@@ -69,7 +84,7 @@ if CommandLine.arguments.contains("--check-local") {
             try await checkLocal()
             exit(0)
         } catch {
-            print("Local callback probe failed")
+            print("Local Keychain probe failed")
             exit(1)
         }
     }

@@ -9,7 +9,7 @@ Run `swift run --package-path macos FreeDiveSetupDemo` without the preview flag 
 1. Choose ChatGPT for [OpenAI’s open-source sign-in flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in). It requires an eligible plan with plan usage granted. Alternatively, choose OpenAI API, Anthropic or OpenRouter and save a provider-specific key. Saving a key does not validate it with a provider.
 2. Choose optional voice input. Review the intended data sharing and allow simulated permissions once. Mic access appears only for voice. Finish setup to open Home. Reopening starts idle.
 3. Start and stop from Home. The quick shortcut is registered only while this demo runs. Releasing it never stops continuous mode. Settings are locked during use.
-4. Use Provider to replace or remove a key or disconnect ChatGPT locally. Keychain actions take effect immediately. Removing local credentials does not revoke remote access. Preferences contain provider and voice choices. OAuth host, client and subject identifiers persist locally. Tokens and keys use the demo’s separate Keychain service.
+4. Use Provider to replace or remove a key or disconnect ChatGPT locally. Keychain actions take effect immediately. If a ChatGPT credential disappears from Keychain, sign in again with the same account or confirm **Disconnect saved account** before switching accounts. Removing local credentials does not revoke remote access. Preferences contain provider and voice choices. OAuth host, client and subject identifiers persist locally. Tokens and keys use the demo’s separate Keychain service.
 
 ## Verification
 
@@ -23,7 +23,7 @@ swift run --package-path macos FreeDiveSetupDemo --check-local
 swift run --package-path macos FreeDiveSetupDemo --screenshots macos/docs/setup
 ```
 
-The state checks include a disposable RSA signature fixture, nonce and audience checks, and malformed callbacks. The local check exercises a loopback HTTP callback. The shortcut check uses app-local events and needs the chord to be available. Offscreen renders use synthetic accounts and injected faults.
+The state checks include a disposable RSA signature fixture, nonce and audience checks, and malformed callbacks. The state checks also exercise failed and cancelled saves, stale account recovery, and loopback callbacks on 127.0.0.1 with synthetic data. The local check exercises temporary Keychain storage. The shortcut check uses app-local events and needs the chord to be available. Offscreen renders use synthetic accounts and injected faults.
 
 ## Before enabling live sessions
 

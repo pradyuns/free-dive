@@ -57,14 +57,17 @@ enum ChatGPTLogin {
         return Data(bytes).url64
     }
 
+    struct Credential {
+        let record, client, subject: String
+    }
+
     @MainActor
-    static func connect() async throws -> String {
-        let defaults = UserDefaults.standard
+    static func connect(defaults: UserDefaults) async throws -> Credential {
         let host = defaults.string(forKey: "fd.oauth.host") ?? "urn:uuid:" + UUID().uuidString.lowercased()
         defaults.set(host, forKey: "fd.oauth.host")
         let client = defaults.string(forKey: "fd.oauth.client") ?? initial
         let verifier = try random(), state = try random(), nonce = try random()
-        let callbackServer = try Loopback()
+        let callbackServer = try Loopback(state: state)
         defer { callbackServer.close() }
         let redirect = try await callbackServer.start()
         var params = ["client_id": client, "ext_agent_host_id": host, "redirect_uri": redirect,
@@ -96,9 +99,7 @@ enum ChatGPTLogin {
               !tokens.access_token.isEmpty, tokens.expires_in > 0 else { throw LoginFailure.invalid }
         let record = Record(tokens: tokens, subject: identity.sub, client: issued, host: host, saved: Date())
         let data = try JSONEncoder().encode(record)
-        defaults.set(issued, forKey: "fd.oauth.client")
-        defaults.set(identity.sub, forKey: "fd.oauth.subject")
-        return String(decoding: data, as: UTF8.self)
+        return Credential(record: String(decoding: data, as: UTF8.self), client: issued, subject: identity.sub)
     }
 
     private static func fetch(_ request: URLRequest, _ session: URLSession) async throws -> Data {

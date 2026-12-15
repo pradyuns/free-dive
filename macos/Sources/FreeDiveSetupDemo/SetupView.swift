@@ -140,6 +140,9 @@ struct SetupView: View {
                         Text("Sign in with ChatGPT").frame(maxWidth: .infinity)
                     }.buttonStyle(Primary()).padding(.top, 18)
                 }
+                if session.canDisconnectSavedAccount {
+                    Button("Disconnect saved account") { confirmingRemoval = true }
+                }
                 Text("Use an eligible ChatGPT plan without an API key.").foregroundStyle(muted)
                 if let message = session.signInMessage { Text(message).foregroundStyle(.orange) }
             } else {

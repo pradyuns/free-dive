@@ -70,6 +70,7 @@ final class Setup {
     private(set) var hasKey = false
     private(set) var keyError = false
     private let store: UserDefaults?
+    private var savedAccount: Bool
     private static let key = "FreeDive.SetupDemo.preferences.v1"
     private(set) var scope: Scope? = .mail // verified foreground fixture
     private(set) var provider = Provider.chatGPT
@@ -94,6 +95,8 @@ final class Setup {
         self.keys = keys
         hasKey = keys.contains(.chatGPT)
         self.store = store
+        savedAccount = store?.string(forKey: "fd.oauth.client") != nil ||
+            store?.string(forKey: "fd.oauth.subject") != nil
         guard let values = store?.dictionary(forKey: Self.key),
               let name = values["provider"] as? String, let profile = Provider(rawValue: name),
               let enabled = values["voice"] as? Bool else { return }
@@ -130,6 +133,20 @@ final class Setup {
         page = destination
     }
 
+    var canDisconnectSavedAccount: Bool {
+        provider == .chatGPT && !hasKey && !connecting && savedAccount
+    }
+
+    func saveLogin(_ credential: ChatGPTLogin.Credential) throws {
+        try Task.checkCancellation()
+        hasKey = keys.write(credential.record, for: .chatGPT)
+        keyError = !hasKey
+        guard hasKey else { return }
+        store?.set(credential.client, forKey: "fd.oauth.client")
+        store?.set(credential.subject, forKey: "fd.oauth.subject")
+        savedAccount = true
+    }
+
     func signIn() async {
         guard settings, provider == .chatGPT, !connecting, !hasKey else { return }
         if keys is MemoryKeys {
@@ -140,10 +157,9 @@ final class Setup {
         signInMessage = nil
         defer { connecting = false }
         do {
-            let record = try await ChatGPTLogin.connect()
-            try Task.checkCancellation()
-            hasKey = keys.write(record, for: .chatGPT)
-            keyError = !hasKey
+            guard let store else { throw LoginFailure.invalid }
+            let credential = try await ChatGPTLogin.connect(defaults: store)
+            try saveLogin(credential)
         } catch LoginFailure.noPlan {
             signInMessage = "ChatGPT plan access wasn’t granted. Check eligibility or choose an API key."
         } catch {
@@ -191,9 +207,11 @@ final class Setup {
         keyError = !keys.remove(provider)
         if !keyError {
             hasKey = false
-            if provider == .chatGPT && !(keys is MemoryKeys) {
-                UserDefaults.standard.removeObject(forKey: "fd.oauth.client")
-                UserDefaults.standard.removeObject(forKey: "fd.oauth.subject")
+            if provider == .chatGPT {
+                signInMessage = nil
+                savedAccount = false
+                store?.removeObject(forKey: "fd.oauth.client")
+                store?.removeObject(forKey: "fd.oauth.subject")
             }
         }
     }
