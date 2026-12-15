@@ -52,8 +52,10 @@ impl WarmLedgerEntry {
             + self.user_utterance.as_ref().map_or(0, String::len)
     }
 
-    /// Keeps only the tool name and drops the utterance: arguments and speech can carry typed
-    /// text, secure-field content and approval nonces. An allowlist cannot miss a new secret format.
+    /// Keeps only the leading identifier (the tool name in `tool(args)` summaries) and drops the
+    /// utterance: arguments and speech can carry typed text, secure-field content and approval
+    /// nonces. A summary that starts with a secret would keep it, so summaries must lead with the
+    /// tool name.
     fn redacted_line(&self) -> String {
         let tool = self
             .action_summary
@@ -396,10 +398,6 @@ impl FourTierMemory {
             out.push_str(&history.join("\n"));
         }
         out
-    }
-
-    pub fn update_cold_summary(&mut self, summary: String) {
-        self.cold_summary = summary;
     }
 
     pub fn cold_summary(&self) -> &str {
