@@ -8,8 +8,8 @@ use fd_protocol::geometry::LogicalPoint;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// One JSON Lines record. Holds no audio, pixels, transcript or typed text, and
 /// rejects unknown fields so a producer cannot add them.
@@ -49,9 +49,43 @@ pub enum EventKind {
     /// Stops the step timer.
     EffectObserved {},
     StepFailed {
-        reason: AbortReason,
+        reason: FailureCode,
     },
     Handoff {},
+}
+
+/// Closed failure codes with no payload, so free text such as a formatted driver
+/// error can never reach the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureCode {
+    PhysicalMouseTakeover,
+    PhysicalKeyInterrupt,
+    VadBargeIn,
+    EscapePressed,
+    UnexpectedWindowChange,
+    ConfirmationRequired,
+    SafetyBlocked,
+    /// The action landed on the wrong target.
+    TargetMiss,
+    /// A state-dependent step saw no new state.
+    UnchangedBoard,
+    /// The step completed with the wrong content.
+    ContentMismatch,
+}
+
+impl From<&AbortReason> for FailureCode {
+    fn from(reason: &AbortReason) -> Self {
+        match reason {
+            AbortReason::PhysicalMouseTakeover => Self::PhysicalMouseTakeover,
+            AbortReason::PhysicalKeyInterrupt => Self::PhysicalKeyInterrupt,
+            AbortReason::VadBargeIn => Self::VadBargeIn,
+            AbortReason::EscapePressed => Self::EscapePressed,
+            AbortReason::UnexpectedWindowChange => Self::UnexpectedWindowChange,
+            AbortReason::ConfirmationRequired => Self::ConfirmationRequired,
+            AbortReason::SafetyBlocked { .. } => Self::SafetyBlocked,
+        }
+    }
 }
 
 /// The `ActionStep` kind tag, so typed text and coordinates never reach the log.
@@ -96,6 +130,9 @@ pub struct Report {
     pub retries: usize,
     pub prompts: usize,
     pub handoffs: usize,
+    /// Dispatches after a denied or unresolved approval. Their attempts never count
+    /// as successes or latency samples.
+    pub invalid_dispatches: usize,
     /// Approval waits, excluded from every latency above.
     pub human_wait_ns: u64,
 }
@@ -129,8 +166,9 @@ fn stats(mut samples: Vec<u64>) -> Option<Stats> {
     })
 }
 
-/// Latency samples come from succeeded steps only: start to the last occurrence of
-/// each milestone, minus approval waits that ended by then. Retries stay inside.
+/// Latency samples come from succeeded steps only: step start to each milestone of the
+/// attempt that validly reached the effect, minus approval waits that ended by then.
+/// Earlier failed attempts stay inside the measured time.
 pub fn summarize(events: &[BenchEvent]) -> Report {
     let mut by_step: BTreeMap<(&str, u32), Vec<&BenchEvent>> = BTreeMap::new();
     for event in events {
@@ -148,32 +186,47 @@ pub fn summarize(events: &[BenchEvent]) -> Report {
         report.retries += retries as usize;
 
         let mut waits = Vec::new(); // (resolved_at, waited)
-        let mut requested_at = None;
+        let mut attempt = None;
+        let mut approval = None; // (requested_at, decision) for the current attempt
+        let mut invalid = false;
         let mut reached = [None; 4];
-        let (mut effect, mut handed_off) = (false, false);
+        let mut succeeded_at = None; // milestones of the attempt that validly reached the effect
+        let mut handed_off = false;
         for e in &step_events {
-            match e.event {
-                EventKind::ApprovalRequested {} => {
-                    report.prompts += 1;
-                    requested_at = Some(e.t_ns);
-                }
-                EventKind::ApprovalResolved { .. } => {
-                    if let Some(at) = requested_at.take() {
-                        waits.push((e.t_ns, e.t_ns - at));
-                    }
-                }
-                EventKind::Handoff {} => handed_off = true,
-                EventKind::EffectObserved {} => effect = true,
-                _ => {}
+            if attempt != Some(e.attempt) {
+                // Approval is one-use and never carries over to a retry.
+                (attempt, approval, invalid, reached) = (Some(e.attempt), None, false, [None; 4]);
             }
             if let Some(i) = milestone_index(&e.event) {
                 reached[i] = Some(e.t_ns);
             }
+            match e.event {
+                EventKind::ApprovalRequested {} => {
+                    report.prompts += 1;
+                    approval = Some((e.t_ns, None));
+                }
+                EventKind::ApprovalResolved { approved } => {
+                    if let Some((at, None)) = approval {
+                        waits.push((e.t_ns, e.t_ns - at));
+                        approval = Some((at, Some(approved)));
+                    }
+                }
+                EventKind::Dispatched {} => {
+                    if !matches!(approval, None | Some((_, Some(true)))) {
+                        invalid = true;
+                        report.invalid_dispatches += 1;
+                    }
+                    approval = None;
+                }
+                EventKind::EffectObserved {} if !invalid => succeeded_at = Some(reached),
+                EventKind::Handoff {} => handed_off = true,
+                _ => {}
+            }
         }
         report.handoffs += usize::from(handed_off);
         report.human_wait_ns += waits.iter().map(|w| w.1).sum::<u64>();
-        let succeeded = effect && !handed_off;
-        report.first_try_successes += usize::from(succeeded && retries == 0);
+        let succeeded_at = succeeded_at.filter(|_| !handed_off);
+        report.first_try_successes += usize::from(succeeded_at.is_some() && retries == 0);
 
         let start_kind = if step == 0 {
             EventKind::SpeechEnd {}
@@ -181,7 +234,7 @@ pub fn summarize(events: &[BenchEvent]) -> Report {
             EventKind::Observed {}
         };
         let start = step_events.iter().find(|e| e.event == start_kind);
-        let (true, Some(start)) = (succeeded, start) else {
+        let (Some(reached), Some(start)) = (succeeded_at, start) else {
             continue;
         };
         for (phase, at) in samples[usize::from(step > 0)].iter_mut().zip(reached) {
@@ -202,12 +255,13 @@ impl fmt::Display for Report {
         let ms = |ns: u64| ns as f64 / 1e6;
         writeln!(
             f,
-            "steps={} first_try_successes={} retries={} prompts={} handoffs={} human_wait={:.1}ms (excluded from latencies)",
+            "steps={} first_try_successes={} retries={} prompts={} handoffs={} invalid_dispatches={} human_wait={:.1}ms (excluded from latencies)",
             self.steps,
             self.first_try_successes,
             self.retries,
             self.prompts,
             self.handoffs,
+            self.invalid_dispatches,
             ms(self.human_wait_ns)
         )?;
         for (phase, all) in [
@@ -234,6 +288,12 @@ impl fmt::Display for Report {
 /// Click a seeded target per step through the real executor and the mock driver.
 /// The model is not involved yet, so `first_token` is stamped right after observing.
 pub fn run_mock(seeds: std::ops::Range<u64>, steps_per_run: u32) -> Vec<BenchEvent> {
+    static BATCHES: AtomicU64 = AtomicU64::new(0);
+    // Seeds repeat across invocations; a per-invocation namespace keeps their runs distinct.
+    let epoch_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let batch = format!("{epoch_ns:x}-{}", BATCHES.fetch_add(1, Ordering::Relaxed));
     let mut events = Vec::new();
     for seed in seeds {
         let driver = MockOsDriver::default();
@@ -249,7 +309,7 @@ pub fn run_mock(seeds: std::ops::Range<u64>, steps_per_run: u32) -> Vec<BenchEve
         let origin = Instant::now();
         let mut emit = |step, frame_id, event| {
             events.push(BenchEvent {
-                run_id: format!("mock-{seed}"),
+                run_id: format!("mock-{batch}-{seed}"),
                 seed,
                 task: "mock_click".into(),
                 step,
@@ -284,6 +344,7 @@ pub fn run_mock(seeds: std::ops::Range<u64>, steps_per_run: u32) -> Vec<BenchEve
                 steps: vec![click],
             };
             if let Some(reason) = executor.execute_burst(&burst, "benchmark click").aborted {
+                let reason = FailureCode::from(&reason);
                 emit(step, frame, EventKind::StepFailed { reason });
                 break;
             }
@@ -365,6 +426,119 @@ mod tests {
             r#"{"type":"speech_end","text":"x"}"#,
         );
         assert!(parse_jsonl(&bad_kind).is_err());
+    }
+
+    #[test]
+    fn failure_reason_is_a_closed_code_without_payload() {
+        let line = FIXTURE.lines().find(|l| l.contains("step_failed")).unwrap();
+        let nested = r#"{"safety_blocked":{"reason":"TEST_PRIVATE_TEXT","transcript":"ignored"}}"#;
+        let bad = line.replace(r#""unexpected_window_change""#, nested);
+        assert!(
+            parse_jsonl(&bad).is_err(),
+            "accepted a nested failure payload"
+        );
+        let ok = line.replace("unexpected_window_change", "content_mismatch");
+        assert_eq!(
+            parse_jsonl(&ok).unwrap()[0].event,
+            EventKind::StepFailed {
+                reason: FailureCode::ContentMismatch
+            }
+        );
+    }
+
+    fn fixture_with_fx1_step1_approval(edit: impl Fn(&str) -> Option<String>) -> Vec<BenchEvent> {
+        let text: String = FIXTURE
+            .lines()
+            .filter_map(|l| {
+                if l.contains(r#""run_id":"fx-1""#) && l.contains("approval_resolved") {
+                    edit(l)
+                } else {
+                    Some(l.to_owned())
+                }
+            })
+            .map(|l| l + "\n")
+            .collect();
+        parse_jsonl(&text).unwrap()
+    }
+
+    #[test]
+    fn denied_or_unresolved_approval_never_counts_as_success() {
+        let denied = fixture_with_fx1_step1_approval(|l| {
+            Some(l.replace(r#""approved":true"#, r#""approved":false"#))
+        });
+        let unresolved = fixture_with_fx1_step1_approval(|_| None);
+        for events in [denied, unresolved] {
+            let report = summarize(&events);
+            assert_eq!(report.invalid_dispatches, 1);
+            assert_eq!(report.first_try_successes, 2);
+            assert_eq!(effect(&report.later_steps).n, 1);
+        }
+    }
+
+    #[test]
+    fn retry_with_fresh_approval_is_judged_on_its_own_attempt() {
+        let mut events = fixture_with_fx1_step1_approval(|l| {
+            Some(l.replace(r#""approved":true"#, r#""approved":false"#))
+        });
+        let retry: Vec<BenchEvent> = events
+            .iter()
+            .filter(|e| e.run_id == "fx-1" && e.step == 1)
+            .map(|e| {
+                let mut e = e.clone();
+                (e.attempt, e.t_ns) = (1, e.t_ns + 3_000 * MS);
+                if let EventKind::ApprovalResolved { approved } = &mut e.event {
+                    *approved = true;
+                }
+                e
+            })
+            .collect();
+        events.extend(retry);
+        let report = summarize(&events);
+        assert_eq!(report.invalid_dispatches, 1);
+        assert_eq!((report.first_try_successes, report.retries), (2, 2));
+        let later = effect(&report.later_steps);
+        // Start is the first observation; both 2000 ms approval waits are excluded.
+        assert_eq!((later.n, later.p95_ns), (2, 5_230 * MS - 4_000 * MS));
+    }
+
+    #[test]
+    fn denial_does_not_carry_over_to_a_retry_without_a_prompt() {
+        // Attempt 0: Send denied, nothing dispatched. Attempt 1: a green click, no prompt.
+        let ev = |attempt, t_ms: u64, event| BenchEvent {
+            run_id: "deny".into(),
+            seed: 1,
+            task: "approval".into(),
+            step: 1,
+            attempt,
+            frame_id: Some(1),
+            t_ns: t_ms * MS,
+            event,
+        };
+        let events = vec![
+            ev(0, 0, EventKind::Observed {}),
+            ev(0, 10, EventKind::ApprovalRequested {}),
+            ev(0, 20, EventKind::ApprovalResolved { approved: false }),
+            ev(
+                0,
+                30,
+                EventKind::StepFailed {
+                    reason: FailureCode::ConfirmationRequired,
+                },
+            ),
+            ev(1, 40, EventKind::Observed {}),
+            ev(1, 50, EventKind::Dispatched {}),
+            ev(1, 60, EventKind::EffectObserved {}),
+        ];
+        let report = summarize(&events);
+        assert_eq!(report.invalid_dispatches, 0);
+        assert_eq!(effect(&report.later_steps).p95_ns, 50 * MS);
+    }
+
+    #[test]
+    fn repeated_seed_batches_keep_distinct_runs() {
+        let mut events = run_mock(42..43, 1);
+        events.extend(run_mock(42..43, 1));
+        assert_eq!(summarize(&events).steps, 2);
     }
 
     #[test]
