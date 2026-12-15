@@ -375,11 +375,19 @@ pub struct StreamState {
     tool_index: Option<u64>,
     pub usage: Usage,
     pub error: Option<String>,
-    /// The provider said the response is finished: a stop or finish reason arrived.
-    pub done: bool,
+    /// The provider's stop or finish reason, once it arrives.
+    pub stop_reason: Option<String>,
 }
 
 impl StreamState {
+    /// The response finished normally. A truncated (`max_tokens`, `length`) or filtered one did not.
+    pub fn finished(&self) -> bool {
+        matches!(
+            self.stop_reason.as_deref(),
+            Some("tool_use" | "end_turn" | "stop_sequence" | "tool_calls" | "stop")
+        )
+    }
+
     pub fn push(&mut self, provider: &Provider, bytes: &[u8], now_ns: u64) {
         self.pending.extend_from_slice(bytes);
         while let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
@@ -425,14 +433,18 @@ impl StreamState {
                     }
                 }
                 Some("message_delta") => {
-                    self.done |= e["delta"]["stop_reason"].is_string();
+                    if let Some(r) = e["delta"]["stop_reason"].as_str() {
+                        self.stop_reason = Some(r.into());
+                    }
                     self.usage.output = e["usage"]["output_tokens"].as_u64();
                     self.usage.cost_micro_usd = anthropic_cost(model, &self.usage);
                 }
                 _ => {}
             },
             Provider::OpenRouter { .. } => {
-                self.done |= e["choices"][0]["finish_reason"].is_string();
+                if let Some(r) = e["choices"][0]["finish_reason"].as_str() {
+                    self.stop_reason = Some(r.into());
+                }
                 let delta = &e["choices"][0]["delta"];
                 let spoke = delta["content"].as_str().is_some_and(|s| !s.is_empty())
                     || delta["reasoning"].as_str().is_some_and(|s| !s.is_empty())
@@ -667,6 +679,7 @@ fn print_stt(events: &[BenchEvent]) {
     }
     for (case, evs) in by_case {
         let (mut delays, mut errs, mut refs, mut false_triggers) = (vec![], 0, 0, 0);
+        let mut failed = 0;
         let mut starts = BTreeMap::new();
         for e in &evs {
             match e.event {
@@ -682,13 +695,14 @@ fn print_stt(events: &[BenchEvent]) {
                     (errs, refs) = (errs + word_errors, refs + ref_words);
                     false_triggers += usize::from(false_trigger);
                 }
+                EventKind::StepFailed { .. } => failed += 1,
                 _ => {}
             }
         }
         let n = delays.len();
         let (median, p95) = median_p95(delays).unwrap_or_default();
         println!(
-            "{case:<11} n={n} delay median={:.1}ms p95~={:.1}ms word_errors={errs}/{refs} false_triggers={false_triggers}",
+            "{case:<11} n={n} failed={failed} delay median={:.1}ms p95~={:.1}ms word_errors={errs}/{refs} false_triggers={false_triggers}",
             median as f64 / 1e6,
             p95 as f64 / 1e6,
         );
@@ -749,6 +763,7 @@ struct Live {
     http: reqwest::Client,
     provider: Provider,
     key: String,
+    url: String,
 }
 
 fn env_key(name: &str) -> Result<String, String> {
@@ -764,29 +779,32 @@ fn http_client() -> Result<reqwest::Client, String> {
 
 impl Live {
     fn new(provider: Provider) -> Result<Self, String> {
-        let key = match provider {
-            Provider::Anthropic { .. } => env_key("ANTHROPIC_API_KEY")?,
-            Provider::OpenRouter { .. } => env_key("OPENROUTER_API_KEY")?,
+        let (key, url) = match provider {
+            Provider::Anthropic { .. } => (
+                env_key("ANTHROPIC_API_KEY")?,
+                "https://api.anthropic.com/v1/messages",
+            ),
+            Provider::OpenRouter { .. } => (
+                env_key("OPENROUTER_API_KEY")?,
+                "https://openrouter.ai/api/v1/chat/completions",
+            ),
         };
         let http = http_client()?;
         Ok(Self {
             http,
             provider,
             key,
+            url: url.into(),
         })
     }
 
     async fn post(&self, body: &Value) -> Result<reqwest::Response, String> {
+        let req = self.http.post(&self.url);
         let req = match self.provider {
-            Provider::Anthropic { .. } => self
-                .http
-                .post("https://api.anthropic.com/v1/messages")
+            Provider::Anthropic { .. } => req
                 .header("x-api-key", &self.key)
                 .header("anthropic-version", "2023-06-01"),
-            Provider::OpenRouter { .. } => self
-                .http
-                .post("https://openrouter.ai/api/v1/chat/completions")
-                .bearer_auth(&self.key),
+            Provider::OpenRouter { .. } => req.bearer_auth(&self.key),
         };
         let resp = req.json(body).send().await.map_err(|e| e.to_string())?;
         if resp.status().is_success() {
@@ -950,13 +968,14 @@ fn record_step(
         trace.at(t, step, Some(frame_id), EventKind::FirstToken {});
     }
     trace.emit(step, Some(frame_id), out.usage.event(UsageCall::Complete));
-    if out.error.is_some() || !out.done {
+    if out.error.is_some() || !out.finished() {
         let reason = FailureCode::IncompleteResponse;
         trace.emit(step, Some(frame_id), EventKind::StepFailed { reason });
-        let error = out
-            .error
-            .as_deref()
-            .unwrap_or("stream ended without a stop reason");
+        let error = match (&out.error, &out.stop_reason) {
+            (Some(e), _) => e.clone(),
+            (None, Some(r)) => format!("stopped with {r}"),
+            (None, None) => "stream ended without a stop reason".into(),
+        };
         return Err(format!("step {step}: {error}"));
     }
     let (burst, at) = match validate_click(out, mille) {
@@ -1088,6 +1107,8 @@ async fn vision_trial(
         trace.emit(0, Some(1), usage.event(UsageCall::Warm));
     }
     step0?;
+    // The warm-up's cost is known only now, so check again before the next paid request.
+    check_budget(trace.events)?;
 
     // Later step: always a fresh observation and a full request, timed from `observed`.
     trace.emit(1, Some(3), EventKind::Observed {});
@@ -1329,37 +1350,44 @@ async fn run_stt(
                         return Err(format!("{}: {e}", trace.run_id));
                     }
                 };
-                let usage = Usage {
-                    input: v["usage"]["input_tokens"].as_u64(),
-                    output: v["usage"]["output_tokens"].as_u64(),
-                    cache_write: None,
-                    cache_read: None,
-                    cost_micro_usd: v["usage"]["cost"]
-                        .as_number()
-                        .and_then(|c| usd_to_micros(&c.to_string())),
-                };
-                if !status.is_success() {
-                    eprintln!("{} HTTP {status}: {v}", trace.run_id);
-                    trace.emit(0, None, usage.event(UsageCall::Stt));
-                    continue;
-                }
-                let text = v["text"].as_str().unwrap_or_default();
-                // Synthetic speech only, so the transcript is safe to show; it never enters the trace.
-                eprintln!("{}: {text:?}", trace.run_id);
-                trace.emit(
-                    0,
-                    None,
-                    EventKind::TranscriptFinal {
-                        ref_words: words(case.command).len() as u32,
-                        word_errors: word_errors(case.command, text),
-                        false_trigger: case.command.is_empty() && !words(text).is_empty(),
-                    },
-                );
-                trace.emit(0, None, usage.event(UsageCall::Stt));
+                record_stt(&mut trace, case, status, &v);
             }
         }
     }
     Ok(())
+}
+
+/// Scores one transcription reply. Only a success with a `text` string is a transcript;
+/// anything else is a failed call. Every call leaves a usage event.
+fn record_stt(trace: &mut Trace<'_>, case: &Case, status: reqwest::StatusCode, v: &Value) {
+    let usage = Usage {
+        input: v["usage"]["input_tokens"].as_u64(),
+        output: v["usage"]["output_tokens"].as_u64(),
+        cache_write: None,
+        cache_read: None,
+        cost_micro_usd: v["usage"]["cost"]
+            .as_number()
+            .and_then(|c| usd_to_micros(&c.to_string())),
+    };
+    let Some(text) = v["text"].as_str().filter(|_| status.is_success()) else {
+        eprintln!("{} HTTP {status}, no transcript: {v}", trace.run_id);
+        let reason = FailureCode::IncompleteResponse;
+        trace.emit(0, None, EventKind::StepFailed { reason });
+        trace.emit(0, None, usage.event(UsageCall::Stt));
+        return;
+    };
+    // Synthetic speech only, so the transcript is safe to show; it never enters the trace.
+    eprintln!("{}: {text:?}", trace.run_id);
+    trace.emit(
+        0,
+        None,
+        EventKind::TranscriptFinal {
+            ref_words: words(case.command).len() as u32,
+            word_errors: word_errors(case.command, text),
+            false_trigger: case.command.is_empty() && !words(text).is_empty(),
+        },
+    );
+    trace.emit(0, None, usage.event(UsageCall::Stt));
 }
 
 /// Joins trace files, refusing any run that appears in more than one, so separate trials
@@ -1382,6 +1410,17 @@ fn merge_traces(files: Vec<(&str, Vec<BenchEvent>)>) -> Result<Vec<BenchEvent>, 
         all.extend(events);
     }
     Ok(all)
+}
+
+/// Reads the trace files given to `prefill report`.
+fn load_report(paths: &[String]) -> Result<Vec<BenchEvent>, String> {
+    let mut files = Vec::new();
+    for path in paths {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let events = bench::parse_jsonl(&text).map_err(|e| format!("{path}: {e}"))?;
+        files.push((path.as_str(), events));
+    }
+    merge_traces(files)
 }
 
 const USAGE: &str = "usage: fd-daemon prefill vision <trials> <anthropic:MODEL | openrouter:MODEL@TAG[+mille]>...\n\
@@ -1412,13 +1451,7 @@ pub async fn cli(args: &[String]) -> Result<(), String> {
             ("stt", run_stt(trials()?, specs, &mut events).await)
         }
         Some("report") => {
-            let mut files = Vec::new();
-            for path in &args[1..] {
-                let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-                let events = bench::parse_jsonl(&text).map_err(|e| format!("{path}: {e}"))?;
-                files.push((path.as_str(), events));
-            }
-            print_report(&merge_traces(files)?);
+            print_report(&load_report(&args[1..])?);
             return Ok(());
         }
         _ => return Err(USAGE.into()),
@@ -1429,6 +1462,8 @@ pub async fn cli(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn anthropic() -> Provider {
         Provider::Anthropic {
@@ -2096,6 +2131,236 @@ event: message_delta",
         assert_eq!(merged.unwrap().len(), sonnet.len() + stt.len());
         let twice = merge_traces(vec![("a", sonnet.clone()), ("b", sonnet)]).unwrap_err();
         assert!(twice.contains("both a and b"), "{twice}");
+    }
+
+    /// Runs every `prefill report` command published in the results doc through the CLI's
+    /// loader, expanding a `*` in a file name as the shell would.
+    fn published_reports() -> Vec<Vec<BenchEvent>> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        include_str!("../../../docs/m0/CHA-7-results.md")
+            .lines()
+            .filter_map(|l| l.strip_prefix("cargo run -p fd-daemon -- prefill report "))
+            .map(|args| {
+                let mut paths = Vec::new();
+                for arg in args.split_whitespace() {
+                    let (dir, name) = arg.rsplit_once('/').unwrap();
+                    let Some((pre, post)) = name.split_once('*') else {
+                        paths.push(root.join(arg));
+                        continue;
+                    };
+                    let mut matched: Vec<PathBuf> = std::fs::read_dir(root.join(dir))
+                        .unwrap()
+                        .map(|e| e.unwrap().path())
+                        .filter(|p| {
+                            let n = p.file_name().unwrap().to_str().unwrap();
+                            n.starts_with(pre) && n.ends_with(post)
+                        })
+                        .collect();
+                    matched.sort();
+                    paths.extend(matched);
+                }
+                let paths: Vec<String> = paths
+                    .iter()
+                    .map(|p| p.to_str().unwrap().to_owned())
+                    .collect();
+                load_report(&paths).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn published_report_commands_reproduce_the_published_paired_haiku_numbers() {
+        let reports = published_reports();
+        assert_eq!(reports.len(), 2, "original trials and strict re-check");
+        // Per command: paired first actions per arm, and validated-call medians in ms for
+        // post-speech, local preparation and prefill, as published.
+        for (events, n, medians) in [
+            (&reports[0], 6, [970, 989, 990]),
+            (&reports[1], 2, [967, 896, 858]),
+        ] {
+            for (arm, median) in ["post_speech", "local_prep", "prefill"]
+                .into_iter()
+                .zip(medians)
+            {
+                let task = format!("{arm}:anthropic/claude-haiku-5-5");
+                let paired: Vec<BenchEvent> = events
+                    .iter()
+                    .filter(|e| e.task == task && !frame_moves(e.seed))
+                    .cloned()
+                    .collect();
+                let s = bench::summarize(&paired).first_action[1].unwrap();
+                let ms = (s.median_ns + 500_000) / 1_000_000;
+                assert_eq!((s.n, ms), (n, median), "{task}");
+            }
+        }
+    }
+
+    /// Reads one HTTP/1.1 request, headers and body, and returns it as text.
+    async fn read_request(sock: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0; 8192];
+        loop {
+            let n = sock.read(&mut chunk).await.unwrap();
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            let Some(end) = text.find("\r\n\r\n") else {
+                assert!(n > 0, "connection closed mid-headers");
+                continue;
+            };
+            let len = text[..end]
+                .lines()
+                .find_map(|l| {
+                    let l = l.to_ascii_lowercase();
+                    l.strip_prefix("content-length:")
+                        .map(|v| v.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            if buf.len() >= end + 4 + len || n == 0 {
+                return text;
+            }
+        }
+    }
+
+    /// A local stand-in for the provider: HTTP 500 to the warm-up, which is not streamed,
+    /// and `sse` to every streamed completion. Returns its URL and a request counter.
+    async fn mock_provider(sse: &'static str) -> (String, Arc<AtomicUsize>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let streamed = read_request(&mut sock).await.contains(r#""stream":true"#);
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let (status, body) = if streamed {
+                        ("200 OK", sse)
+                    } else {
+                        ("500 Internal Server Error", r#"{"type":"error"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        (url, requests)
+    }
+
+    #[tokio::test]
+    async fn failed_warm_up_stops_the_trial_before_the_later_step() {
+        let (url, requests) = mock_provider(ANTHROPIC_SSE).await;
+        let live = Live {
+            http: http_client().unwrap(),
+            provider: anthropic(),
+            key: "test".into(),
+            url,
+        };
+        let mut events = Vec::new();
+        let result = vision_trial(&live, "b", Condition::Prefill, 0, 1, &mut events).await;
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2,
+            "only warm-up and step 0"
+        );
+        assert!(result.unwrap_err().contains("unknown"));
+        // The partial trace keeps step 0 and the warm-up's unknown cost, and nothing later.
+        assert!(
+            events
+                .iter()
+                .any(|e| e.step == 0 && e.event == EventKind::Dispatched {})
+        );
+        assert!(events.iter().any(|e| matches!(
+            e.event,
+            EventKind::Usage {
+                call: UsageCall::Warm,
+                cost_micro_usd: None,
+                ..
+            }
+        )));
+        assert!(events.iter().all(|e| e.step == 0));
+    }
+
+    fn stt(status: reqwest::StatusCode, reply: Value) -> Vec<BenchEvent> {
+        let playback = CASES.iter().find(|c| c.name == "playback").unwrap();
+        let mut events = Vec::new();
+        let mut trace = Trace {
+            events: &mut events,
+            run_id: "s".into(),
+            task: "stt:test".into(),
+            seed: 0,
+            origin: Instant::now(),
+        };
+        record_stt(&mut trace, playback, status, &reply);
+        events
+    }
+
+    #[test]
+    fn stt_reply_without_text_is_a_failed_call_not_a_clean_playback() {
+        let transcribed = |events: &[BenchEvent]| {
+            events
+                .iter()
+                .filter(|e| matches!(e.event, EventKind::TranscriptFinal { .. }))
+                .count()
+        };
+        let usage = |events: &[BenchEvent]| {
+            events
+                .iter()
+                .filter(|e| matches!(e.event, EventKind::Usage { .. }))
+                .count()
+        };
+        let ok = reqwest::StatusCode::OK;
+        for reply in [
+            stt(ok, json!({"error": {"message": "upstream failed"}})),
+            stt(ok, json!({"text": null})),
+            stt(reqwest::StatusCode::BAD_GATEWAY, json!({"text": ""})),
+        ] {
+            assert!(failed(&reply, FailureCode::IncompleteResponse), "{reply:?}");
+            assert_eq!((transcribed(&reply), usage(&reply)), (0, 1));
+        }
+        let heard = stt(ok, json!({"text": "Today's forecast"}));
+        assert!(heard.iter().any(|e| matches!(
+            e.event,
+            EventKind::TranscriptFinal {
+                false_trigger: true,
+                ..
+            }
+        )));
+        let silent = stt(ok, json!({"text": ""}));
+        assert_eq!(
+            transcribed(&silent),
+            1,
+            "an empty transcript is a valid reply"
+        );
+    }
+
+    #[test]
+    fn truncated_response_is_incomplete_even_when_the_first_click_parses() {
+        let truncated = ANTHROPIC_SSE.replace(
+            r#""stop_reason":"tool_use""#,
+            r#""stop_reason":"max_tokens""#,
+        );
+        assert_ne!(truncated, ANTHROPIC_SSE);
+        let events = record(&anthropic(), &truncated);
+        assert!(failed(&events, FailureCode::IncompleteResponse));
+        assert_eq!(complete_costs(&events), vec![Some(64)], "call still priced");
+        assert_eq!(bench::summarize(&events).first_try_successes, 0);
+
+        let click = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"execute_action_burst","arguments":"{\"burst_id\":\"b\",\"steps\":[{\"kind\":\"click\",\"at\":{\"x\":680,\"y\":422},\"button\":\"left\",\"count\":1}]}"}}]}}]}"#;
+        for reason in ["length", "content_filter", "error"] {
+            let finish = format!(
+                r#"data: {{"choices":[{{"delta":{{}},"finish_reason":"{reason}"}}],"usage":{{"prompt_tokens":1,"completion_tokens":1,"cost":0.0001}}}}"#
+            );
+            let events = record(&openrouter(), &format!("{click}\n{finish}\n"));
+            assert!(failed(&events, FailureCode::IncompleteResponse), "{reason}");
+            assert_eq!(bench::summarize(&events).first_try_successes, 0);
+        }
     }
 
     #[test]

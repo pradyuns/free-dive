@@ -46,6 +46,9 @@ The prefill benchmark (`crates/fd-daemon/src/prefill.rs`) adds the last six type
 - The live runner stops sending paid requests once known spend passes its cap or any recorded call has a null cost. The partial trace is written either way.
 - Each vision task is reported in two strata that are never pooled: the paired cases, and the stale stress case, in which the frame changes before speech ends in every condition. The stratum comes from `seed`, which is the trial number.
 - Overlapped runs are counted on their own and are never counted as eligible or confirmed cache hits. For traces with no `prefix_ready` record, overlap is reported as unknown.
+- A stop or finish reason counts only if the response finished normally: `tool_use`, `end_turn` or `stop_sequence` from Anthropic, `tool_calls` or `stop` from OpenRouter. A truncated or filtered response, such as `max_tokens`, `length` or `content_filter`, ends the attempt with `step_failed` (`incomplete_response`), even when its first click parses.
+- The budget is checked again before a vision trial's later step, once the warm-up's cost is known.
+- A transcription reply counts only if it is an HTTP success with a `text` string. Anything else records `step_failed` (`incomplete_response`) and a `usage` event, and no `transcript_final`.
 
 ## What the report counts
 

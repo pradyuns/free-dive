@@ -1,8 +1,8 @@
 # CHA-7: transcription and speech-onset prefill results
 
-Live run on 2026-12-14 from one Mac on a home network. Total live spend was **$0.60**, including probes, and the committed traces account for $0.581 of it. The cap was $5.
+Live run on 2026-12-14 from one Mac on a home network. The original run's live spend was **$0.60**, including probes, and its traces account for $0.581 of it. The strict re-check below cost another $0.015. The cap was $5.
 
-Raw traces are in `crates/fd-daemon/fixtures/live/`. They hold timings, token counts and costs only. After the CHA-7 review, every figure below was re-scored offline from these traces with the fixed report code. No paid or live calls were made for the re-score. To reproduce every table below:
+Raw traces are in `crates/fd-daemon/fixtures/live/`. They hold timings, token counts and costs only. The original trials are `cha7-*.jsonl`. The strict re-check is in `recheck/`, outside that glob, so the two are never pooled. After the CHA-7 review, every figure below was re-scored offline from these traces with the fixed report code. No paid or live calls were made for the re-score. To reproduce every table below, from the original trials only:
 
 ```sh
 cargo run -p fd-daemon -- prefill report crates/fd-daemon/fixtures/live/cha7-*.jsonl
@@ -12,12 +12,17 @@ cargo run -p fd-daemon -- prefill report crates/fd-daemon/fixtures/live/cha7-*.j
 
 ## Strict re-check: Haiku 5.5 (fixed runner)
 
-After the review fixes, one small paid run re-checked the figure the provider recommendation depends on: Haiku's click accuracy under the fixed rule. The rule requires exactly one tool call holding one left single-click on target, and terminal completion evidence. The run used `prefill vision 3 anthropic:claude-haiku-5-5`, so 3 trials in each of the 3 conditions, 18 steps. It cost $0.015, and its trace is `crates/fd-daemon/fixtures/live/cha7-vision-haiku-strict-recheck.jsonl`.
+After the review fixes, one small paid run re-checked the figure the provider recommendation depends on: Haiku's click accuracy under the fixed rule. The rule requires exactly one tool call holding one left single-click on target, and terminal completion evidence. The run used `prefill vision 3 anthropic:claude-haiku-5-5`, so 3 trials in each of the 3 conditions, 18 steps. It cost $0.015, and its trace is `crates/fd-daemon/fixtures/live/recheck/cha7-vision-haiku-strict-recheck.jsonl`.
+
+```sh
+cargo run -p fd-daemon -- prefill report crates/fd-daemon/fixtures/live/recheck/cha7-vision-haiku-strict-recheck.jsonl
+```
 
 - **Accuracy:** 18 of 18 steps passed the fixed rule, 6 of 6 in each condition, including the stale stress case.
 - **Completion and cost:** every call had terminal completion and a known cost. No `invalid_tool_call` or `incomplete_response` occurred.
 - **Prefill readiness:** both paired warm-ups were ready before their completion was sent (`prefix_ready: true`, 0 overlapped), and both were cache hits. The stale warm-up was rejected as designed.
-- **Latency:** first-action validated-call medians were 967 ms post-speech, 896 ms with local preparation and 858 ms with prefill. At N = 2 these medians are noise, not a ranking.
+- **Latency:** first-action validated-call medians were 967 ms post-speech, 896 ms with local preparation and 858 ms with prefill. At N = 2 these medians are noise, not a ranking. They come from this trace alone and are not part of the tables below.
+- **Later runner fixes:** after this run, the runner was tightened three more ways. A stop or finish reason now counts only if the response finished normally, the budget is checked again before the later step, and a transcription reply needs a `text` field. None changes this trace. Every completion's output was 110–159 tokens, under the 1,024-token limit, every call had a known cost, and the run made no transcription calls.
 
 Sonnet and Nemotron weren't re-run, so their accuracy under the fixed rule is still **unavailable until rerun**.
 
@@ -32,8 +37,8 @@ Sonnet and Nemotron weren't re-run, so their accuracy under the fixed rule is st
 
 | Review rule | Re-checkable from the traces? | Result |
 |---|---|---|
-| A step counts only after terminal completion evidence | Indirectly. All 78 Anthropic completions carry a final output-token count of 109–170. That count arrives only in `message_delta`, which also carries the stop reason. All 56 OpenRouter calls carry final usage and cost, which arrive after the finish reason. | Holds for every call. No published figure changes. |
-| A failed call is kept, with unknown cost if final usage is missing | Yes. Every one of the 126 vision steps has exactly one completion usage event, and every run has both steps. All 50 STT calls have a usage event and a transcript. No usage event has a null cost. | No call was lost. Spend figures stand. |
+| A step counts only after terminal completion evidence | Indirectly. All 78 Anthropic completions carry a final output-token count of 109–170. That count arrives only in `message_delta`, which also carries the stop reason. All 56 OpenRouter calls carry final usage and cost, which arrive after the finish reason. The traces don't record the reason itself, but every completion's output (109–170 Anthropic, 74–112 OpenRouter tokens) is under the 1,024-token limit, so none stopped at `max_tokens` or `length`. | Holds for every call. No published figure changes. |
+| A failed call is kept, with unknown cost if final usage is missing | Yes. Every one of the 126 vision steps has exactly one completion usage event, and every run has both steps. All 50 STT calls have a usage event and a transcript, so no reply lacked `text`. No usage event has a null cost. | No call was lost. Spend figures stand. |
 | Exactly one tool call, holding one left single-click | No. The traces record only the action kind `click`, not the button or click count. The old parser dropped any extra tool calls before the trace was written. | Click accuracy under the fixed rule is **unavailable until rerun**. Latency samples come from steps that passed the old position-only rule. A step the fixed rule rejects would drop out. |
 | Warm-up start, completion and readiness at send | Partly. `prefill_sent` marks the start. The traces have no `prefill_done` or `prefix_ready`. | Overlap is **unavailable until rerun**, and the report prints it as `overlapped=unknown`. Cache reads show the prefix was cached by the time each completion was processed, not whether the warm-up had returned before the completion was sent. |
 | The stale case is the same task in every arm | No. In the committed run, only the prefill arm saw the moved list. The other arms ran the name case on the unchanged frame. | The stale stratum is reported per arm. Comparing arms on the stale case is **unavailable until rerun**. The fixed runner moves the list in every arm. |
@@ -46,7 +51,7 @@ Sonnet and Nemotron weren't re-run, so their accuracy under the fixed rule is st
 - **Frames:** `crates/fd-daemon/fixtures/prefill/frame_a.png` and `frame_b.png`. These are synthetic 800×500 PNGs (25 KB and 21 KB), drawn by `make_frames.swift`, with labeled targets at known coordinates. Frame B removes the Save, Cancel and Export buttons, adds a Close button and reorders the contact list.
 - **Commands:** "Click Save." / "Click Save, no, Cancel." / "Open the chat with Priya Raman." / "Click Export.". The vision runs use the reference text, so recognition errors do not leak into the vision comparison. The later step is always "Click Close." on frame B.
 - **Tools:** all 8 `desktop_tool_declarations()`. Anthropic receives them as `input_schema` and OpenRouter as `function` tools.
-- **Scoring:** the fixed runner scores a click only if the stream ended with a stop or finish reason and held exactly one tool call: one `execute_action_burst` with one left single-click inside the target rectangle. Otherwise the attempt ends with `step_failed` (`incomplete_response` or `invalid_tool_call`). The committed traces were scored under the old rule: a one-step click whose position landed inside the target rectangle.
+- **Scoring:** the fixed runner scores a click only if the stream ended with a normal stop or finish reason (`tool_use`, `end_turn` or `stop_sequence` from Anthropic, `tool_calls` or `stop` from OpenRouter) and held exactly one tool call: one `execute_action_burst` with one left single-click inside the target rectangle. Otherwise the attempt ends with `step_failed` (`incomplete_response` or `invalid_tool_call`). A truncated response, such as `max_tokens` or `length`, is `incomplete_response` even when its first click parses. The committed traces were scored under the old rule: a one-step click whose position landed inside the target rectangle.
 - **Session prompt:** the system prompt starts with a per-command session nonce. Without it, a cache entry left by an earlier trial would make a cold run look warm.
 - **Timing:** every vision trial assumes 1.5 s of speech. The first-action timer starts at speech end. The later-step timer starts at a fresh observation of frame B.
 - **Effect:** a validated, on-target click is dispatched through the real `BurstExecutor` to `MockOsDriver`, and the effect is a mock capture. "Effect" is therefore the validated-call time plus less than 0.2 ms. Measuring real UI effect needs the Mac host from CHA-3.
@@ -71,7 +76,7 @@ The name case is a **stale stress case**: the contact list moves before speech e
 | OpenRouter `/api/v1/audio/transcriptions` | `openai/whisper-large-v3-turbo` pinned to `groq` | `language: en`, JSON response, base64 WAV body |
 | OpenRouter `/api/v1/audio/transcriptions` | `deepgram/nova-3` pinned to `deepgram` | Same as Whisper |
 
-Every provider request, including STT, has a 60 s timeout. Before each paid request, the runner checks the budget. It stops if known spend has passed the cap, or if any recorded call has unknown cost. The partial trace is written in both cases.
+Every provider request, including STT, has a 60 s timeout. Before each paid request, the runner checks the budget, including before the later step, once the warm-up's cost is known. It stops if known spend has passed the cap, or if any recorded call has unknown cost. The partial trace is written in both cases.
 
 **Why Nemotron on Together:** OpenRouter's `/api/v1/models` and `/models/{id}/endpoints` APIs list image input, `tools`, `tool_choice` and `supports_implicit_caching: true` for the Together endpoint. Its cache-read price is $0.02/MTok against $0.15/MTok for input. Other fast endpoints were candidates too (Fireworks, BaseTen, Cerebras). Cerebras does not discount cache reads.
 
@@ -132,8 +137,8 @@ Prefix tokens per warm-up were 6,968–6,974 for Haiku and 6,967–6,971 for Son
 
 | Provider | Cold, per command | Cold, per hour | Prefill, paired, per command | Prefill, paired, per hour | Prefill, stale, per command | Warm-up call | Completion after a cache hit |
 |---|---|---|---|---|---|---|---|
-| Haiku 5.5 | $0.001515 | $0.0909 | $0.001760 | $0.1056 | $0.002382 | $0.000872–0.000873 | $0.000127 (cold: $0.000753) |
-| Sonnet 5.5 | $0.030149 | $1.8089 | $0.034374 | $2.0624 | $0.047622 | $0.017442–0.017452 | $0.0018–0.0021 (cold: about $0.0151) |
+| Haiku 5.5 | $0.001515 | $0.0909 | $0.001760 | $0.1056 | $0.002382 | $0.000872–0.000873 | $0.000126–0.000154 (cold: $0.000753–0.000782) |
+| Sonnet 5.5 | $0.030149 | $1.8089 | $0.034374 | $2.0624 | $0.047622 | $0.017442–0.017452 | $0.0018–0.0021 (cold: $0.0151–0.0152) |
 | Nemotron VL on Together | $0.001717 | $0.1030 | $0.002533 | $0.1520 | $0.002531 | about $0.00082 | no hits |
 
 - **Cold** is post-speech upload in the paired cases.
@@ -149,6 +154,7 @@ Each case ran 5 times per model. The audio is synthetic speech from macOS `say` 
 
 - **Delay** runs from speech end to the final transcript. It covers the base64 encode, the upload, recognition and the OpenRouter hop. Local voice-activity endpointing (the silence hangover before speech is declared ended) is not included.
 - A **false trigger** is a non-empty transcript for audio with no command.
+- A reply that is not a success with a `text` field is recorded as `step_failed` (`incomplete_response`) and is never scored, so an error object can't pass as a clean playback trial.
 
 | Case | Deepgram Nova-3: delay median / p95 | Word errors | False triggers | Whisper v3 turbo (Groq): delay median / p95 | Word errors | False triggers |
 |---|---|---|---|---|---|---|
