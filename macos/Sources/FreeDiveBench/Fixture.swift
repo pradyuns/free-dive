@@ -31,6 +31,7 @@ struct Target: Equatable {
 }
 
 struct TargetTrial: Equatable {
+    static let playArea = CGRect(x: 32, y: 174, width: 536, height: 336)
     private(set) var round = 0
     private(set) var hits = 0
     private(set) var targets: [Target] = []
