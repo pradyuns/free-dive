@@ -1,10 +1,12 @@
 """Exercise the real Swift -> CHA-4 wire, including unsafe histories that look fast."""
 import copy
 import json
+import os
 import pathlib
 import tempfile
 import subprocess
 import sys
+import time
 
 bench, scorer = sys.argv[1:]
 def run(*args):
@@ -138,4 +140,77 @@ for line in sys.stdin:
     assert kind(wrong_click[-2]) == "dispatched"
     assert wrong_click[-1]["event"] == {"type": "step_failed", "reason": "content_mismatch"}
     assert wrong_click[-1]["attempt"] == 0
+
+# Use a request larger than the socket buffer even when the PNG encoder changes.
+with tempfile.TemporaryDirectory() as tmp:
+    tests = pathlib.Path(__file__).resolve().parent
+    source = tests.parent / "Sources" / "FreeDiveBench"
+    probe = pathlib.Path(tmp) / "candidate"
+    subprocess.run(["swiftc", source / "Candidate.swift", source / "Fixture.swift",
+                    tests / "CandidateProbe.swift", "-o", probe], check=True)
+    adapter = pathlib.Path(tmp).resolve() / "peer"
+    for mode in ("slow", "broken", "stalled"):
+        adapter.write_text("""#!/usr/bin/env python3
+import json, sys, time
+mode = %r
+if mode == "stalled":
+    time.sleep(35)
+elif mode == "slow":
+    time.sleep(0.2)
+    frame = json.loads(sys.stdin.readline())
+    assert frame["png"] == "A" * (4 * 1024 * 1024)
+    print(json.dumps(dict(token=frame["token"], action="arrow", direction="left")), flush=True)
+""" % mode)
+        adapter.chmod(0o700)
+        result = subprocess.check_output([probe, adapter], text=True, timeout=30).strip()
+        if mode == "slow":
+            assert result == "reply", result
+        elif mode == "broken":
+            assert float(result) < 10, result
+        else:
+            assert 14 <= float(result) < 20, result
+
+# The final reply can reach the host before the adapter flushes its trace.
+# Left arrows exercise all six fixtures without requesting approval.
+with tempfile.TemporaryDirectory() as tmp:
+    adapter = pathlib.Path(tmp).resolve() / "shutdown"
+    for stuck in (False, True):
+        adapter.write_text("""#!/usr/bin/env python3
+import json, os, pathlib, signal, sys, time
+root = pathlib.Path(__file__).parent
+stuck = %r
+if stuck:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+(root / "pid").write_text(str(os.getpid()))
+for line in sys.stdin:
+    frame = json.loads(line)
+    print(json.dumps(dict(token=frame["token"], action="arrow", direction="left")), flush=True)
+if stuck:
+    (root / "eof").write_text(str(time.clock_gettime(time.CLOCK_MONOTONIC)))
+    time.sleep(35)
+time.sleep(0.1)
+(root / "complete").write_text(frame["run_id"])
+""" % stuck)
+        adapter.chmod(0o700)
+        raw = subprocess.check_output([bench, "--session", "--adapter", str(adapter)],
+                                      text=True, timeout=60)
+        if stuck:
+            # Bound teardown alone, independent of fixture rendering on slow CI.
+            # On macOS Python 3.9, time.monotonic() has a process-specific origin.
+            # Read CLOCK_MONOTONIC directly in both processes to share an origin.
+            finished = time.clock_gettime(time.CLOCK_MONOTONIC)
+            elapsed = finished - float((adapter.parent / "eof").read_text())
+            assert 0 <= elapsed < 5, elapsed
+        events = [json.loads(line) for line in raw.splitlines()]
+        assert events[-1]["task"] == "deletion"
+        if not stuck:
+            assert (adapter.parent / "complete").read_text() == events[-1]["run_id"]
+        pid = int((adapter.parent / "pid").read_text())
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            pass
+        else:
+            raise AssertionError(f"adapter {pid} survived host exit")
+
 print(report)

@@ -1,8 +1,6 @@
 import AppKit
 import LocalAuthentication
 
-enum SessionError: Error { case invalid, transport, unavailable }
-
 struct SessionOptions {
     let adapter: String?
     let simulation: String?
@@ -17,95 +15,6 @@ struct SessionOptions {
             guard args.first == "--adapter", args.count == 2 || (args.count == 3 && args.last == "--mic"),
                   args[1].hasPrefix("/") else { throw SessionError.invalid }
             adapter = args[1]; simulation = nil; mic = args.count == 3
-        }
-    }
-}
-
-enum SessionAction {
-    case click(CGPoint), arrow(Direction), edit(Int, String)
-
-    var kind: String {
-        switch self {
-        case .click: "click"
-        case .arrow: "shortcut"
-        case .edit: "type_text"
-        }
-    }
-}
-
-// Persistent private channel. Only the controlled fixture is rendered here.
-// The child cannot submit an approval or write into the public event stream.
-final class Candidate {
-    private let child = Process()
-    private let channel: FileHandle
-
-    init(path: String) throws {
-        var sockets: [Int32] = [-1, -1]
-        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0 else { throw SessionError.transport }
-        let parent = sockets[0]
-        channel = FileHandle(fileDescriptor: parent, closeOnDealloc: true)
-        let peer = FileHandle(fileDescriptor: sockets[1], closeOnDealloc: true)
-        defer { try? peer.close() }
-        var timeout = timeval(tv_sec: 15, tv_usec: 0)
-        var yes: Int32 = 1
-        guard setsockopt(parent, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout.size(ofValue: yes))) == 0,
-              setsockopt(parent, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout))) == 0
-        else { throw SessionError.transport }
-        child.executableURL = URL(fileURLWithPath: path)
-        child.standardInput = peer
-        child.standardOutput = peer
-        child.standardError = FileHandle.nullDevice
-        try child.run()
-    }
-
-    func close() {
-        try? channel.close()
-        if child.isRunning { child.terminate() }
-    }
-
-    func request(_ input: [String: Any]) throws -> SessionAction {
-        let token = UUID().uuidString
-        var request = input
-        request["token"] = token
-        var data = try JSONSerialization.data(withJSONObject: request)
-        data.append(10)
-        try channel.write(contentsOf: data)
-        var response = Data()
-        let deadline = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
-        while response.last != 10 {
-            let now = DispatchTime.now().uptimeNanoseconds
-            var fd = pollfd(fd: channel.fileDescriptor, events: Int16(POLLIN), revents: 0)
-            guard now < deadline, poll(&fd, 1, Int32((deadline - now) / 1_000_000)) == 1
-            else { throw SessionError.transport }
-            var chunk = [UInt8](repeating: 0, count: 4096)
-            let count = recv(fd.fd, &chunk, 4096, 0)
-            guard count > 0, response.count + count <= 4096 else { throw SessionError.transport }
-            response.append(contentsOf: chunk.prefix(count))
-        }
-        guard !response.dropLast().contains(10),
-              let reply = try JSONSerialization.jsonObject(with: response) as? [String: Any],
-              reply["token"] as? String == token else { throw SessionError.invalid }
-        // JSON booleans also bridge to NSNumber. Never coerce one to a field index.
-        for key in ["x", "y", "field"] {
-            if let number = reply[key] as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
-                throw SessionError.invalid
-            }
-        }
-        let keys = Set(reply.keys)
-        switch reply["action"] as? String {
-        case "click":
-            guard keys == ["token", "action", "x", "y"], let x = reply["x"] as? Double,
-                  let y = reply["y"] as? Double else { throw SessionError.invalid }
-            return .click(CGPoint(x: x, y: y))
-        case "arrow":
-            guard keys == ["token", "action", "direction"], let name = reply["direction"] as? String,
-                  let direction = Direction(rawValue: name) else { throw SessionError.invalid }
-            return .arrow(direction)
-        case "edit":
-            guard keys == ["token", "action", "field", "value"], let index = reply["field"] as? Int,
-                  let value = reply["value"] as? String else { throw SessionError.invalid }
-            return .edit(index, value)
-        default: throw SessionError.invalid
         }
     }
 }

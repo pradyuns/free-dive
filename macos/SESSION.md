@@ -34,7 +34,9 @@ Return exactly one JSON line on stdout and flush. Echo the current token. Exampl
 {"token":"…","action":"edit","field":1,"value":"synthetic text"}
 ```
 
-Replies have a 4096-byte limit and a 15-second read deadline. Stale tokens, extra fields and invalid actions fail closed. The host closes the channel and terminates the adapter on exit. Keep diagnostics out of stdout. Child stderr is discarded to prevent accidental disclosure.
+The host allows 15 seconds to write each serialized request, including partial writes and retries. A separate 15-second read deadline starts once the write completes. Replies have a 4096-byte limit. Stale tokens, extra fields and invalid actions fail closed.
+
+At shutdown the host closes the channel to signal EOF and allows one second for the adapter to flush and exit. If the direct child is still running, the host sends SIGTERM, then SIGKILL after another 250 ms, and waits at most one more second for exit. These signals target only the direct child. Flush trace records promptly because late records can be lost during forced shutdown. Keep diagnostics out of stdout. Child stderr is discarded to prevent accidental disclosure.
 
 With an existing mic grant, append `--mic` to the adapter command to explicitly share each spoken instruction with the adapter. Use only synthetic speech in a private room. Read each displayed prompt aloud. The first observation of each instruction carries `audio` with `rate`, first-sample `t_ns` and base64 mono Float32 little-endian `mono_f32le`. No reference text is sent in this mode. Recording stops 1 s after speech ends (energy endpointing, `SpeechEndpointer`), after 8 s if no speech starts, and after 20 s at most. Speech must build up about 0.2 s, so a click or key tap before speaking does not start the timer. A room louder than about -40 dBFS at the start reads as speech until the 20 s cap. `speech_end` is stamped at the end of the last voiced audio, so step-0 latency includes the 1 s endpointing wait. A pause longer than 1 s mid-command ends it. The host writes no media files.
 
