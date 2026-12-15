@@ -294,7 +294,13 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// "dont", "cant", "shouldntve" and the like: one of these stems followed by "t".
+const NEGATION_STEMS: [&str; 8] = [
+    "don", "can", "won", "shouldn", "didn", "doesn", "wouldn", "couldn",
+];
+
 /// Speech words with apostrophes dropped first, so "don't" in any common style is "dont".
+/// A lone "t" after a negation stem rejoins it, for any other separator.
 fn speech_words(text: &str) -> Vec<String> {
     let apostrophe = |c: char| {
         matches!(
@@ -302,7 +308,22 @@ fn speech_words(text: &str) -> Vec<String> {
             '\'' | '`' | '\u{b4}' | '\u{2bc}' | '\u{2018}' | '\u{2019}'
         )
     };
-    words(&text.replace(apostrophe, ""))
+    let mut out: Vec<String> = Vec::new();
+    for w in words(&text.replace(apostrophe, "")) {
+        match out.last_mut() {
+            Some(prev) if w == "t" && NEGATION_STEMS.contains(&prev.as_str()) => prev.push('t'),
+            _ => out.push(w),
+        }
+    }
+    out
+}
+
+fn is_negation(word: &str) -> bool {
+    matches!(word, "not" | "without" | "cannot")
+        || NEGATION_STEMS.iter().any(|stem| {
+            word.strip_prefix(stem)
+                .is_some_and(|rest| rest.starts_with('t'))
+        })
 }
 
 /// Commit keywords in the user's speech.
@@ -328,9 +349,10 @@ fn speech_commit(word: &str) -> Option<CommitKind> {
 ///   ("send the draft", "check my order"). "draft" still counts after "keep", "leave",
 ///   "save" or "as" ("keep the draft"). The preparation words above always count.
 /// - The last request in the utterance wins ("draft it, no, send it").
-/// - A negation anywhere before a winning commit narrows it to preparation only: "dont",
-///   "not", "never" (but not "never mind"), "without", "cant", "cannot", "wont",
-///   "shouldnt", "didnt", "doesnt" or "no need".
+/// - A negation anywhere before a winning commit narrows it to preparation only: "not",
+///   "never" (but not "never mind"), "without", "cannot", "no need", or a word starting
+///   with a negation stem and "t" ("dont", "shouldntve"). That also catches "canteen",
+///   a false stop.
 /// - Otherwise the commit is unclear if the utterance hedges ("maybe", "perhaps", "or",
 ///   "if", "unless"), asks or reports before it ("why", "who", "what", "did", "does",
 ///   "should", "says", "said"), or retracts after it ("no", "not", "dont", "actually",
@@ -381,11 +403,10 @@ fn directive(text: &str) -> Option<Scope> {
     };
     let (before, after) = (&words[..at], &words[at + 1..]);
     let negated = (0..at).any(|j| match word(j) {
-        Some("dont" | "not" | "without" | "cant" | "cannot" | "wont" | "shouldnt") => true,
-        Some("didnt" | "doesnt") => true,
         Some("never") => word(j + 1) != Some("mind"),
         Some("no") => word(j + 1) == Some("need"),
-        _ => false,
+        Some(w) => is_negation(w),
+        None => false,
     });
     let has = |ws: &[String], set: &[&str]| ws.iter().any(|w| set.contains(&w.as_str()));
     let unclear = has(&words, &["maybe", "perhaps", "or", "if", "unless"])
@@ -536,6 +557,9 @@ mod tests {
             ("I didn't say send it", Some(PrepareOnly)),
             ("don\u{02bc}t send it", Some(PrepareOnly)),
             ("don`t send it", Some(PrepareOnly)),
+            ("don\u{2032}t send it", Some(PrepareOnly)),
+            ("don\u{ff07}t send it", Some(PrepareOnly)),
+            ("I shouldn't've said send it", Some(PrepareOnly)),
             // Questions, reported speech and retractions leave the commitment open.
             ("why did you delete that?", Some(Unclear(K::Delete))),
             ("did you send it?", Some(Unclear(K::Send))),
