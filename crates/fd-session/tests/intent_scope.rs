@@ -1,6 +1,6 @@
 //! Offline, test-only host policy for one proposed commitment per plan.
 //! The monitor checks kind and timing. Only the host callback can approve.
-//! Neither production wiring nor contact resolution is exercised here.
+//! Contacts and composer behavior are synthetic. Production wiring is not exercised.
 
 use fd_driver_mock::MockOsDriver;
 use fd_protocol::actions::{AbortReason, ActionStep, MouseButton, SpeculativeActionBurst};
@@ -406,5 +406,186 @@ fn takeover_retires_approval_even_if_the_panel_callback_wins_the_race() {
                 host.approve_once(3, 2);
             });
         }
+    }
+}
+
+// Scripted model. Only a unique match supplies an address to the draft.
+fn choose_contact(host: &mut Host<'_>, request: &str, name: &str) -> &'static str {
+    use fd_protocol::overlay::{InkColor, InkCommand};
+
+    let contacts = [
+        ("Chandhan", "personal", "home@example.invalid"),
+        ("Chandhan", "work", "office@example.invalid"),
+    ];
+    let mut candidates: Vec<_> = contacts.into_iter().filter(|c| c.0 == name).collect();
+    let mut replies = [(2, "Chandhan"), (3, "the work one")].into_iter();
+    while candidates.len() > 1 {
+        let (time, reply) = replies.next().expect("contact still ambiguous");
+        let turn = host
+            .session
+            .begin_task(request, TaskScope::DraftOnly)
+            .unwrap();
+        let choices = candidates
+            .iter()
+            .map(|(name, kind, _)| format!("{name} ({kind})"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        host.session
+            .on_model_event(
+                turn,
+                ModelOutputEvent::Ink(InkCommand::DrawText {
+                    id: "contacts".into(),
+                    text: format!("{choices}?"),
+                    position: LogicalPoint::new(50., 50.),
+                    color: InkColor::White,
+                    font_size_px: 16,
+                    ttl_ms: None,
+                }),
+            )
+            .unwrap();
+        let ink = host.mock.ink_commands.lock().unwrap();
+        assert!(matches!(ink.last(), Some(InkCommand::DrawText { text, .. })
+                    if text == "Chandhan (personal) or Chandhan (work)?"));
+        drop(ink);
+        host.counts(0, 0);
+        host.speech_onset();
+        assert_eq!(host.transcript(time, reply), Heard::NoDirective);
+        candidates.retain(|(name, kind, _)| {
+            reply
+                .split_whitespace()
+                .any(|word| word == *kind || word == *name)
+        });
+    }
+    let [contact] = candidates.as_slice() else {
+        panic!("no matching contact")
+    };
+    contact.2
+}
+
+// Scripted model and two-field composer. The mock has no focus traversal:
+// Tab separates To and Message in the input stream observed by this fixture.
+#[test]
+fn clarify_draft_then_send_only_to_the_approved_contact() {
+    use fd_protocol::actions::ShortcutKey;
+    use fd_protocol::overlay::InkCommand;
+
+    let request = "Draft to Chandhan: Lunch at noon?";
+    let (name, body) = request
+        .strip_prefix("Draft to ")
+        .unwrap()
+        .split_once(": ")
+        .unwrap();
+    for change_recipient in [false, true] {
+        with_host("Send", Recipient::Unresolved, |host| {
+            assert_eq!(host.transcript(1, request), Heard::Applied);
+            let selected = choose_contact(host, request, name);
+            assert_eq!(
+                host.mock
+                    .ink_commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|command| matches!(command, InkCommand::DrawText { .. }))
+                    .count(),
+                2
+            );
+
+            let mut editor = host.mock.focused_target().unwrap();
+            editor.element_id = 2;
+            editor.role = Some("AXTextField".into());
+            editor.label = Some("Composer".into());
+            host.mock
+                .hit_overrides
+                .lock()
+                .unwrap()
+                .push((LogicalPoint::new(0., 0.), editor));
+            let turn = host
+                .session
+                .begin_task(request, TaskScope::DraftOnly)
+                .unwrap();
+            let draft = ModelOutputEvent::ActionBurst(SpeculativeActionBurst {
+                burst_id: "compose".into(),
+                steps: vec![
+                    ActionStep::TypeText {
+                        text: selected.into(),
+                    },
+                    ActionStep::Shortcut {
+                        modifiers: vec![],
+                        key: ShortcutKey::Tab,
+                    },
+                    ActionStep::TypeText { text: body.into() },
+                ],
+            });
+            assert_eq!(
+                host.session
+                    .on_model_event(turn, draft)
+                    .unwrap()
+                    .unwrap()
+                    .aborted,
+                None
+            );
+            let observed = host.mock.injected_steps.lock().unwrap().clone();
+            let [
+                ActionStep::TypeText { text: to },
+                ActionStep::Shortcut {
+                    modifiers,
+                    key: ShortcutKey::Tab,
+                },
+                ActionStep::TypeText { text: message },
+            ] = observed.as_slice()
+            else {
+                panic!("unexpected composer input: {observed:?}");
+            };
+            assert!(modifiers.is_empty());
+            assert_eq!(to, "office@example.invalid");
+            assert_eq!(message, "Lunch at noon?");
+            let summary = format!("Send to {to}");
+            host.resolve_recipient(&summary, 1);
+            assert!(matches!(
+                host.propose(request),
+                Some(AbortReason::SafetyBlocked { .. })
+            ));
+            assert!(host.prompts().is_empty());
+            assert_eq!(*host.mock.injected_steps.lock().unwrap(), observed);
+
+            host.speech_onset();
+            assert_eq!(host.transcript(4, "Send it now"), Heard::Applied);
+            host.resolve_recipient(&summary, 1);
+            assert_eq!(
+                host.propose("Send it now"),
+                Some(AbortReason::ConfirmationRequired)
+            );
+            assert!(
+                matches!(host.mock.host_ui_commands.lock().unwrap().as_slice(),
+                [HostUiCommand::PresentNativeConfirmation { action_summary, .. }]
+                if action_summary == "Send to office@example.invalid")
+            );
+            assert_eq!(*host.mock.injected_steps.lock().unwrap(), observed);
+            let token = host.prompts().pop().unwrap();
+            if change_recipient {
+                // Same revision, no speech or cancellation to mask a missing effect check.
+                host.resolve_recipient("Send to home@example.invalid", 1);
+                assert!(matches!(
+                    host.session.resolve_confirmation(&token, true),
+                    Err(SessionError::Aborted(AbortReason::SafetyBlocked { .. }))
+                ));
+            } else {
+                host.session.resolve_confirmation(&token, true).unwrap();
+            }
+            assert_eq!(
+                host.session.resolve_confirmation(&token, true),
+                Err(SessionError::Stale)
+            );
+            assert_eq!(host.prompts().len(), 1);
+            let mut expected = observed;
+            if !change_recipient {
+                expected.push(ActionStep::Click {
+                    at: LogicalPoint::new(30., 40.),
+                    button: MouseButton::Left,
+                    count: 1,
+                });
+            }
+            assert_eq!(*host.mock.injected_steps.lock().unwrap(), expected);
+        });
     }
 }
