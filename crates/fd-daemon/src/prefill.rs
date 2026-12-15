@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use fd_driver_mock::MockOsDriver;
 use fd_executor::BurstExecutor;
 use fd_models::desktop_tool_declarations;
-use fd_protocol::actions::{ActionStep, SpeculativeActionBurst};
+use fd_protocol::actions::{ActionStep, MouseButton, SpeculativeActionBurst};
 use fd_protocol::driver::OsDriver;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -368,6 +368,8 @@ pub struct StreamState {
     pub first_token_ns: Option<u64>,
     pub tool_name: Option<String>,
     pub tool_args: String,
+    /// Every tool call the stream started, including ones after the first.
+    pub tool_calls: usize,
     tool_index: Option<u64>,
     pub usage: Usage,
     pub error: Option<String>,
@@ -397,6 +399,7 @@ impl StreamState {
             Provider::Anthropic { model } => match e["type"].as_str() {
                 Some("message_start") => self.usage = parse_usage(provider, &e["message"]["usage"]),
                 Some("content_block_start") if e["content_block"]["type"] == "tool_use" => {
+                    self.tool_calls += 1;
                     if self.tool_name.is_none() {
                         self.tool_name = e["content_block"]["name"].as_str().map(str::to_owned);
                         self.tool_index = e["index"].as_u64();
@@ -425,6 +428,10 @@ impl StreamState {
                     self.first_token_ns.get_or_insert(now_ns);
                 }
                 for call in delta["tool_calls"].as_array().into_iter().flatten() {
+                    // A streamed call sends its name once, in its first chunk.
+                    if call["function"]["name"].is_string() {
+                        self.tool_calls += 1;
+                    }
                     if call["index"].as_u64().unwrap_or(0) != 0 {
                         continue;
                     }
@@ -443,19 +450,29 @@ impl StreamState {
     }
 }
 
-/// Validates a proposed call as one in-frame click. Warm-up output never reaches this.
+/// Validates a streamed response as exactly one tool call holding one in-frame left
+/// single-click. Warm-up output never reaches this.
 pub fn validate_click(
-    name: Option<&str>,
-    args: &str,
+    out: &StreamState,
     mille: bool,
 ) -> Result<(SpeculativeActionBurst, [f64; 2]), String> {
+    if out.tool_calls != 1 {
+        return Err(format!("expected one tool call, got {}", out.tool_calls));
+    }
+    let name = out.tool_name.as_deref();
     if name != Some("execute_action_burst") {
         return Err(format!("unexpected tool {name:?}"));
     }
     let mut burst: SpeculativeActionBurst =
-        serde_json::from_str(args).map_err(|e| format!("invalid burst: {e}"))?;
+        serde_json::from_str(&out.tool_args).map_err(|e| format!("invalid burst: {e}"))?;
     let at = match burst.steps.as_mut_slice() {
-        [ActionStep::Click { at, .. }] => {
+        [
+            ActionStep::Click {
+                at,
+                button: MouseButton::Left,
+                count: 1,
+            },
+        ] => {
             if mille {
                 if at.x > 1000.0 || at.y > 1000.0 {
                     return Err(format!("grid click out of range at {at:?}"));
@@ -464,7 +481,7 @@ pub fn validate_click(
             }
             [at.x, at.y]
         }
-        _ => return Err("expected exactly one click step".into()),
+        _ => return Err("expected exactly one left single-click step".into()),
     };
     let inside = (0.0..=FRAME_W).contains(&at[0]) && (0.0..=FRAME_H).contains(&at[1]);
     inside
@@ -841,7 +858,7 @@ async fn complete_step(
     }
     trace.emit(step, Some(frame_id), out.usage.event(UsageCall::Complete));
     let mille = matches!(live.provider, Provider::OpenRouter { mille: true, .. });
-    let (burst, at) = match validate_click(out.tool_name.as_deref(), &out.tool_args, mille) {
+    let (burst, at) = match validate_click(&out, mille) {
         Ok(ok) => ok,
         Err(e) => {
             eprintln!("{} step {step}: {e}", trace.run_id);
@@ -1400,7 +1417,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usa
         assert_eq!((s.usage.output, s.usage.cache_read), (Some(48), Some(3900)));
         // 12*0.10 + 48*0.50 + 3900*0.01 = 64.2 -> 64 micro-USD.
         assert_eq!(s.usage.cost_micro_usd, Some(64));
-        let (_, at) = validate_click(s.tool_name.as_deref(), &s.tool_args, false).unwrap();
+        let (_, at) = validate_click(&s, false).unwrap();
         assert!(on_target(&TARGETS_A, "Save", at));
         assert!(!on_target(&TARGETS_A, "Cancel", at));
     }
@@ -1420,12 +1437,39 @@ data: [DONE]
         }
         assert_eq!(s.first_token_ns, Some(2), "empty role chunk is not a token");
         assert_eq!(s.usage.cost_micro_usd, Some(400));
-        let (_, at) = validate_click(s.tool_name.as_deref(), &s.tool_args, false).unwrap();
+        let (_, at) = validate_click(&s, false).unwrap();
         assert!(on_target(&TARGETS_A, "Priya Raman", at));
         assert!(
             !on_target(&TARGETS_B, "Priya Raman", at),
             "row moved in frame B"
         );
+    }
+
+    #[test]
+    fn a_second_tool_call_fails_validation_even_after_a_correct_click() {
+        // Anthropic: a second tool_use block after the correct Save click.
+        let second = ANTHROPIC_SSE.replace(
+            "event: message_delta",
+            "event: content_block_start\n\
+data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"u\",\"name\":\"execute_action_burst\",\"input\":{}}}\n\n\
+event: message_delta",
+        );
+        let mut s = StreamState::default();
+        s.push(&anthropic(), second.as_bytes(), 0);
+        assert_eq!(s.tool_calls, 2);
+        assert!(validate_click(&s, false).is_err());
+
+        // OpenRouter: a second call at index 1.
+        let mut s = StreamState::default();
+        for line in [
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"execute_action_burst","arguments":"{\"burst_id\":\"b\",\"steps\":[{\"kind\":\"click\",\"at\":{\"x\":680,\"y\":422},\"button\":\"left\",\"count\":1}]}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"d","function":{"name":"draw_text","arguments":"{}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"cost":0.0001}}"#,
+        ] {
+            s.push(&openrouter(), format!("{line}\n").as_bytes(), 0);
+        }
+        assert_eq!(s.tool_calls, 2);
+        assert!(validate_click(&s, false).is_err());
     }
 
     #[test]
@@ -1439,6 +1483,16 @@ data: [DONE]
         assert!(s.error.unwrap().contains("overloaded"));
     }
 
+    /// A complete stream holding one tool call, or none when `name` is `None`.
+    fn call(name: Option<&str>, args: &str) -> StreamState {
+        StreamState {
+            tool_calls: usize::from(name.is_some()),
+            tool_name: name.map(str::to_owned),
+            tool_args: args.into(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn validation_rejects_other_tools_multi_step_and_out_of_frame_clicks() {
         let click = |x: f64| {
@@ -1446,20 +1500,39 @@ data: [DONE]
                 r#"{{"burst_id":"b","steps":[{{"kind":"click","at":{{"x":{x},"y":10}},"button":"left","count":1}}]}}"#
             )
         };
-        assert!(validate_click(Some("execute_action_burst"), &click(10.0), false).is_ok());
-        assert!(validate_click(Some("draw_text"), &click(10.0), false).is_err());
-        assert!(validate_click(None, &click(10.0), false).is_err());
-        assert!(validate_click(Some("execute_action_burst"), &click(900.0), false).is_err());
+        assert!(validate_click(&call(Some("execute_action_burst"), &click(10.0)), false).is_ok());
+        assert!(validate_click(&call(Some("draw_text"), &click(10.0)), false).is_err());
+        assert!(validate_click(&call(None, &click(10.0)), false).is_err());
+        assert!(validate_click(&call(Some("execute_action_burst"), &click(900.0)), false).is_err());
         assert!(
-            validate_click(Some("execute_action_burst"), "{\"burst_id\":\"b\"", false).is_err()
+            validate_click(
+                &call(Some("execute_action_burst"), "{\"burst_id\":\"b\""),
+                false
+            )
+            .is_err()
         );
         let two = r#"{"burst_id":"b","steps":[{"kind":"wait","duration_ms":5},{"kind":"wait","duration_ms":5}]}"#;
-        assert!(validate_click(Some("execute_action_burst"), two, false).is_err());
+        assert!(validate_click(&call(Some("execute_action_burst"), two), false).is_err());
         let (burst, at) =
-            validate_click(Some("execute_action_burst"), &click(850.0), true).unwrap();
+            validate_click(&call(Some("execute_action_burst"), &click(850.0)), true).unwrap();
         assert_eq!(at, [680.0, 5.0]);
         assert!(matches!(burst.steps[0], ActionStep::Click { at, .. } if at.x == 680.0));
-        assert!(validate_click(Some("execute_action_burst"), &click(1001.0), true).is_err());
+        assert!(validate_click(&call(Some("execute_action_burst"), &click(1001.0)), true).is_err());
+    }
+
+    #[test]
+    fn validation_rejects_right_and_double_clicks_on_the_target() {
+        let click = |button: &str, count: u8| {
+            format!(
+                r#"{{"burst_id":"b","steps":[{{"kind":"click","at":{{"x":680,"y":422}},"button":"{button}","count":{count}}}]}}"#
+            )
+        };
+        let ok =
+            |args: &str| validate_click(&call(Some("execute_action_burst"), args), false).is_ok();
+        assert!(ok(&click("left", 1)));
+        assert!(!ok(&click("right", 1)), "right-click accepted");
+        assert!(!ok(&click("left", 2)), "double-click accepted");
+        assert!(!ok(&click("middle", 1)), "middle-click accepted");
     }
 
     #[test]
