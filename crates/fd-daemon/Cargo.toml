@@ -26,3 +26,7 @@ rustls.workspace = true
 [[example]]
 name = "m0_adapter"
 test = true
+
+[[example]]
+name = "mac_session"
+test = true
