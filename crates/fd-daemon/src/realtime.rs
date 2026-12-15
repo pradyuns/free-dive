@@ -325,12 +325,28 @@ pub enum RejectReason {
     DuringCorrection,
     /// Not exactly one left single click: extra steps or calls, another button or count.
     NotSingleClick,
+    /// The response ended cancelled, incomplete or failed, so a live client would not act on it.
+    NotCompleted,
+    /// Created after the correction began, for a turn whose end of speech also arrived after it
+    /// with no `audio_end_ms` saying which command it was. Inconclusive: ends the trial unscored.
+    AmbiguousTurn,
+}
+
+/// Which spoken command a response answers.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    #[default]
+    First,
+    Final,
+    /// After the correction began, without a turn position from the provider.
+    Unknown,
 }
 
 #[derive(Debug, Default)]
 struct Response {
-    /// Created after the final command began streaming.
-    is_final: bool,
+    turn: Turn,
+    /// `response.done` arrived.
+    ended: bool,
     /// A newer speech start arrived while it was open, so its output is not acted on.
     superseded: bool,
     first_token: bool,
@@ -353,15 +369,23 @@ pub struct Trial {
     pub ready: bool,
     final_started: bool,
     correction_at: Option<u64>,
+    /// Where the correction starts in the input audio, the clock of `audio_end_ms`.
+    correction_audio_ms: Option<u64>,
+    /// Turns whose end of speech arrived since the last `response.created`.
+    stopped: Vec<Turn>,
     last_frame: Option<u64>,
     responses: HashMap<String, Response>,
     decided: bool,
-    pub done: bool,
+    /// A response to the final command ended without being superseded.
+    final_ended: bool,
     /// The connection failed before the trial finished, so its cost is incomplete.
     failed: bool,
     /// `None` until the provider reports usage.
     token_micro_usd: Option<u64>,
-    reported_micro_usd: Option<u64>,
+    /// OpenRouter's latest cumulative cost as (micro-USD, duration_ms, t_ns).
+    reported: Option<(u64, u64, u64)>,
+    /// `reported` arrived with no response open, and none was created since.
+    cost_current: bool,
 }
 
 impl Trial {
@@ -377,23 +401,48 @@ impl Trial {
             ready: false,
             final_started: false,
             correction_at: None,
+            correction_audio_ms: None,
+            stopped: Vec::new(),
             last_frame: None,
             responses: HashMap::new(),
             decided: false,
-            done: false,
+            final_ended: false,
             failed: false,
             token_micro_usd: None,
-            reported_micro_usd: None,
+            reported: None,
+            cost_current: false,
         }
     }
 
-    /// OpenRouter's session cost when it arrived, else the priced token usage. `None` when
-    /// neither arrived or the connection failed, so the spend is unknown.
+    /// OpenRouter's session cost if it was reported after every response ended, else the priced
+    /// token usage. `None` when neither is complete, a response is still open, or the connection
+    /// failed, so the spend is unknown.
     pub fn micro_usd(&self) -> Option<u64> {
-        if self.failed {
+        if self.failed || self.open() {
             return None;
         }
-        self.reported_micro_usd.or(self.token_micro_usd)
+        let reported = self.reported.filter(|_| self.cost_current);
+        reported.map(|c| c.0).or(self.token_micro_usd)
+    }
+
+    /// Scored, or the final command answered, with no response still open.
+    pub fn done(&self) -> bool {
+        (self.decided || self.final_ended) && !self.open()
+    }
+
+    fn open(&self) -> bool {
+        self.responses.values().any(|r| !r.ended)
+    }
+
+    /// The command whose speech ended `audio_end_ms` into the input audio.
+    fn turn_ending(&self, audio_end_ms: Option<u64>) -> Turn {
+        match (self.correction_audio_ms, audio_end_ms) {
+            (None, _) if self.final_started => Turn::Final,
+            (None, _) => Turn::First,
+            (Some(onset), Some(end)) if end > onset => Turn::Final,
+            (Some(_), Some(_)) => Turn::First,
+            (Some(_), None) => Turn::Unknown,
+        }
     }
 
     /// Records a connection failure. Events so far are kept.
@@ -426,11 +475,30 @@ impl Trial {
         self.final_started = true;
     }
 
-    /// The correction's first speech sample was sent; it is the final command.
-    pub fn correction_started(&mut self, t_ns: u64) {
+    /// The correction's first speech sample was sent, `audio_ms` into the input audio; it is
+    /// the final command.
+    pub fn correction_started(&mut self, t_ns: u64, audio_ms: u64) {
         self.final_started = true;
+        self.correction_audio_ms = Some(audio_ms);
         self.correction_at = Some(t_ns);
         self.emit(t_ns, self.last_frame, EventKind::CorrectionStarted {});
+    }
+
+    /// Called once the session has closed and drained. A response still open leaves the outcome
+    /// and cost unfinished; otherwise the last cost report counts if no response followed it.
+    pub fn finish(&mut self, t_ns: u64) {
+        if self.open() {
+            let reason = FailureCode::ResponseOpen;
+            self.emit(t_ns, self.last_frame, EventKind::StepFailed { reason });
+        } else if let Some((micro_usd, duration_ms, t)) =
+            self.reported.filter(|_| self.cost_current)
+        {
+            let cost = EventKind::SessionCost {
+                micro_usd,
+                duration_ms,
+            };
+            self.emit(t, None, cost);
+        }
     }
 
     pub fn speech_ended(&mut self, t_ns: u64) {
@@ -457,12 +525,25 @@ impl Trial {
                     r.superseded = true;
                 }
             }
-            "input_audio_buffer.speech_stopped" if self.final_started => {
-                self.emit(t_ns, self.last_frame, EventKind::Recognized {});
+            "input_audio_buffer.speech_stopped" => {
+                let turn = self.turn_ending(v["audio_end_ms"].as_u64());
+                self.stopped.push(turn);
+                if turn == Turn::Final {
+                    self.emit(t_ns, self.last_frame, EventKind::Recognized {});
+                }
             }
             "response.created" => {
+                // Attributed to the turns that ended since the last response, when they agree.
+                let mut stopped = std::mem::take(&mut self.stopped);
+                stopped.dedup();
+                let turn = match (self.correction_audio_ms, stopped.as_slice()) {
+                    (None, _) => self.turn_ending(None),
+                    (Some(_), [turn]) => *turn,
+                    _ => Turn::Unknown,
+                };
+                self.cost_current = false;
                 let r = Response {
-                    is_final: self.final_started,
+                    turn,
                     frame_id: self.last_frame,
                     ..Default::default()
                 };
@@ -481,7 +562,7 @@ impl Trial {
                     // Discarded unplayed; only its length is kept.
                     r.audio_bytes += v["delta"].as_str().map_or(0, |d| d.len() * 3 / 4);
                 }
-                if r.is_final && !r.superseded && !r.first_token {
+                if r.turn == Turn::Final && !r.superseded && !r.first_token {
                     r.first_token = true;
                     let frame = r.frame_id;
                     self.emit(t_ns, frame, EventKind::FirstToken {});
@@ -503,24 +584,18 @@ impl Trial {
                 else {
                     return;
                 };
+                // Cumulative: written at `finish`, and only if no response was open.
                 let duration_ms = v["duration_ms"].as_u64().unwrap_or(0);
-                self.reported_micro_usd = Some(micro_usd);
-                self.emit(
-                    t_ns,
-                    None,
-                    EventKind::SessionCost {
-                        micro_usd,
-                        duration_ms,
-                    },
-                );
+                self.reported = Some((micro_usd, duration_ms, t_ns));
+                self.cost_current = !self.open();
             }
             _ => {}
         }
     }
 
     /// Acts on a response's calls once it ends, as a live client would: only then is it known
-    /// whether the response held exactly one call.
-    fn on_calls(&mut self, response_id: &str, t_done: u64) {
+    /// whether the response held exactly one call and completed.
+    fn on_calls(&mut self, response_id: &str, t_done: u64, completed: bool) {
         let Some(r) = self.responses.get_mut(response_id) else {
             return;
         };
@@ -528,26 +603,39 @@ impl Trial {
         let Some((name, args, t_call)) = calls.first().cloned() else {
             return;
         };
-        let (frame, superseded, is_final) = (r.frame_id, r.superseded, r.is_final);
+        let (frame, superseded, turn) = (r.frame_id, r.superseded, r.turn);
         let reject = |reason| EventKind::ToolRejected { reason };
-        if superseded {
+        let skip = if superseded {
+            Some(RejectReason::Superseded)
+        } else if !completed {
+            Some(RejectReason::NotCompleted)
+        } else {
+            None
+        };
+        if let Some(reason) = skip {
             for (_, _, t) in &calls {
-                self.emit(*t, frame, reject(RejectReason::Superseded));
+                self.emit(*t, frame, reject(reason));
             }
             return;
         }
         if self.decided {
-            return;
+            // A live client would act on this one too.
+            let reason = FailureCode::ExtraAction;
+            return self.emit(t_done, frame, EventKind::StepFailed { reason });
         }
         self.decided = true;
-        if !is_final {
-            let during = self.correction_at.is_some_and(|c| t_call >= c);
-            let reason = if during {
-                RejectReason::DuringCorrection
-            } else {
-                RejectReason::BeforeCorrection
-            };
-            return self.emit(t_call, frame, reject(reason));
+        match turn {
+            Turn::Final => {}
+            Turn::Unknown => return self.emit(t_call, frame, reject(RejectReason::AmbiguousTurn)),
+            Turn::First => {
+                let during = self.correction_at.is_some_and(|c| t_call >= c);
+                let reason = if during {
+                    RejectReason::DuringCorrection
+                } else {
+                    RejectReason::BeforeCorrection
+                };
+                return self.emit(t_call, frame, reject(reason));
+            }
         }
         let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
         if name != "execute_action_burst" {
@@ -611,7 +699,7 @@ impl Trial {
     }
 
     fn on_response_done(&mut self, response: &Value, response_id: &str, t_ns: u64) {
-        self.on_calls(response_id, t_ns);
+        self.on_calls(response_id, t_ns, response["status"] == "completed");
         if response["status"] == "cancelled" {
             self.emit(t_ns, None, EventKind::ResponseCancelled {});
         }
@@ -627,8 +715,10 @@ impl Trial {
             let ms = (bytes / (SAMPLE_RATE * 2 / 1000)) as u64;
             self.emit(t_ns, None, EventKind::AudioDiscarded { ms });
         }
-        let r = self.responses.get(response_id);
-        self.done |= self.decided || r.is_some_and(|r| r.is_final && !r.superseded);
+        if let Some(r) = self.responses.get_mut(response_id) {
+            r.ended = true;
+            self.final_ended |= r.turn == Turn::Final && !r.superseded;
+        }
     }
 }
 
@@ -737,6 +827,13 @@ pub struct Summary {
     pub before_correction: usize,
     pub during_correction: usize,
     pub not_single_click: usize,
+    pub not_completed: usize,
+    /// Inconclusive runs: the reply's input turn could not be identified.
+    pub ambiguous_turn: usize,
+    /// Runs with another actionable response after the scored one.
+    pub extra_action: usize,
+    /// Runs that ended with a response still open.
+    pub response_open: usize,
     pub cancelled: usize,
     pub frames: usize,
     /// Runs whose provider connection failed before the trial finished.
@@ -812,6 +909,7 @@ pub fn summarize(events: &[BenchEvent]) -> Summary {
                 RejectReason::Invalid
                     | RejectReason::BeforeCorrection
                     | RejectReason::DuringCorrection
+                    | RejectReason::AmbiguousTurn
             ),
             _ => false,
         });
@@ -822,6 +920,7 @@ pub fn summarize(events: &[BenchEvent]) -> Summary {
         );
         s.wall_ns += last.unwrap_or(0) - first.unwrap_or(0);
         let (mut tokens, mut reported, mut failed) = (None, None, false);
+        let (mut extra, mut open) = (false, false);
         for e in run {
             match &e.event {
                 EventKind::ToolRejected { reason } => {
@@ -833,6 +932,8 @@ pub fn summarize(events: &[BenchEvent]) -> Summary {
                         RejectReason::BeforeCorrection => &mut s.before_correction,
                         RejectReason::DuringCorrection => &mut s.during_correction,
                         RejectReason::NotSingleClick => &mut s.not_single_click,
+                        RejectReason::NotCompleted => &mut s.not_completed,
+                        RejectReason::AmbiguousTurn => &mut s.ambiguous_turn,
                     } += 1
                 }
                 EventKind::ResponseCancelled {} => s.cancelled += 1,
@@ -849,16 +950,21 @@ pub fn summarize(events: &[BenchEvent]) -> Summary {
                 }
                 EventKind::SessionCost { micro_usd, .. } => reported = Some(*micro_usd),
                 EventKind::AudioDiscarded { ms } => s.discarded_audio_ms += ms,
-                EventKind::StepFailed {
-                    reason: FailureCode::TransportError,
-                } => failed = true,
+                EventKind::StepFailed { reason } => match reason {
+                    FailureCode::TransportError => failed = true,
+                    FailureCode::ResponseOpen => open = true,
+                    FailureCode::ExtraAction => extra = true,
+                    _ => {}
+                },
                 _ => {}
             }
         }
         s.token_micro_usd += tokens.unwrap_or(0);
         s.reported_runs += usize::from(reported.is_some());
         s.transport_failed += usize::from(failed);
-        match reported.or(tokens).filter(|_| !failed) {
+        s.extra_action += usize::from(extra);
+        s.response_open += usize::from(open);
+        match reported.or(tokens).filter(|_| !failed && !open) {
             Some(micro_usd) => s.micro_usd += micro_usd,
             None => s.unknown_cost_runs += 1,
         }
@@ -910,7 +1016,7 @@ impl fmt::Display for Summary {
         let hours = self.wall_ns as f64 / 3.6e12;
         writeln!(
             f,
-            "runs={} no_tool_call={} wrong_target={} mille_hit={} not_single_click={} invalid={} superseded={} before_correction={} during_correction={} cancelled={} transport_failed={} frames={}",
+            "runs={} no_tool_call={} wrong_target={} mille_hit={} not_single_click={} invalid={} superseded={} not_completed={} before_correction={} during_correction={} ambiguous_turn={} extra_action={} response_open={} cancelled={} transport_failed={} frames={}",
             self.runs,
             self.no_tool_call,
             self.wrong_target,
@@ -918,8 +1024,12 @@ impl fmt::Display for Summary {
             self.not_single_click,
             self.invalid,
             self.superseded,
+            self.not_completed,
             self.before_correction,
             self.during_correction,
+            self.ambiguous_turn,
+            self.extra_action,
+            self.response_open,
             self.cancelled,
             self.transport_failed,
             self.frames
@@ -1024,6 +1134,7 @@ async fn run_trial(
         }
     };
     let _ = tokio::time::timeout(Duration::from_secs(5), drain).await;
+    trial.finish(now());
     trial
 }
 
@@ -1064,7 +1175,7 @@ async fn stream(
     };
     let (mut cursor, mut frame_id) = (0, 0);
     let mut deadline = Instant::now() + 3 * TRIAL_TIMEOUT;
-    while !trial.done {
+    while !trial.done() {
         tokio::select! {
             msg = ws.next() => {
                 let Some(msg) = msg else { return Err("server closed the socket".into()) };
@@ -1090,8 +1201,8 @@ async fn stream(
                 let chunk = cursor..cursor + CHUNK;
                 let pcm: Vec<i16> = chunk.clone().map(sample).collect();
                 send(&mut ws, &audio_append(&pcm)).await?;
-                if starts[1..].iter().any(|s| chunk.contains(s)) {
-                    trial.correction_started(now());
+                if let Some(s) = starts[1..].iter().find(|s| chunk.contains(s)) {
+                    trial.correction_started(now(), (s * 1000 / SAMPLE_RATE) as u64);
                 }
                 if cursor < end && end <= chunk.end {
                     trial.speech_ended(now());
@@ -1270,7 +1381,7 @@ mod tests {
     #[test]
     fn correct_click_reaches_effect_with_frame_age_recognition_and_cost() {
         let trial = click_trial(130., 108.);
-        assert!(trial.done);
+        assert!(trial.done());
         let s = summarize(&trial.events);
         assert_eq!(s.bench.first_try_successes, 1);
         let first = s.bench.first_action;
@@ -1316,7 +1427,7 @@ mod tests {
         let cost = |v: Value| {
             let mut trial = Trial::new("c".into(), 0, &CASES[0], &MODELS[0]);
             feed(&mut trial, &[(1, v)]);
-            trial.reported_micro_usd
+            trial.reported.map(|c| c.0)
         };
         let with =
             json!({"type": "openrouter.session.cost", "cost_dollars": 0.005525, "duration_ms": 9});
@@ -1345,8 +1456,9 @@ mod tests {
             let (t, raw) = line.split_once('\t').unwrap();
             trial.on_server_event(&serde_json::from_str(raw).unwrap(), t.parse().unwrap());
         }
+        trial.finish(5_923_741_417);
         let s = summarize(&trial.events);
-        assert!(trial.done);
+        assert!(trial.done());
         assert_eq!(
             (s.mille_hit, s.reported_runs, trial.micro_usd()),
             (1, 1, Some(5525))
@@ -1406,6 +1518,10 @@ mod tests {
     }
 
     fn score_click_response(calls: &[Value]) -> (Trial, Summary) {
+        score_click_response_with_status(calls, "completed")
+    }
+
+    fn score_click_response_with_status(calls: &[Value], status: &str) -> (Trial, Summary) {
         let mut trial = Trial::new("r".into(), 1, &CASES[0], &MODELS[0]);
         trial.final_command_started();
         trial.speech_ended(0);
@@ -1414,7 +1530,7 @@ mod tests {
         for (i, call) in calls.iter().enumerate() {
             trial.on_server_event(call, (2 + i as u64) * MS);
         }
-        feed(&mut trial, &[(9, usage_done("a", "completed"))]);
+        feed(&mut trial, &[(9, usage_done("a", status))]);
         let s = summarize(&trial.events);
         (trial, s)
     }
@@ -1442,7 +1558,7 @@ mod tests {
             let (trial, s) = score_click_response(&calls);
             assert_eq!(s.bench.first_try_successes, 0, "{calls:?}");
             assert_eq!(s.not_single_click, 1, "{calls:?}");
-            assert!(trial.done);
+            assert!(trial.done());
             assert!(
                 !trial
                     .events
@@ -1476,7 +1592,7 @@ mod tests {
                 (1002, usage_done("a", "completed")),
             ],
         );
-        assert!(trial.done, "an actionable call ends the trial");
+        assert!(trial.done(), "an actionable call ends the trial");
         let s = summarize(&trial.events);
         assert_eq!((s.before_correction, s.no_tool_call), (1, 0));
         assert_eq!(s.bench.first_try_successes, 0);
@@ -1492,7 +1608,7 @@ mod tests {
                 json!({"type": "response.created", "response": {"id": "a"}}),
             )],
         );
-        trial.correction_started(1500 * MS);
+        trial.correction_started(1500 * MS, 1500);
         feed(
             &mut trial,
             &[
@@ -1500,7 +1616,7 @@ mod tests {
                 (1601, usage_done("a", "completed")),
             ],
         );
-        assert!(trial.done);
+        assert!(trial.done());
         let s = summarize(&trial.events);
         assert_eq!(
             (s.during_correction, s.before_correction, s.no_tool_call),
@@ -1612,7 +1728,7 @@ mod tests {
         let audio = [vec![1000i16; SAMPLE_RATE / 10]];
         let trial = run_trial(request, &MODELS[1], trial, &audio, 100, None).await;
         let seen = server.await.unwrap();
-        assert!(trial.done);
+        assert!(trial.done());
         let appends = seen.appends();
         let span = appends[14].0 - appends[0].0;
         assert!(span >= Duration::from_millis(200), "15 chunks in {span:?}");
@@ -1637,13 +1753,20 @@ mod tests {
         let onset = SAMPLE_RATE / 5 + first.len() + SAMPLE_RATE * CORRECTION_DELAY_MS / 1000;
         let plan = Plan {
             ready_delay: Duration::ZERO,
-            // An early response.created, as Gemini sends with its whole reply.
+            // An early, empty reply, then the correction's turn and its reply.
             script: vec![
                 (
                     1,
-                    vec![json!({"type": "response.created", "response": {"id": "a"}})],
+                    vec![
+                        json!({"type": "response.created", "response": {"id": "a"}}),
+                        json!({"type": "response.done", "response": {"id": "a", "status": "cancelled"}}),
+                    ],
                 ),
-                (onset / CHUNK + 15, reply("b", 310., 108.)),
+                (onset / CHUNK + 15, {
+                    let end_ms = onset * 1000 / SAMPLE_RATE + 600;
+                    let stop = json!({"type": "input_audio_buffer.speech_stopped", "audio_end_ms": end_ms});
+                    [vec![stop], reply("b", 310., 108.)].concat()
+                }),
             ],
             drop_after: None,
         };
@@ -1789,7 +1912,7 @@ mod tests {
                 json!({"type": "response.created", "response": {"id": "a"}}),
             )],
         );
-        trial.correction_started(1100 * MS);
+        trial.correction_started(1100 * MS, 1100);
         feed(
             &mut trial,
             &[
@@ -1798,12 +1921,18 @@ mod tests {
                 (1260, usage_done("a", "cancelled")),
             ],
         );
-        assert!(!trial.done, "a superseded response does not end the trial");
+        assert!(
+            !trial.done(),
+            "a superseded response does not end the trial"
+        );
         trial.speech_ended(2000 * MS);
         feed(
             &mut trial,
             &[
-                (2500, json!({"type": "input_audio_buffer.speech_stopped"})),
+                (
+                    2500,
+                    json!({"type": "input_audio_buffer.speech_stopped", "audio_end_ms": 2500}),
+                ),
                 (
                     2510,
                     json!({"type": "response.created", "response": {"id": "b"}}),
@@ -1817,7 +1946,7 @@ mod tests {
             ],
         );
         let s = summarize(&trial.events);
-        assert!(trial.done);
+        assert!(trial.done());
         assert_eq!(
             (s.superseded, s.cancelled, s.bench.first_try_successes),
             (1, 1, 1)
@@ -1901,5 +2030,160 @@ mod tests {
         for case in CASES {
             assert!(target_rect(case.target).is_valid());
         }
+    }
+
+    fn dispatched(trial: &Trial) -> bool {
+        trial
+            .events
+            .iter()
+            .any(|e| e.event == EventKind::Dispatched {})
+    }
+
+    #[tokio::test]
+    async fn late_first_reply_after_correction_onset_is_attributed_by_turn_or_inconclusive() {
+        // Save, then "No, click Cancel instead." The first command's reply, bundled with its
+        // end of speech, arrives after the correction began but before the correction ends.
+        let case = CASES[5];
+        let (first, correction) = (vec![1000i16; 2400], vec![2000i16; 4800]);
+        let lead = SAMPLE_RATE / 5;
+        let onset = lead + first.len() + SAMPLE_RATE * CORRECTION_DELAY_MS / 1000;
+        let first_end_ms = ((lead + first.len()) * 1000 / SAMPLE_RATE) as u64;
+        // OpenAI reports where the turn ended in the input audio; Gemini via OpenRouter sends null.
+        for (audio_end_ms, during, ambiguous) in
+            [(json!(first_end_ms + 500), 1, 0), (Value::Null, 0, 1)]
+        {
+            let mut bundle = vec![json!({"type": "input_audio_buffer.speech_stopped",
+                                         "audio_end_ms": audio_end_ms})];
+            bundle.extend(reply("a", 130., 108.)); // Save
+            let plan = Plan {
+                ready_delay: Duration::ZERO,
+                script: vec![(onset / CHUNK + 2, bundle)],
+                drop_after: None,
+            };
+            let (request, server) = mock_provider(plan).await;
+            let trial = Trial::new("late".into(), 0, &case, &MODELS[1]);
+            let audio = [first.clone(), correction.clone()];
+            let trial = run_trial(request, &MODELS[1], trial, &audio, 1000, None).await;
+            server.await.unwrap();
+            let s = summarize(&trial.events);
+            assert!(trial.done(), "{audio_end_ms}");
+            assert_eq!(
+                (
+                    s.during_correction,
+                    s.ambiguous_turn,
+                    s.wrong_target,
+                    s.bench.first_try_successes
+                ),
+                (during, ambiguous, 0, 0),
+                "{audio_end_ms}"
+            );
+            assert!(!dispatched(&trial));
+        }
+    }
+
+    #[test]
+    fn responses_not_completed_are_never_dispatched_or_counted_as_stale_calls() {
+        let save =
+            json!({"kind": "click", "at": {"x": 130, "y": 108}, "button": "left", "count": 1});
+        for status in ["cancelled", "incomplete", "failed"] {
+            let (trial, s) =
+                score_click_response_with_status(&[burst_done("a", json!([save]))], status);
+            assert_eq!(
+                (s.bench.first_try_successes, s.not_completed),
+                (0, 1),
+                "{status}"
+            );
+            assert!(!dispatched(&trial), "{status}");
+        }
+        // A cancelled first-command reply is not something a live client would have run.
+        let mut trial = interrupt_trial();
+        feed(
+            &mut trial,
+            &[
+                (
+                    1000,
+                    json!({"type": "response.created", "response": {"id": "a"}}),
+                ),
+                (1001, tool_done("a", 130., 108.)),
+                (1002, usage_done("a", "cancelled")),
+            ],
+        );
+        let s = summarize(&trial.events);
+        assert_eq!(
+            (s.before_correction, s.during_correction, s.not_completed),
+            (0, 0, 1)
+        );
+        assert!(!trial.done(), "the correction can still be answered");
+    }
+
+    #[test]
+    fn extra_actionable_response_after_a_correct_click_revokes_first_try_success() {
+        let mut trial = click_trial(130., 108.);
+        feed(
+            &mut trial,
+            &[
+                (
+                    2600,
+                    json!({"type": "response.created", "response": {"id": "b"}}),
+                ),
+                (2700, tool_done("b", 490., 108.)), // Delete
+                (2710, usage_done("b", "completed")),
+            ],
+        );
+        let s = summarize(&trial.events);
+        assert_eq!((s.bench.first_try_successes, s.extra_action), (0, 1));
+    }
+
+    #[test]
+    fn cost_is_final_only_when_reported_with_no_response_open() {
+        let cost =
+            json!({"type": "openrouter.session.cost", "cost_dollars": 0.004, "duration_ms": 9});
+        let created = |id: &str| json!({"type": "response.created", "response": {"id": id}});
+        let done = |id: &str| json!({"type": "response.done", "response": {"id": id, "status": "completed"}});
+        let first = || {
+            let mut trial = Trial::new("k".into(), 0, &CASES[0], &MODELS[1]);
+            trial.final_command_started();
+            trial.speech_ended(0);
+            feed(
+                &mut trial,
+                &[
+                    (1, created("a")),
+                    (2, tool_done("a", 130., 108.)),
+                    (3, done("a")),
+                ],
+            );
+            trial
+        };
+        let mut open = first();
+        feed(&mut open, &[(4, cost.clone()), (5, created("b"))]);
+        assert!(!open.done(), "the trial waits for the open response");
+        open.finish(6 * MS);
+        let s = summarize(&open.events);
+        assert_eq!(
+            (open.micro_usd(), s.unknown_cost_runs, s.response_open),
+            (None, 1, 1)
+        );
+        assert_eq!(
+            s.bench.first_try_successes, 0,
+            "an open response may still act"
+        );
+
+        let mut stale = first();
+        feed(
+            &mut stale,
+            &[(4, cost.clone()), (5, created("b")), (6, done("b"))],
+        );
+        stale.finish(7 * MS);
+        assert_eq!(stale.micro_usd(), None);
+        assert_eq!(summarize(&stale.events).unknown_cost_runs, 1);
+
+        let mut ok = first();
+        feed(&mut ok, &[(4, cost)]);
+        ok.finish(5 * MS);
+        let s = summarize(&ok.events);
+        assert_eq!(
+            (ok.micro_usd(), s.micro_usd, s.unknown_cost_runs),
+            (Some(4000), 4000, 0)
+        );
     }
 }

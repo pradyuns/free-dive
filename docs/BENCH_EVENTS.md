@@ -46,6 +46,12 @@ The last eight types come from the realtime provider benchmark (`crates/fd-daemo
 
 Realtime cost is integer micro-USD. A run's cost is the last `session_cost`, else the sum of its `realtime_usage`. A run with neither, or with `step_failed` `transport_error`, has an **unknown** cost: the summary counts it as `unknown_cost_runs` and prints `cost=unknown`, never $0.
 
+Realtime adds two `tool_rejected` reasons. `not_completed`: the response ended `cancelled`, `incomplete` or `failed`, so it is never dispatched or counted as a stale call. `ambiguous_turn`: the response was created after `correction_started`, and its turn's end of speech also arrived after it, with no `audio_end_ms` to say which command it answers. The run is inconclusive and ends unscored.
+
+Realtime adds two `step_failed` codes. `extra_action`: another completed response carried a call after the one that was scored. `response_open`: a response was still open when the session closed, so the outcome is not final and the cost is unknown.
+
+The harness writes one `session_cost` per run, when the run ends, and only if OpenRouter's last cumulative report arrived with no response open and none created after it. Otherwise the run falls back to `realtime_usage`, or its cost is unknown. Older traces may hold several `session_cost` events; the last one counts.
+
 Realtime frame age is a lower bound. `frame_id` on a response's events is the newest frame sent before `response.created` arrived. The model may have used an older frame, never a newer one.
 
 ## What the report counts

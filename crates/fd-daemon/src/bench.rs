@@ -105,6 +105,10 @@ pub enum FailureCode {
     ContentMismatch,
     /// The provider connection failed or closed before the trial finished.
     TransportError,
+    /// Another actionable response arrived after the one that was scored.
+    ExtraAction,
+    /// A response was still open when the trial ended, so its outcome and cost are not final.
+    ResponseOpen,
 }
 
 impl From<&AbortReason> for FailureCode {
