@@ -1133,7 +1133,10 @@ pub async fn cli(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let slugs = arg("--models").unwrap_or_else(|| MODELS.map(|m| m.slug).join(","));
     let trials: u64 = arg("--trials").map_or(Ok(2), |v| v.parse())?;
     let frame_ms: u64 = arg("--frame-ms").map_or(Ok(1000), |v| v.parse())?;
-    let max_micro_usd = (arg("--max-usd").map_or(Ok(1.0), |v| v.parse::<f64>())? * 1e6) as u64;
+    let max_micro_usd = match arg("--max-usd") {
+        None => 1_000_000,
+        Some(v) => usd_to_micros(&v).ok_or("--max-usd must be a decimal USD amount")?,
+    };
     let out = PathBuf::from(arg("--out").unwrap_or_else(|| "target/realtime".into()));
     std::fs::create_dir_all(&out)?;
     let audio_dir = out.join("audio");
