@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import FreeDiveMacCore
 
+checkListeningSession()
 try await checkCapturePolicy()
 
 let transform = MacCoordinateTransform(primaryDisplayHeight: 982.0)
@@ -205,7 +206,7 @@ var firstStop: UInt64?
     }
     return t
 }
-@MainActor func fresh() -> SpeechEndpointer { firstStop = nil; return SpeechEndpointer(startNs: 0) }
+@MainActor func freshEndpointer() -> SpeechEndpointer { firstStop = nil; return SpeechEndpointer(startNs: 0) }
 let room: Float = 0.002, voice: Float = 0.05
 
 // Words with short gaps and an 800 ms pause stay one command; it ends 1 s after the last word.
@@ -232,14 +233,14 @@ precondition(e.speechEndNs == nil)
 e = SpeechEndpointer(startNs: 0)
 t = feed(&e, [(voice, 20), (room, 5), (voice, 10)])
 precondition(e.speechEndNs == t)
-e = fresh()
+e = freshEndpointer()
 t = feed(&e, [(voice, 75)])
 precondition(e.speechEndNs == 1_500 * ms)
 _ = feed(&e, [(room, 100)], from: t)
 precondition(firstStop == 2_500 * ms)
 
 // One stray quiet buffer cannot latch the floor low and turn room noise into speech (defect 1).
-e = fresh()
+e = freshEndpointer()
 t = feed(&e, [(0.00001, 1), (room, 50), (voice, 100)])
 precondition(e.speechEndNs == t)
 _ = feed(&e, [(room, 100)], from: t)
@@ -251,7 +252,7 @@ let noSpeech: [[(Float, Int)]] = [[(0.00001, 1), (room, 450)], [(0.00005, 1), (0
                                   [(0.0005, 50), (0.001, 25), (room, 25), (0.003, 25), (0.0038, 25),
                                    (0.005, 25), (0.008, 400)]]
 for levels in noSpeech {
-    e = fresh()
+    e = freshEndpointer()
     _ = feed(&e, levels)
     precondition(e.speechEndNs == nil && firstStop == 8_000 * ms)
 }
@@ -259,7 +260,7 @@ for levels in noSpeech {
 // A click or key tap before the speaker starts does not end the recording early (defect 3).
 let taps: [(Float, Int)] = [(room, 15), (0.03, 4), (room, 20), (0.03, 4), (room, 20), (0.03, 4), (room, 60)]
 for pre: [(Float, Int)] in [[(room, 50), (voice, 4), (room, 75)], [(room, 15), (0.03, 5), (room, 60)], taps] {
-    e = fresh()
+    e = freshEndpointer()
     t = feed(&e, pre + [(voice, 100)])
     precondition(firstStop == nil && e.speechEndNs == t)
 }
@@ -274,7 +275,7 @@ func syllables(peak: Float, trough: Float, seconds: Double) -> [(Float, Int)] {
 }
 for (peak, trough): (Float, Float) in [(0.03, 0.05), (0.03, 0.15), (0.05, 0.05), (0.06, 0.10)] {
     for lead in [0, 50] {
-        e = fresh()
+        e = freshEndpointer()
         t = feed(&e, [(room, lead)] + syllables(peak: peak, trough: trough, seconds: 5))
         precondition(firstStop == nil, "stopped mid-speech at peak \(peak), trough \(trough)")
         let end = e.speechEndNs!
