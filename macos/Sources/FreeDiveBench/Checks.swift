@@ -18,7 +18,7 @@ func checkFixtures() {
         for _ in 0..<20 {
             precondition(trial.targets.count == 18 && Set(trial.targets.map(\.id)).count == 18)
             for (i, target) in trial.targets.enumerated() {
-                precondition(CGRect(x: 32, y: 174, width: 536, height: 336).contains(target.frame))
+                precondition(TargetTrial.playArea.contains(target.frame))
                 if target.symbol != nil { precondition(target.width == 14 && target.height == 14) }
                 for other in trial.targets.dropFirst(i + 1) {
                     precondition(!target.frame.intersects(other.frame))
