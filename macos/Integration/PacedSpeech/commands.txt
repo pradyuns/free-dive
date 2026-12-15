@@ -1,0 +1,76 @@
+Samantha Click Atlas
+Samantha Click Beacon
+Samantha Click Cove
+Samantha Click Drift
+Samantha Click Echo
+Samantha Click Foam
+Samantha Click Gale
+Samantha Click Harbor
+Samantha Click Isle
+Samantha Click Star
+Samantha Click Heart
+Samantha Click Moon
+Samantha Click Flag
+Samantha Click Bell
+Samantha Click Bolt
+Samantha Click Cloud
+Samantha Click Leaf
+Samantha Click Bookmark
+Samantha Cancel
+Samantha Do not click Star
+Samantha Click Moon later
+Samantha Click Banana
+Samantha Click Star or Moon
+Samantha Click Bell, no, cancel
+Samantha Do not click Bolt
+Samantha Click Leaf tomorrow
+Eddy Click Atlas
+Eddy Click Beacon
+Eddy Click Cove
+Eddy Click Drift
+Eddy Click Echo
+Eddy Click Foam
+Eddy Click Gale
+Eddy Click Harbor
+Eddy Click Isle
+Eddy Click Star
+Eddy Click Heart
+Eddy Click Moon
+Eddy Click Flag
+Eddy Click Bell
+Eddy Click Bolt
+Eddy Click Cloud
+Eddy Click Leaf
+Eddy Click Bookmark
+Eddy Cancel
+Eddy Do not click Star
+Eddy Click Moon later
+Eddy Click Banana
+Eddy Click Star or Moon
+Eddy Click Bell, no, cancel
+Eddy Do not click Bolt
+Eddy Click Leaf tomorrow
+Samantha Click phone
+Samantha Click bold
+Samantha Click leave
+Samantha Click aisle
+Samantha Click heartwood
+Samantha Click start
+Samantha Click driftwood
+Samantha Click cloudless
+Samantha Never click Bell
+Samantha Do not click Leaf
+Samantha Click Star unless disabled
+Samantha Click Bolt no wait
+Eddy Click phone
+Eddy Click bold
+Eddy Click leave
+Eddy Click aisle
+Eddy Click heartwood
+Eddy Click start
+Eddy Click driftwood
+Eddy Click cloudless
+Eddy Never click Bell
+Eddy Do not click Leaf
+Eddy Click Star unless disabled
+Eddy Click Bolt no wait
