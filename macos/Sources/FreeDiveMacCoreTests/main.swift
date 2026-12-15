@@ -4,6 +4,7 @@ import FreeDiveMacCore
 
 checkListeningSession()
 try await checkCapturePolicy()
+checkMacTargets()
 
 let transform = MacCoordinateTransform(primaryDisplayHeight: 982.0)
 
