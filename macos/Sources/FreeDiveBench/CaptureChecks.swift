@@ -27,7 +27,15 @@ func checkNegativeOrigin() throws {
                                       Landmark(name: "visible", frame: visible)], started: policy, current: policy)
     guard let frame = queue.take(current: policy), frame.landmarks.map(\.name) == ["visible"],
           frame.overview.isBlack(covered), frame.crop.isBlack(covered),
-          !frame.overview.isBlack(visible), !frame.crop.isBlack(visible),
-          frame.overview.pixels.first == 255, frame.overview.pixels.last == 255
+          !frame.overview.isBlack(visible), !frame.crop.isBlack(visible)
     else { throw ProbeFailure.redaction }
+    // Downsampling can hide a shifted border at a corner. Check every edge pixel.
+    let overview = frame.overview
+    let pixels = overview.pixels
+    let width = overview.width
+    guard pixels.prefix(width).allSatisfy({ $0 == 255 }),
+          pixels.suffix(width).allSatisfy({ $0 == 255 }),
+          stride(from: 0, to: pixels.count, by: width).allSatisfy({
+              pixels[$0] == 255 && pixels[$0 + width - 1] == 255
+          }) else { throw ProbeFailure.geometry }
 }
