@@ -15,6 +15,7 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --workspace --locked
+      - run: cargo test --locked -p fd-daemon --example mac_session --example m0_adapter
       - run: cargo run --locked -p fd-daemon
       - uses: actions/setup-node@v4
         with:
@@ -35,6 +36,7 @@ jobs:
       - run: swift run --package-path macos FreeDiveBench --self-test
       - run: python3 macos/Tests/replay.py "$(swift build --package-path macos --show-bin-path)/FreeDiveBench"
       - run: python3 macos/Tests/capture.py "$(swift build --package-path macos --show-bin-path)/FreeDiveBench"
-      - run: cargo build --locked -p fd-daemon --example mac_session
+      - run: cargo build --locked -p fd-daemon --example mac_session --example m0_adapter
       - run: crates/fd-core/tests/run.sh
       - run: python3 macos/Tests/session.py "$(swift build --package-path macos --show-bin-path)/FreeDiveBench" target/debug/examples/mac_session
+      - run: python3 macos/Tests/m0.py "$(swift build --package-path macos --show-bin-path)/FreeDiveBench" target/debug/examples/mac_session target/debug/examples/m0_adapter
