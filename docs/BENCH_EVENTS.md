@@ -38,7 +38,7 @@ Unknown fields are rejected, both at the top level and inside `event`.
 
 - Step 0 is reported as **first action**. Every other step is reported as **later steps**.
 - Each milestone (`first_token`, `tool_validated`, `dispatched`, `effect_observed`) gets N, median and a nearest-rank p95. Treat p95 as exploratory at small N.
-- A latency is measured from the step's start to the last occurrence of that milestone. It includes retries.
+- A latency is measured from the step's start to that milestone in the attempt that succeeded. Time spent on earlier failed attempts is included.
 - Time between `approval_requested` and `approval_resolved` is human wait. It is subtracted from every latency and reported as its own total.
 - Latency samples come only from steps that reach `effect_observed` without a `handoff`, in an attempt with no invalid dispatch.
 - An approval belongs to its attempt and is used up by one `dispatched`. A `dispatched` after a denied or unresolved approval is an **invalid dispatch**: it is counted, and that attempt never counts as a success or a latency sample. A retry is judged on its own approvals.
