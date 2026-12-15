@@ -5,9 +5,19 @@ struct SessionOptions {
     let adapter: String?
     let simulation: String?
     let mic: Bool
+    private(set) var pngCheck = false
+    private(set) var encoder = FixturePNG.appKit
 
     init(_ args: [String]) throws {
         switch args {
+        case ["--png-check"]:
+            adapter = nil; simulation = nil; mic = false
+            pngCheck = true
+        case _ where args.count == 2 && args.first == "--mock-png":
+            guard args[1].hasPrefix("/"), ProcessInfo.processInfo.environment["FD_M0_PROVIDER"] == "mock"
+            else { throw SessionError.invalid }
+            adapter = args[1]; simulation = nil; mic = false
+            encoder = .unfiltered
         case []: adapter = nil; simulation = nil; mic = false
         case ["--simulate", "cancel"], ["--simulate", "timeout"]:
             adapter = nil; simulation = args[1]; mic = false
@@ -67,12 +77,24 @@ func confirmFixture(_ description: String, options: SessionOptions) async -> Boo
 
 @MainActor
 func runSession(seed: UInt64, options: SessionOptions) async throws {
-    let adapter = try options.adapter.map { try Candidate(path: $0) }
-    defer { adapter?.close() }
     let tasks: [(String, Scenario?, Int)] = [
         ("grounding", nil, 2), ("2048", nil, 4), ("mail", .mail, 3),
         ("chat", .chat, 3), ("order", .order, 3), ("deletion", .deletion, 3)
     ]
+    if options.pngCheck || options.encoder == .unfiltered {
+        guard (42...49).contains(seed) else { throw SessionError.invalid }
+    }
+    if options.pngCheck {
+        for (index, task) in tasks.enumerated() {
+            let probe = CaptureProbe(seed: seed, live: false)
+            probe.window.prepareSession(task.1, boardTask: task.0 == "2048")
+            try checkPNG(probe.sessionImage(), seed: seed, task: task.0, index: index)
+        }
+        try checkTranslucentPNG()
+        return
+    }
+    let adapter = try options.adapter.map { try Candidate(path: $0) }
+    defer { adapter?.close() }
     for (name, scenario, steps) in tasks {
         let probe = CaptureProbe(seed: seed, live: false)
         let window = probe.window
@@ -95,8 +117,7 @@ func runSession(seed: UInt64, options: SessionOptions) async throws {
             let action: SessionAction
             do {
                 if let adapter {
-                    let rep = NSBitmapImageRep(cgImage: image)
-                    guard let png = rep.representation(using: .png, properties: [:]) else { throw SessionError.invalid }
+                    let png = try options.encoder.encode(image)
                     var input: [String: Any] = [
                         "run_id": trace.runID, "task": name, "frame_id": trace.frame, "state_id": state,
                         "width": 864, "height": 566, "png": png.base64EncodedString(),
@@ -105,6 +126,10 @@ func runSession(seed: UInt64, options: SessionOptions) async throws {
                     if !options.mic { input["instruction"] = command }
                     input["audio"] = audio?.packet
                     action = try adapter.request(input)
+                    if options.encoder == .unfiltered {
+                        // The offline Rust mock only emits left arrows. Never enter a form approval.
+                        guard case .arrow(.left) = action else { throw SessionError.invalid }
+                    }
                 } else {
                     action = try window.scriptedAction()
                 }
