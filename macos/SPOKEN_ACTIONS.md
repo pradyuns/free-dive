@@ -38,7 +38,7 @@ model hints. No external model or network service participates.
 
 Each final goes to a persistent fd-safety IntentMonitor over pipes. A small
 fixture grammar extracts the recipient and content from “draft/send a message
-to … saying …” or accepts “cancel”. Case and punctuation are ignored. This
+to … saying …” or accepts “cancel”. Command matching ignores case and punctuation. The body after the first explicit “ saying ” separator keeps its original case, punctuation, and spacing. Repeated separators and blank bodies are withheld. This
 limits the experiment to controlled commands. Speech can open review only.
 
 The driver looks up unique enabled controls by name in an unattached AppKit
@@ -103,3 +103,18 @@ The second run measured 176.5 ms for the corrected draft and 172.8 ms for
 cancel. These are repeated fixtures with one voice and a constrained grammar.
 They do not measure live endpoint detection, noisy speech, human approval
 time, physical gesture validation or delivery to another application.
+
+## Payload fidelity
+
+The transcript check separately stages a draft containing a mixed-case ID,
+a time and a decimal price. It also changes punctuation during a simulated
+review without changing the thread or revision. The old ticket must be
+rejected. The earlier fixture silently rewrote “3:30” as “3 30” and “$5.25”
+as “5 25”. The driver now reads the body from the original transcript.
+
+Normalized words alone cannot establish message fidelity. The UI readback
+also has to match the expected body exactly. Even exact staging cannot fix
+a recognition error. In a separate development run with the Eddy voice,
+“lunch today” became “loves today” and the verified score fell to 9/10.
+That draft stayed unsent. The Samantha run passed 10/10. Both runs used
+the same ten synthetic commands and the known audio boundary.

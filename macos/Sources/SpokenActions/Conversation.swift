@@ -105,10 +105,17 @@ final class Driver {
         case "review": prefix = "send a message to "
         default: return .withheld
         }
-        guard command.hasPrefix(prefix) else { return .withheld }
-        let parts = command.dropFirst(prefix.count).components(separatedBy: " saying ")
-        guard parts.count == 2, !parts.contains("") else { return .withheld }
-        let message = Message(thread: parts[0], body: parts[1])
+        // Normalize the command, never the payload. Repeated separators
+        // or an empty body need clarification before touching the editor.
+        guard let separator = transcript.range(of: " saying ", options: .caseInsensitive)
+        else { return .withheld }
+        let address = normalized(String(transcript[..<separator.lowerBound]))
+        let body = String(transcript[separator.upperBound...])
+        guard address.hasPrefix(prefix),
+              !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !normalized(body).split(separator: " ").contains("saying")
+        else { return .withheld }
+        let message = Message(thread: String(address.dropFirst(prefix.count)), body: body)
         guard ui.stage(message) else { return .withheld }
         guard scope == "review" else { return .drafted }
         let now = DispatchTime.now().uptimeNanoseconds
