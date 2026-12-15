@@ -10,6 +10,8 @@
 //!   `bounds.height` pixels. The host resamples the capture before `push_frame`. Anything
 //!   else is refused at `begin_turn`, such as the Mac bench's 1024 px overview of an
 //!   864-point region. A Retina display is fine once the host has resampled.
+//! - The provider must take that image unresized: at most 2576 px per edge and 4784
+//!   28 px patches. A 2560x1440-point display fits; 2560x1600 does not and is refused.
 //! - Each `Proposal` names the frame its turn was built on. The session discards a turn
 //!   only when the policy generation changes, not when a newer frame arrives under the same
 //!   policy. Before dispatch, the host revalidates each target against its latest frame.
@@ -220,6 +222,7 @@ struct Stream {
     blocks: BTreeMap<u64, (Block, bool)>,
     usage: Usage,
     stop_reason: Option<String>,
+    started: bool,
     complete: bool,
     /// Set at the first terminal event, `message_stop` or `error`. Nothing after it is read,
     /// so a chunk boundary after it cannot change the turn.
@@ -261,21 +264,38 @@ impl Stream {
         let index = e["index"].as_u64();
         let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
         let kind = e["type"].as_str().unwrap_or_default();
+        let content = kind.starts_with("content_block_");
+        if (content || matches!(kind, "message_delta" | "message_stop")) && !self.started {
+            self.malformed("event before message_start");
+        }
         // `message_delta` closes the content, so a block event after it is out of order.
-        if kind.starts_with("content_block_") && self.usage.final_usage {
+        if content && self.usage.final_usage {
             return self.malformed("content after message_delta");
         }
         match kind {
-            "message_start" => self.add_usage(&e["message"]["usage"]),
+            "message_start" if self.started => self.malformed("second message_start"),
+            "message_start" => {
+                self.started = true;
+                self.add_usage(&e["message"]["usage"]);
+            }
             "content_block_start" => {
                 let b = &e["content_block"];
-                let block = match b["type"].as_str() {
-                    Some("text") => Block::Text(String::new()),
-                    Some("tool_use") => Block::ToolUse {
-                        id: text(&b["id"]),
-                        name: text(&b["name"]),
-                        json: String::new(),
-                    },
+                let block = match (b["type"].as_str(), b["id"].as_str(), b["name"].as_str()) {
+                    (Some("text"), ..) => Block::Text(String::new()),
+                    // Arguments arrive only as deltas; any inline would go unread.
+                    (Some("tool_use"), Some(id), Some(name))
+                        if !id.is_empty() && b["input"] == json!({}) =>
+                    {
+                        Block::ToolUse {
+                            id: id.into(),
+                            name: name.into(),
+                            json: String::new(),
+                        }
+                    }
+                    (Some("tool_use"), ..) => {
+                        return self
+                            .malformed("tool call without a string id and name or empty input");
+                    }
                     _ => Block::Dropped,
                 };
                 // A second start for an index would replace a block already read.
@@ -288,18 +308,23 @@ impl Stream {
             }
             "content_block_delta" => {
                 let delta = &e["delta"];
-                match (
-                    index.and_then(|i| self.blocks.get_mut(&i)),
-                    delta["type"].as_str(),
-                ) {
-                    (Some((Block::Text(t), false)), Some("text_delta")) => {
-                        t.push_str(&text(&delta["text"]));
+                let open = index.and_then(|i| self.blocks.get_mut(&i)).filter(|b| !b.1);
+                // A missing or non-string piece would otherwise read as empty text.
+                let read = match (open, delta["type"].as_str()) {
+                    (Some((Block::Text(t), _)), Some("text_delta")) => {
+                        delta["text"].as_str().map(|p| t.push_str(p)).is_some()
                     }
-                    (Some((Block::ToolUse { json, .. }, false)), Some("input_json_delta")) => {
-                        json.push_str(&text(&delta["partial_json"]));
+                    (Some((Block::ToolUse { json, .. }, _)), Some("input_json_delta")) => {
+                        delta["partial_json"]
+                            .as_str()
+                            .map(|p| json.push_str(p))
+                            .is_some()
                     }
-                    (Some((Block::Dropped, false)), _) => {}
-                    _ => self.malformed("delta for no open block of its type"),
+                    (Some((Block::Dropped, _)), _) => true,
+                    _ => false,
+                };
+                if !read {
+                    self.malformed("delta for no open block of its type");
                 }
             }
             "content_block_stop" => match index.and_then(|i| self.blocks.get_mut(&i)) {
@@ -307,7 +332,14 @@ impl Stream {
                 _ => self.malformed("stop for no open block"),
             },
             "message_delta" => {
-                self.stop_reason = e["delta"]["stop_reason"].as_str().map(str::to_owned);
+                // There may be several; one without a stop reason keeps the earlier one.
+                match (e["delta"]["stop_reason"].as_str(), &self.stop_reason) {
+                    (Some(new), Some(old)) if new != old => {
+                        self.malformed("conflicting stop reasons");
+                    }
+                    (Some(new), _) => self.stop_reason = Some(new.into()),
+                    (None, _) => {}
+                }
                 self.add_usage(&e["usage"]);
                 self.usage.final_usage = true;
             }
@@ -342,6 +374,9 @@ impl Stream {
         self.usage = self.usage.priced();
     }
 }
+
+/// The result the model sees for a call dropped before the host received it.
+const CANCELLED: &str = "not run: cancelled before execution";
 
 /// A model output and the observation it was proposed against.
 #[derive(Debug, Clone, PartialEq)]
@@ -513,7 +548,7 @@ impl ClaudeSession {
         }
         for id in self.proposals.drain(..).filter_map(|p| p.tool_use_id) {
             if let Some((_, r)) = self.open_results.iter_mut().find(|(i, _)| *i == id) {
-                r["content"] = json!("not run: cancelled before execution");
+                r["content"] = json!(CANCELLED);
                 r["is_error"] = json!(true);
             }
         }
@@ -540,7 +575,7 @@ impl ClaudeSession {
             return Err(ModelSessionError::Incomplete("stream ended early".into()));
         }
         match s.stop_reason.as_deref() {
-            Some("tool_use" | "end_turn" | "stop_sequence") => {}
+            Some("tool_use" | "end_turn") => {}
             Some("refusal") => return Err(ModelSessionError::Refused),
             other => {
                 return Err(ModelSessionError::Incomplete(format!(
@@ -629,7 +664,7 @@ impl ClaudeSession {
         let Some((_, result)) = self
             .open_results
             .iter_mut()
-            .find(|(id, _)| id == tool_use_id)
+            .find(|(id, r)| id == tool_use_id && r["content"] != CANCELLED)
         else {
             return false;
         };
@@ -729,10 +764,14 @@ impl ModelSession for ClaudeSession {
         if frame.policy_generation < self.policy_generation {
             return Err(ModelSessionError::Stale("policy generation"));
         }
-        if self
-            .frame
-            .as_ref()
-            .is_some_and(|f| frame.frame_id <= f.frame_id)
+        // Frame ids are ordered within a generation. A newer generation always applies:
+        // its redaction supersedes every earlier frame, even one re-sent under its old id.
+        let same_policy = frame.policy_generation == self.policy_generation;
+        if same_policy
+            && self
+                .frame
+                .as_ref()
+                .is_some_and(|f| frame.frame_id <= f.frame_id)
         {
             return Err(ModelSessionError::Stale("frame"));
         }
@@ -890,7 +929,12 @@ impl ClaudeClient {
                 break;
             }
         }
-        Ok(())
+        // `reconnect` drops the stream, so its error is returned here for the caller.
+        let mut session = session.lock().expect("session lock poisoned");
+        match session.turn_mut(turn).map(|t| t.stream.error.clone()) {
+            Ok(Some(e)) => Err((ModelSessionError::Transport(e), true)),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -1187,6 +1231,17 @@ mod tests {
         let (turn, _) = s.begin_turn("Click.").unwrap();
         feed(&mut s, turn, refused.as_bytes());
         assert!(matches!(s.finish(turn), Err(ModelSessionError::Refused)));
+        // No stop sequences are requested, so this stop reason is unexplained.
+        let stop_sequence = String::from_utf8(BURST.to_vec()).unwrap().replace(
+            "\"stop_reason\":\"tool_use\"",
+            "\"stop_reason\":\"stop_sequence\"",
+        );
+        let (turn, _) = s.begin_turn("Click.").unwrap();
+        feed(&mut s, turn, stop_sequence.as_bytes());
+        assert!(matches!(
+            s.finish(turn),
+            Err(ModelSessionError::Incomplete(_))
+        ));
         // A new command also supersedes an unfinished one.
         let (old, _) = s.begin_turn("Click.").unwrap();
         feed(&mut s, old, BURST);
@@ -1448,8 +1503,33 @@ mod tests {
                 let results = next["messages"][2]["content"].as_array().unwrap();
                 let result = results.iter().find(|r| r["tool_use_id"] == id).unwrap();
                 assert_eq!(result["is_error"], true, "{result}");
+                // A late report cannot tell the model the cancelled call ran.
+                assert!(!s.report_tool_result(id, "ran", false));
             }
         }
+    }
+
+    #[test]
+    fn a_newer_policy_on_an_older_frame_id_still_cancels_and_purges() {
+        let mut s = session();
+        s.push_frame(&frame(5, 1)).unwrap();
+        let (turn, _) = s.begin_turn("Click the first contact.").unwrap();
+        feed(&mut s, turn, BURST);
+        s.finish(turn).unwrap();
+        // The host re-redacts an earlier capture under the new policy.
+        s.push_frame(&frame(3, 2)).unwrap();
+        assert!(s.drain_events().is_empty());
+        let (_, next) = s.begin_turn("Again.").unwrap();
+        let images = next["messages"]
+            .to_string()
+            .matches(r#""type":"image""#)
+            .count();
+        assert_eq!(images, 1, "only the generation 2 screenshot may be sent");
+        // Frame order still holds within a generation.
+        assert!(matches!(
+            s.push_frame(&frame(2, 2)),
+            Err(ModelSessionError::Stale(_))
+        ));
     }
 
     #[test]
@@ -1638,7 +1718,7 @@ mod tests {
     }
 
     #[test]
-    fn out_of_order_block_events_reject_the_turn() {
+    fn out_of_order_or_mistyped_stream_events_reject_the_turn() {
         let base = String::from_utf8(BURST.to_vec()).unwrap();
         let before = |marker: &str, extra: Vec<Value>| {
             let mut s = base.clone();
@@ -1655,7 +1735,46 @@ mod tests {
                 "delta": {"type": "input_json_delta", "partial_json": args}})
         };
         let stop = |index: u64| json!({"type": "content_block_stop", "index": index});
+        let final_delta = |reason: Value| {
+            json!({"type": "message_delta", "delta": {"stop_reason": reason},
+                "usage": {"output_tokens": 58}})
+        };
+        let message_start = json!({"type": "message_start",
+            "message": {"usage": {"input_tokens": 10, "output_tokens": 1}}});
+        // A targeted clear whose target arrives in a malformed shape.
+        let clear = |input: Value, partial_json: Value| {
+            sse(&[
+                message_start.clone(),
+                json!({"type": "content_block_start", "index": 0, "content_block":
+                    {"type": "tool_use", "id": "toolu_clear", "name": "clear_ink", "input": input}}),
+                json!({"type": "content_block_delta", "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": partial_json}}),
+                stop(0),
+                final_delta(json!("tool_use")),
+                json!({"type": "message_stop"}),
+            ])
+        };
         let cases = [
+            // A refusal that a later message_delta would turn back into tool_use.
+            pre_delta(vec![final_delta(json!("refusal"))]),
+            // A second message inside the first, or content with no message at all.
+            pre_delta(vec![message_start.clone()]),
+            base[base.find("event: content_block_start").unwrap()..].to_owned(),
+            // Arguments that are not a string would read as empty: a clear-all.
+            clear(json!({}), Value::Null),
+            clear(json!({}), json!({"target_id": "arrow"})),
+            // Arguments inline in the start event are not read, so they are refused.
+            clear(json!({"target_id": "arrow"}), json!("")),
+            // A tool call without a string id.
+            base.replace(r#""id":"toolu_fixture_click""#, r#""id":7"#),
+            // A text delta for a tool call, or a block with no index.
+            before(
+                "event: content_block_stop",
+                vec![json!({"type": "content_block_delta", "index": 0,
+                    "delta": {"type": "text_delta", "text": "x"}})],
+            ),
+            pre_delta(vec![json!({"type": "content_block_start",
+                "content_block": {"type": "text", "text": ""}})]),
             // A second start for index 0 would replace the terminated call.
             pre_delta(vec![
                 start(0, "toolu_other"),
@@ -1681,13 +1800,36 @@ mod tests {
                 ],
             ),
         ];
+        let state = |s: &Stream| {
+            format!(
+                "{:?} {:?} {:?} {} {:?}",
+                s.blocks, s.usage, s.stop_reason, s.complete, s.error
+            )
+        };
         for case in cases {
             let mut s = session();
             let (turn, _) = s.begin_turn("Click the first contact.").unwrap();
             feed(&mut s, turn, case.as_bytes());
             assert!(s.finish(turn).is_err(), "{case}");
             assert!(s.drain_events().is_empty(), "{case}");
+            // The same verdict at every chunk boundary.
+            let mut whole = Stream::default();
+            whole.push(case.as_bytes());
+            for split in 0..=case.len() {
+                let mut s = Stream::default();
+                s.push(&case.as_bytes()[..split]);
+                s.push(&case.as_bytes()[split..]);
+                assert_eq!(state(&s), state(&whole), "split at {split}: {case}");
+            }
         }
+
+        // A later message_delta without a stop reason keeps the earlier one.
+        let mut s = session();
+        let (turn, _) = s.begin_turn("Click the first contact.").unwrap();
+        let extra = before("event: message_stop", vec![final_delta(Value::Null)]);
+        feed(&mut s, turn, extra.as_bytes());
+        s.finish(turn).unwrap();
+        assert_eq!(s.drain_events(), vec![click_burst("toolu_fixture_click")]);
     }
 
     #[test]
@@ -1943,6 +2085,31 @@ mod tests {
             s.lock().unwrap().drain_events(),
             vec![click_burst("toolu_fixture_click")]
         );
+    }
+
+    #[tokio::test]
+    async fn a_repeated_stream_error_is_returned_with_its_text() {
+        let (l, addr) = listener().await;
+        let error = sse(&[json!({"type": "error",
+            "error": {"type": "overloaded_error", "message": "busy"}})]);
+        let reply = [SSE_HEAD, error.as_bytes()].concat();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = l.accept().await.unwrap();
+                read_request(&mut sock).await;
+                sock.write_all(&reply).await.unwrap();
+            }
+        });
+        let s = Mutex::new(session());
+        let client = test_client(addr, Duration::from_secs(5));
+        let result = timeout(Duration::from_secs(2), client.run_turn(&s, "Click Save."))
+            .await
+            .expect("turn hung");
+        assert!(
+            matches!(&result, Err(ModelSessionError::Transport(e)) if e.contains("overloaded")),
+            "{result:?}"
+        );
+        assert!(s.lock().unwrap().drain_events().is_empty());
     }
 
     #[tokio::test]
