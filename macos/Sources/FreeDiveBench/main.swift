@@ -1,6 +1,7 @@
 import AppKit
 
 var args = Array(CommandLine.arguments.dropFirst())
+if args == ["--offscreen-routing-parity"] { runOffscreenRouting(parityOnly: true) }
 if args == ["--offscreen-routing"] { runOffscreenRouting() }
 if args == ["--offscreen-targets"] { runOffscreenTargets() }
 var seed: UInt64 = 42

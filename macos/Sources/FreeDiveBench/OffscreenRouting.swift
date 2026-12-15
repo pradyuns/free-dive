@@ -36,17 +36,28 @@ private struct Templates {
 
 @MainActor
 private func readGlyphs(_ probe: CaptureProbe, round: Int, command: String,
+                        compareWithOverview templates: Templates? = nil,
                         rendered: (UInt64, UInt64) -> Void = { _, _ in }) throws -> [Glyph] {
     try autoreleasepool {
         let frame = try measuredRender(probe, state: round, command: command)
         guard let size = probe.window.contentView?.bounds.size,
-              let (_, crop) = ProbeImage.views(frame.image, content: size, mask: nil, crop: TargetTrial.playArea)
+              let crop = ProbeImage.cropOnly(frame.image, content: size, mask: nil, crop: TargetTrial.playArea)
         else { throw ProbeFailure.bitmap }
         rendered(frame.start, frame.end)
-        return crop.glyphs()
+        let glyphs = crop.glyphs()
+        if let templates {
+            let name = String(command.dropFirst("Click ".count))
+            guard let (_, reference) = ProbeImage.views(frame.image, content: size, mask: nil, crop: TargetTrial.playArea),
+                  crop.region == reference.region, crop.width == reference.width, crop.height == reference.height,
+                  crop.pixels == reference.pixels,
+                  let expected = templates.point(name, in: reference.glyphs()),
+                  templates.point(name, in: glyphs) == expected else { throw ProbeFailure.imagePreparation }
+        }
+        return glyphs
     }
 }
 
+private enum Arm: String { case hybrid, visual, parity }
 private enum Route: String { case ax, fallback, visual }
 private enum Outcome: String { case verified, wrong, abstained }
 
@@ -71,7 +82,7 @@ private func controls(_ window: BenchmarkWindow) -> [Control] {
 }
 
 @MainActor
-private func attempt(_ probe: CaptureProbe, round: Int, command: String, axFirst: Bool,
+private func attempt(_ probe: CaptureProbe, round: Int, command: String, arm: Arm,
                      templates: Templates, trace: SessionTrace, options: SessionOptions,
                      rendered: (UInt64, UInt64) -> Void = { _, _ in },
                      beforeDispatch: () -> Void = {}) async throws -> (Route?, Outcome) {
@@ -88,13 +99,15 @@ private func attempt(_ probe: CaptureProbe, round: Int, command: String, axFirst
 
     let route: Route
     let point: CGPoint
+    let axFirst = arm == .hybrid
     if axFirst, let match = snapshot.first(where: { $0.label == name }) {
         route = .ax
         point = CGPoint(x: match.axFrame.midX, y: match.axFrame.midY)
     } else {
         guard !axFirst || snapshot.contains(where: { $0.label.isEmpty }) else { return (nil, .abstained) }
         route = axFirst ? .fallback : .visual
-        let glyphs = try readGlyphs(probe, round: round, command: command, rendered: rendered)
+        let glyphs = try readGlyphs(probe, round: round, command: command,
+                                    compareWithOverview: arm == .parity ? templates : nil, rendered: rendered)
         guard let prediction = templates.point(name, in: glyphs) else { return (route, .abstained) }
         point = prediction
     }
@@ -132,7 +145,7 @@ private func checkRouting(_ templates: Templates, options: SessionOptions) async
         @MainActor func reject(round: Int = 0, mutation: (@MainActor () -> Void)? = nil) async throws {
             var reached = false
             let (path, result) = try await attempt(probe, round: round, command: command,
-                axFirst: route != .visual, templates: templates, trace: trace, options: options, beforeDispatch: {
+                arm: route == .visual ? .visual : .hybrid, templates: templates, trace: trace, options: options, beforeDispatch: {
                 reached = true
                 mutation?()
             })
@@ -181,12 +194,12 @@ private struct Layout: Equatable {
 }
 
 @MainActor
-private func batch(seed: UInt64, missing: Int, axFirst: Bool, templates: Templates,
+private func batch(seed: UInt64, missing: Int, arm: Arm, templates: Templates,
                    options: SessionOptions) async throws -> [Layout] {
     let probe = CaptureProbe(seed: seed, live: false)
     let window = probe.window
     window.prepareSession(nil, boardTask: false)
-    let trace = SessionTrace(seed: seed, task: "\(axFirst ? "hybrid" : "visual")_\(missing)")
+    let trace = SessionTrace(seed: seed, task: "\(arm.rawValue)_\(missing)")
     let original = controls(window)
     var layouts = [Layout]()
     let start = DispatchTime.now().uptimeNanoseconds
@@ -201,7 +214,7 @@ private func batch(seed: UInt64, missing: Int, axFirst: Bool, templates: Templat
         layouts.append(Layout(command: command, frames: original.map { $0.button.frame }))
         var fields: [String: Any] = ["clear": clear]
         fields["start_ns"] = DispatchTime.now().uptimeNanoseconds
-        let (route, outcome) = try await attempt(probe, round: step, command: command, axFirst: axFirst,
+        let (route, outcome) = try await attempt(probe, round: step, command: command, arm: arm,
                                                 templates: templates, trace: trace, options: options,
                                                 rendered: { start, end in
             fields["render_start_ns"] = start
@@ -220,19 +233,29 @@ private func batch(seed: UInt64, missing: Int, axFirst: Bool, templates: Templat
 }
 
 @MainActor
-func runOffscreenRouting() -> Never {
+func runOffscreenRouting(parityOnly: Bool = false) -> Never {
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     Task { @MainActor in
         do {
             let options = try SessionOptions([])
             let templates = try Templates()
+            // A separate invocation keeps reference preparation out of every reported interval.
+            if parityOnly {
+                for seed in UInt64(42)...71 {
+                    for missing in [50, 100] {
+                        _ = try await batch(seed: seed, missing: missing, arm: .parity,
+                                            templates: templates, options: options)
+                    }
+                }
+                exit(0)
+            }
             try await checkRouting(templates, options: options)
             for seed in UInt64(42)...71 {
                 var reference: [Layout]?
                 for missing in [0, 50, 100] {
                     for hybrid in [seed.isMultiple(of: 2), !seed.isMultiple(of: 2)] {
-                        let layouts = try await batch(seed: seed, missing: missing, axFirst: hybrid,
+                        let layouts = try await batch(seed: seed, missing: missing, arm: hybrid ? .hybrid : .visual,
                                                        templates: templates, options: options)
                         if let reference, reference != layouts { throw ProbeFailure.staleFrame }
                         reference = layouts

@@ -120,8 +120,14 @@ Seeds 42–71 each start two fresh windows with the same ten commands, alternati
 Use the native arm64 release build above. Run the following from the repository root.
 
 ```sh
-python3 macos/Tests/offscreen_routing.py macos/.build/arm64-apple-macosx/release/FreeDiveBench
+bench=macos/.build/arm64-apple-macosx/release/FreeDiveBench
+"$bench" --offscreen-routing-parity > /dev/null
+python3 macos/Tests/offscreen_routing.py "$bench"
 ```
+
+Run the parity check separately and require exit status zero before comparing rates. It forces visual lookup for all 600 commands across the mixed and all-missing schedules. Each command compares the crop region, dimensions, every grayscale byte and the predicted point against the two-view path on the same fresh frame. A missing prediction or mismatch fails the run. Discard its trace and timing.
+
+Only the routing fixture’s glyph reader skips rasterizing the unused overview. It still renders the entire offscreen window at 2× with the same state checks and uses the same grayscale conversion, masking logic and native play-area crop as the two-view path. The synthetic routing window has no mask. Production capture and M0 are unchanged.
 
 The reader launches `--offscreen-routing` once. Each of six arms replays seeds 42–71 in fresh offscreen windows with ten moving layouts per seed, alternating buttons and 14-point icons. The harness checks matching instructions and frame sequences across arms. Even seeds run AX first and odd seeds run visual first within each pair. On 0%, 50% or 100% of steps it clears all 18 target accessibility labels and checks the readback. The mixed schedule clears one step per button/icon pair, alternating which kind by pair and seed. This gives 75 missing buttons and 75 missing icons per mixed arm.
 
