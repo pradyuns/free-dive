@@ -87,7 +87,7 @@ assert short.split("first action", 1)[1] == long.split("first action", 1)[1]
 # action must stop the session before another click or any approval.
 with tempfile.TemporaryDirectory() as tmp:
     adapter = pathlib.Path(tmp).resolve() / "probe"
-    for invalid in ("stale", "extra", "retry"):
+    for invalid in ("stale", "extra", "retry", "caption"):
         marker = pathlib.Path(tmp) / invalid
         adapter.write_text("""#!/usr/bin/env python3
 import json,sys
@@ -95,8 +95,10 @@ first = json.loads(sys.stdin.readline())
 assert first['png'].startswith('iVBOR') and first['instruction'] == 'Click Isle'
 assert 'audio' not in first and 'expected' not in first and 'targets' not in first
 reply = dict(token=first['token'], action='click', x=462, y=211)
-if %r == 'retry':
-    print(json.dumps(dict(reply, x=0, y=0)), flush=True)
+case = %r
+if case in ('retry', 'caption'):
+    x, y = (95, 472) if case == 'caption' else (0, 0)
+    print(json.dumps(dict(reply, x=x, y=y)), flush=True)
     fresh = json.loads(sys.stdin.readline())
     assert fresh['state_id'] == first['state_id'] and fresh['frame_id'] > first['frame_id']
     reply['token'] = fresh['token']
@@ -117,7 +119,7 @@ print(json.dumps(reply), flush=True)
         assert [kind(e) for e in events].count("effect_observed") == 1, events
         assert kind(events[-1]) == "step_failed" and events[-1]["step"] == 1
         assert sum(kind(e) == "dispatched" for e in events) == 1
-        assert events[-2]["frame_id"] == (3 if invalid == "retry" else 2)
+        assert events[-2]["frame_id"] == (3 if invalid in ("retry", "caption") else 2)
     # Reset and a form field are controls. Neither may earn a retry.
     adapter.write_text("""#!/usr/bin/env python3
 import json, sys

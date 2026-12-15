@@ -115,6 +115,7 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
                        _ weight: NSFont.Weight = .regular, color: NSColor? = nil,
                        height: Int = 26, centered: Bool = false) -> NSTextField {
         let view = NSTextField(wrappingLabelWithString: text)
+        view.isSelectable = false
         view.font = .systemFont(ofSize: size, weight: weight)
         view.textColor = color ?? ink
         view.frame = NSRect(x: x, y: y, width: width, height: height)
@@ -722,11 +723,16 @@ extension BenchmarkWindow {
     }
 
     // All fixture controls are direct children of the flipped canvas.
-    // Only an in-bounds gap is eligible for a second observation.
+    // Static captions are inert even though AppKit models them as controls.
     private func missedClick(_ point: CGPoint) -> String {
         guard canvas.bounds.contains(point) else { return "safety_blocked" }
         let onControl = canvas.subviews.contains {
-            $0 is NSControl && !$0.isHidden && $0.frame.contains(point)
+            guard let control = $0 as? NSControl, !control.isHidden,
+                  control.frame.contains(point) else { return false }
+            if let field = control as? NSTextField {
+                return field.isEditable || field.isSelectable
+            }
+            return true
         }
         return onControl ? "safety_blocked" : "target_miss"
     }
