@@ -18,7 +18,12 @@
 //!   input. Keep the panel above the ink canvas, and fail a present call only when
 //!   no panel is shown.
 //! - Reset the model adapter's own context on a privacy change. `ModelSession` has
-//!   no reset, so this session cannot do it.
+//!   no reset, so this session cannot do it. This includes detected scope loss:
+//!   reset the adapter, call `privacy_changed` with a newer generation, then
+//!   submit and successfully upload a fresh frame before producing model events.
+//!   Neither retry nor `cancel` clears this requirement. The host must also
+//!   detect away-and-back transitions between reads and invalidate context
+//!   across session replacement.
 
 use fd_executor::BurstExecutor;
 use fd_models::{ModelSession, ModelSessionError};
@@ -198,7 +203,10 @@ impl OsDriver for ScopedDriver<'_> {
     fn window_scope(&self) -> Result<WindowScope, DriverError> {
         // Check the executor's own initial read too. A session-level preflight
         // alone would let the executor pin a different group after a switch.
-        let scope = self.inner.window_scope()?;
+        let scope = self
+            .inner
+            .window_scope()
+            .map_err(|_| DriverError::Aborted(AbortReason::UnexpectedWindowChange))?;
         if self
             .group
             .lock()
@@ -226,7 +234,16 @@ struct Task {
     burst_ids: HashSet<String>,
 }
 
+// Ordinary tasks may be frameless. Only detected scope loss requires recovery.
+#[derive(PartialEq)]
+enum Recovery {
+    Ready,
+    NeedsInvalidation,
+    NeedsUpload,
+}
+
 pub struct Session<'a> {
+    recovery: Recovery,
     driver: &'a ScopedDriver<'a>,
     executor: BurstExecutor<'a>,
     id: u64,
@@ -258,6 +275,7 @@ impl<'a> Session<'a> {
         let driver: &'a ScopedDriver<'a> = driver;
         Self {
             driver,
+            recovery: Recovery::Ready,
             executor: BurstExecutor::new(driver, vad_barge_in),
             id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             last_seq: 0,
@@ -276,6 +294,9 @@ impl<'a> Session<'a> {
             return Err(SessionError::Aborted(AbortReason::SafetyBlocked {
                 reason: "Confirmation UI unavailable; restart session".into(),
             }));
+        }
+        if self.recovery == Recovery::NeedsUpload && self.frame.is_none() {
+            return Err(SessionError::Stale);
         }
         self.observe_group()?;
         self.last_seq += 1;
@@ -303,7 +324,7 @@ impl<'a> Session<'a> {
         turn: TurnId,
         event: ModelOutputEvent,
     ) -> Result<Option<BurstExecutionReport>, SessionError> {
-        if self.current_turn() != Some(turn) {
+        if self.current_turn() != Some(turn) || self.recovery != Recovery::Ready {
             return Err(SessionError::Stale);
         }
         self.observe_group()?;
@@ -340,11 +361,10 @@ impl<'a> Session<'a> {
                 let report = self.executor.execute_burst(&burst, &task.intent);
                 // Only a commit leaves a prompt pending. Every other abort, including
                 // an unknown or private effect, needs the host to start a new task.
-                if !matches!(
-                    report.aborted,
-                    None | Some(AbortReason::ConfirmationRequired)
-                ) {
-                    self.cancel()?;
+                if let Some(reason) = &report.aborted
+                    && *reason != AbortReason::ConfirmationRequired
+                {
+                    self.cancel_after_abort(reason)?;
                 }
                 Ok(Some(report))
             }
@@ -366,17 +386,24 @@ impl<'a> Session<'a> {
         }
         self.observe_group()?;
         let result = self.executor.resolve_confirmation(token, approved);
-        if result.is_err() {
-            self.cancel()?;
+        if let Err(reason) = &result {
+            self.cancel_after_abort(reason)?;
         } else {
             self.drop_task();
         }
         result.map_err(SessionError::Aborted)
     }
 
+    fn cancel_after_abort(&mut self, reason: &AbortReason) -> Result<(), SessionError> {
+        if *reason == AbortReason::UnexpectedWindowChange {
+            self.recovery = Recovery::NeedsInvalidation;
+        }
+        self.cancel()
+    }
+
     /// Drops the task, the open prompt and the queued frame. State is dropped even
     /// if the host fails to close the panel; the executor then refuses bursts until
-    /// the session is replaced.
+    /// the session is replaced. Cancellation preserves any recovery requirement.
     pub fn cancel(&mut self) -> Result<(), SessionError> {
         self.frame = None;
         *self.driver.group.lock().unwrap() = None;
@@ -392,6 +419,9 @@ impl<'a> Session<'a> {
         cancelled?;
         if stale {
             return Err(SessionError::Stale);
+        }
+        if self.recovery != Recovery::Ready {
+            self.recovery = Recovery::NeedsUpload;
         }
         Ok(())
     }
@@ -420,7 +450,9 @@ impl<'a> Session<'a> {
             Some(frame) => {
                 self.observe_group()
                     .map_err(|_| ModelSessionError::Stale("window context"))?;
-                model.push_frame(&frame)
+                model.push_frame(&frame)?;
+                self.recovery = Recovery::Ready;
+                Ok(())
             }
             None => Ok(()),
         }
@@ -429,8 +461,11 @@ impl<'a> Session<'a> {
     // Whichever comes first, a frame or a task, binds the context. Never
     // silently rebind a pending turn when a replacement frame arrives.
     fn observe_group(&mut self) -> Result<(), SessionError> {
+        if self.recovery == Recovery::NeedsInvalidation {
+            return Err(SessionError::Stale);
+        }
         let Ok(scope) = self.driver.window_scope() else {
-            self.cancel()?;
+            self.cancel_after_abort(&AbortReason::UnexpectedWindowChange)?;
             return Err(SessionError::Aborted(AbortReason::UnexpectedWindowChange));
         };
         *self.driver.group.lock().unwrap() = Some(scope.group);
@@ -1074,6 +1109,7 @@ mod tests {
         fail_ink: AtomicBool,
         switch_after_scope: AtomicBool,
         fail_scope: AtomicBool,
+        fail_after_scope: AtomicBool,
     }
 
     impl OsDriver for Flaky {
@@ -1143,6 +1179,9 @@ mod tests {
                 return Err(DriverError::Bridge("scope unavailable".into()));
             }
             let scope = self.mock.window_scope()?;
+            if self.fail_after_scope.swap(false, Ordering::Relaxed) {
+                self.fail_scope.store(true, Ordering::Relaxed);
+            }
             if self.switch_after_scope.swap(false, Ordering::Relaxed) {
                 *self.mock.active_window_id.lock().unwrap() = 202;
             }
@@ -1164,6 +1203,93 @@ mod tests {
             let $vad = AtomicBool::new(false);
             let mut $s = Session::new(&mut $driver, &$vad, 1);
         };
+    }
+
+    #[test]
+    fn ordinary_cancellation_preserves_frameless_tasks() {
+        session!(mock, driver, vad, s);
+        s.begin_task("compose", TaskScope::DraftOnly).unwrap();
+        s.cancel().unwrap();
+        let turn = s.begin_task("compose", TaskScope::DraftOnly).unwrap();
+        s.on_model_event(turn, burst("retry", vec![click(COMPOSE)]))
+            .unwrap();
+        assert_eq!(injected(&mock), [click(COMPOSE)]);
+    }
+
+    #[test]
+    fn retry_and_cancel_cannot_reuse_context_after_a_switch() {
+        session!(mock, driver, vad, s);
+        let mut model = Model::default();
+        s.submit_frame(frame(1, 1)).unwrap();
+        s.upload_context(&mut model).unwrap();
+        let old = s.begin_task("compose", TaskScope::DraftOnly).unwrap();
+        *mock.active_window_id.lock().unwrap() = 202;
+        assert!(
+            s.on_model_event(old, burst("old", vec![click(COMPOSE)]))
+                .is_err()
+        );
+        for window in [202, 101, 202] {
+            *mock.active_window_id.lock().unwrap() = window;
+            s.cancel().unwrap();
+            if let Ok(turn) = s.begin_task("compose", TaskScope::DraftOnly) {
+                let _ = s.on_model_event(turn, burst("retry", vec![click(COMPOSE)]));
+            }
+            assert!(injected(&mock).is_empty());
+            assert_eq!(s.current_turn(), None);
+            assert_eq!(s.privacy_changed(1), Err(SessionError::Stale));
+        }
+        assert!(s.submit_frame(frame(2, 1)).is_err());
+        s.privacy_changed(2).unwrap();
+        assert!(s.begin_task("compose", TaskScope::DraftOnly).is_err());
+        assert_eq!(s.submit_frame(frame(3, 1)), Err(SessionError::Stale));
+        let mut fresh_model = Model::default();
+        s.submit_frame(frame(3, 2)).unwrap();
+        let turn = s.begin_task("compose", TaskScope::DraftOnly).unwrap();
+        assert!(
+            s.on_model_event(turn, burst("early", vec![click(COMPOSE)]))
+                .is_err()
+        );
+        fresh_model.fail_next = true;
+        assert!(s.upload_context(&mut fresh_model).is_err());
+        assert!(
+            s.on_model_event(turn, burst("failed", vec![click(COMPOSE)]))
+                .is_err()
+        );
+        s.cancel().unwrap();
+        assert!(s.begin_task("compose", TaskScope::DraftOnly).is_err());
+        s.submit_frame(frame(4, 2)).unwrap();
+        s.upload_context(&mut fresh_model).unwrap();
+        let fresh = s.begin_task("compose", TaskScope::DraftOnly).unwrap();
+        s.on_model_event(fresh, burst("fresh", vec![click(COMPOSE)]))
+            .unwrap();
+        assert_eq!(fresh_model.frames, [4]);
+        assert_eq!(injected(&mock), [click(COMPOSE)]);
+    }
+
+    #[test]
+    fn scope_loss_during_approval_consumes_token_and_requires_recovery() {
+        for during_executor in [false, true] {
+            flaky_session!(host, driver, vad, s);
+            let turn = s
+                .begin_task("send Sam the notes", TaskScope::MayCommit)
+                .unwrap();
+            s.on_model_event(turn, burst("send", send_plan())).unwrap();
+            let token = prompts(&host.mock).remove(0);
+            host.fail_scope.store(!during_executor, Ordering::Relaxed);
+            host.fail_after_scope
+                .store(during_executor, Ordering::Relaxed);
+            assert!(s.resolve_confirmation(&token, true).is_err());
+            host.fail_scope.store(false, Ordering::Relaxed);
+            assert_eq!(
+                s.resolve_confirmation(&token, true),
+                Err(SessionError::Stale)
+            );
+            assert_eq!(dismissed(&host.mock), [token]);
+            assert_eq!(injected(&host.mock), send_plan()[..1]);
+            assert!(s.begin_task("retry", TaskScope::MayCommit).is_err());
+            s.cancel().unwrap();
+            assert!(s.begin_task("retry", TaskScope::MayCommit).is_err());
+        }
     }
 
     #[test]
@@ -1282,6 +1408,7 @@ mod tests {
             .unwrap();
         assert_eq!(report.aborted, Some(AbortReason::UnexpectedWindowChange));
         assert_eq!(report.completed_steps, 0);
+        assert!(s.begin_task("retry", TaskScope::DraftOnly).is_err());
         assert!(injected(&host.mock).is_empty());
         assert_eq!(s.current_turn(), None);
         let mut model = Model::default();
@@ -1300,6 +1427,7 @@ mod tests {
             Err(ModelSessionError::Stale(_))
         ));
         host.fail_scope.store(false, Ordering::Relaxed);
+        assert!(s.begin_task("retry", TaskScope::DraftOnly).is_err());
         s.upload_context(&mut model).unwrap();
         assert!(model.frames.is_empty());
     }
