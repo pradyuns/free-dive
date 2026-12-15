@@ -49,6 +49,8 @@ dependencies = [
  "fd-models",
  "fd-protocol",
  "fd-safety",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
