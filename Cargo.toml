@@ -26,7 +26,10 @@ tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "ti
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 base64 = "0.23"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 
 fd-protocol = { path = "crates/fd-protocol" }
 fd-safety = { path = "crates/fd-safety" }

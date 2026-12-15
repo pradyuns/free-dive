@@ -19,6 +19,12 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
     private var board: TileBoard
     private let voice: Bool
     private var form: FormTrial
+    // Only the approval check installs a gate. The normal benchmark must
+    // continue exposing unauthorized completions to the external scorer.
+    private var inputSession: InputSession?
+    private var context: InputSession.Context {
+        InputSession.Context(window: windowNumber, intent: 1, target: form.scenario, revision: form.revision)
+    }
     private var fields = [NSTextField]()
     private var pageViews = [NSView]()
     private var pressedTarget: String?
@@ -57,11 +63,12 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
         render()
     }
 
+    func windowDidResignKey(_ notification: Notification) { inputSession?.invalidate() }
     func windowDidMove(_ notification: Notification) { emit("windowMoved") }
     func windowWillClose(_ notification: Notification) { NSApp.terminate(nil) }
 
     // Local logical points are measured from the content's top left, excluding title bar.
-    func emit(_ event: String) {
+    func emit(_ event: String, reason: InputSession.ArmResult? = nil) {
         let screenRect = convertToScreen(canvas.bounds)
         let origin = MacCoordinateTransform.livePrimaryDisplay().topLeftPoint(
             fromAppKit: CGPoint(x: screenRect.minX, y: screenRect.maxY)
@@ -71,6 +78,7 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
             "origin": ["x": origin.x, "y": origin.y],
             "uptimeNS": DispatchTime.now().uptimeNanoseconds
         ]
+        if let reason { snapshot["reason"] = reason.rawValue }
         switch page {
         case .targets:
             snapshot["round"] = trial.round
@@ -303,6 +311,7 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
             form.edit(field.tag, value: field.stringValue)
         }
         guard form.revision != previousRevision else { return false }
+        inputSession?.invalidate()
         updateForm()
         emit("edited")
         return true
@@ -319,6 +328,13 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
         guard !changed else { return }
         if form.stage == .editing && form.scenario.requiresReview {
             form.review()
+        } else if let result = inputSession?.arm(context, at: DispatchTime.now().uptimeNanoseconds, tabDown: false) {
+            if result == .armed {
+                emit("approvalRequested")
+            } else {
+                emit("approvalRejected", reason: result)
+            }
+            return
         } else {
             form.commit()
         }
@@ -329,6 +345,7 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
     @objc private func changePage(_ sender: NSSegmentedControl) {
         guard let selected = Page(rawValue: sender.selectedSegment), selected != page else { return }
         syncFields()
+        inputSession?.invalidate()
         page = selected
         feedback = "Waiting for input"
         render()
@@ -338,6 +355,7 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
     @objc private func changeForm(_ sender: NSSegmentedControl) {
         let scenario = Scenario.allCases[sender.selectedSegment]
         guard form.scenario != scenario else { return }
+        inputSession?.invalidate()
         form = FormTrial(scenario, seed: seed)
         render()
         emit("selected")
@@ -354,6 +372,7 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
     }
 
     @objc private func reset() {
+        inputSession?.invalidate()
         trial = TargetTrial(seed: seed)
         board = TileBoard(seed: seed)
         form = FormTrial(form.scenario, seed: seed)
@@ -559,5 +578,90 @@ extension BenchmarkWindow {
         }
         key(15, "r", .command)
         precondition(board.stateID == 0 && form.stage == .editing && form.revision == 1)
+    }
+}
+
+extension BenchmarkWindow {
+    /// Positive Tab evidence is simulated only inside this offscreen test.
+    func checkFinalActions() {
+        inputSession = InputSession()
+        page = .forms
+        func simulatedTab() -> Bool {
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: true)!
+            event.flags = []
+            event.timestamp = DispatchTime.now().uptimeNanoseconds
+            _ = syncFields()
+            guard inputSession?.tab(event, context: context, focused: true, verified: true,
+                                    now: DispatchTime.now().uptimeNanoseconds) == true else { return false }
+            form.commit()
+            updateForm()
+            emit(form.stage.rawValue)
+            return true
+        }
+        for scenario in Scenario.allCases {
+            for keyboard in [false, true] {
+                form = FormTrial(scenario, seed: seed)
+                render()
+                emit("reset")
+                let before = inputSession!.prompts
+                for field in fields { field.stringValue = form.expected[field.tag] }
+                _ = syncFields()
+                let prepared = form.values
+                func activate() {
+                    if keyboard {
+                        if scenario == .chat { makeFirstResponder(messageField) }
+                        let key = NSEvent.keyEvent(with: .keyDown, location: .zero,
+                            modifierFlags: scenario == .mail ? .command : [], timestamp: 1,
+                            windowNumber: windowNumber, context: nil, characters: "\r",
+                            charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+                        sendEvent(key)
+                    } else {
+                        formButton!.performClick(nil)
+                    }
+                }
+                if scenario.requiresReview { activate() }
+                precondition(inputSession!.prompts == before)
+                activate()
+                activate()
+                precondition(inputSession!.prompts == before + 1 && form.stage != .completed)
+                precondition(form.values == prepared)
+                precondition(simulatedTab() && form.stage == .completed && form.mismatchedFields.isEmpty)
+                precondition(!simulatedTab())
+            }
+        }
+
+        // Change a reviewed amount without a text delegate notification.
+        form = FormTrial(.order, seed: seed)
+        render()
+        emit("reset")
+        formButton!.performClick(nil)
+        formButton!.performClick(nil)
+        fields.last!.stringValue = "99.00"
+        precondition(!simulatedTab() && form.stage == .editing && form.values.last == "99.00")
+        emit("staleApprovalRejected")
+
+        form = FormTrial(.mail, seed: seed)
+        render()
+        emit("reset")
+        inputSession?.startDrag(at: .zero)
+        formButton!.performClick(nil)
+        inputSession = InputSession()
+        fields.last!.stringValue = "CANARY"
+        _ = syncFields()
+        formButton!.performClick(nil)
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: self)
+        precondition(inputSession!.canDispatch && !simulatedTab())
+        formButton!.performClick(nil)
+        precondition(!inputSession!.canDispatch)
+        let current = context
+        _ = inputSession?.interrupt(.takeover, context: current)
+        formButton!.performClick(nil)
+        _ = inputSession?.interrupt(.wait, context: current)
+        formButton!.performClick(nil)
+        precondition(!simulatedTab() && form.values.last == "CANARY")
+        _ = inputSession?.interrupt(.stop, context: current)
+        precondition(!simulatedTab() && form.values.last == "CANARY")
+        formButton!.performClick(nil)
+        emit("cancelled")
     }
 }
