@@ -80,6 +80,13 @@ pub enum EventKind {
     SessionReady {},
     /// Provider detected the end of speech.
     Recognized {},
+    /// Final-turn response receipts on the run clock. t_ns is response.done.
+    ResponseTiming {
+        first_item_ns: Option<u64>,
+        first_argument_delta_ns: Option<u64>,
+        arguments_done_ns: Option<u64>,
+        verified_effect_ns: Option<u64>,
+    },
     /// Complete tool call that was not dispatched.
     ToolRejected {
         reason: crate::realtime::RejectReason,

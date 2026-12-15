@@ -137,6 +137,7 @@ pub(super) async fn serve(
                 )
                 .await?;
             }
+            emit(ws, json!({"type":"response.function_call_arguments.delta","response_id":"r1","delta":"{"})).await?;
             emit(ws, call(1)).await?;
             emit(ws, done(1)).await?;
         }
@@ -145,6 +146,10 @@ pub(super) async fn serve(
             json!({"type":"response.output_item.added","response_id":id}),
         )
         .await?;
+        // The last command models a provider that skips streaming entirely.
+        if turn != 3 {
+            emit(ws, json!({"type":"response.function_call_arguments.delta","response_id":id,"delta":"{"})).await?;
+        }
         emit(ws, call(turn)).await?;
         let cancel = turn == 1;
         if cancel {

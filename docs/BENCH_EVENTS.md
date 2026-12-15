@@ -57,13 +57,18 @@ Realtime benchmark event types:
 | `session_ready` | | Provider session configured. Here `t_ns` counts from the connection attempt, so it is the setup time. |
 | `recognized` | | Provider detected the end of speech. |
 | `tool_rejected` | `reason` | Complete tool call that was not dispatched. `reason` is one of:<br>`invalid`: arguments did not decode or validate.<br>`wrong_target`: misses the requested control, or the wrong tool.<br>`mille_hit`: misses in logical points but hits when read as thousandths of the screen.<br>`not_single_click`: not exactly one left single click, because of extra steps or calls, another button, or a click count other than 1.<br>`superseded`: newer speech started while the response was open (client barge-in).<br>`before_correction`: answer to the command the person then corrected, complete before the correction's audio began. Already actionable: a live client would have dispatched it. Ends the trial.<br>`during_correction`: answer to the corrected command, complete after `correction_started` and neither cancelled nor superseded. A live client would have dispatched it. Ends the trial. |
+| `response_timing` | `first_item_ns`, `first_argument_delta_ns`, `arguments_done_ns`, `verified_effect_ns` (nullable u64) | One record per terminal, non-superseded response to the final command. All fields use the run clock. The record's `t_ns` marks receipt of `response.done`. |
 | `response_cancelled` | | Provider cancelled a response, for example on barge-in. |
 | `correction_started` | | The correction's first speech sample was sent. It starts a fixed delay after the first command's speech ends, the same for every provider. |
 | `realtime_usage` | `input_text_tokens`, `input_audio_tokens`, `input_image_tokens`, `cached_input_tokens`, `output_text_tokens`, `output_audio_tokens`, `micro_usd`, `audio_out_micro_usd` (all u64) | Provider-reported tokens for one response, priced in integer micro-USD. |
 | `session_cost` | `micro_usd`, `duration_ms` (u64) | Cumulative session cost reported by OpenRouter, sent after a response or at close. The last one is the session total. |
 | `audio_discarded` | `ms` (u64) | Response audio received and dropped unplayed. |
 
-These eight types come from the realtime provider benchmark (`crates/fd-daemon/src/realtime.rs`). `bench::summarize` ignores them. `fd-daemon realtime summarize <file>` reads them for setup time, recognition, a lower bound on frame age, and cost.
+These nine types come from the realtime provider benchmark (`crates/fd-daemon/src/realtime.rs`). `bench::summarize` ignores them. `fd-daemon realtime summarize <file>` reads them for setup time, recognition, a lower bound on frame age, and cost.
+
+The realtime summary subtracts speech end from each available timestamp. Item metadata alone counts for `first_item`. Only a nonempty string fragment before the first complete call counts for `first_arg_delta`. Providers can skip either event. `arguments_done` marks the first complete arguments event even if later rejected. `response_done` includes unsuccessful terminal statuses. `verified_effect` adds elapsed local time through validation, mock execution and successful frame capture to terminal receipt. It measures no real desktop or rendering latency. Missing events and old traces contribute no samples to these new rows.
+
+For historical comparisons, realtime `first_token` still includes metadata or any supported delta. The legacy `tool_validated` timestamp credits argument receipt for a subsequently validated call. It cannot tell when the client could safely act. The legacy dispatch and effect offsets are synthetic. No streaming fragment triggers execution.
 
 Realtime cost is integer micro-USD. A run's cost is the last `session_cost`, else the sum of its `realtime_usage`. A run with neither, or with `step_failed` `transport_error`, has an **unknown** cost: the summary counts it as `unknown_cost_runs` and prints `cost=unknown`, never $0.
 

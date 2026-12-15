@@ -12,6 +12,9 @@
 //! included in speech_us which ends at the last speech chunk. From that chunk,
 //! vad_us or commit_ack_us measures endpoint acknowledgment, verified_us marks
 //! verified mock injection, and observed_us marks the changed screen send.
+//! first_output_us marks item metadata, first_argument_delta_us the first
+//! nonempty tool fragment (null without streaming), arguments_us the complete
+//! arguments and done_us the terminal response. All are relative to speech end.
 //! elapsed_us excludes setup. total_us includes setup and
 //! excludes close. Only report a run after the peer verifies the entire exchange.
 //! Local timing measures session reuse and the scripted VAD tail, not inference.
@@ -270,6 +273,7 @@ impl Session {
         let mut cancelled = false;
         let mut call = None;
         let mut first = None;
+        let mut first_argument_delta = None;
         let mut arguments = None;
         loop {
             // A new button press is local input, never a server VAD event in
@@ -301,6 +305,11 @@ impl Session {
                 Some("response.output_item.added") if event["response_id"] == id => {
                     first.get_or_insert_with(Instant::now);
                 }
+                Some("response.function_call_arguments.delta") if event["response_id"] == id => {
+                    if call.is_none() && nonempty_delta(&event) {
+                        first_argument_delta.get_or_insert_with(Instant::now);
+                    }
+                }
                 Some("response.function_call_arguments.done")
                     if event["response_id"] == id && call.is_none() =>
                 {
@@ -317,6 +326,7 @@ impl Session {
                         commit_ack_us: manual.then(|| us(recognized - speech_end)),
                         created_us: us(created_at - speech_end),
                         first_output_us: first.map(|t| us(t - speech_end)),
+                        first_argument_delta_us: first_argument_delta.map(|t| us(t - speech_end)),
                         arguments_us: arguments.map(|t| us(t - speech_end)),
                         done_us: us(done - speech_end),
                         dispatch_us: None,
@@ -361,6 +371,7 @@ struct Stages {
     commit_ack_us: Option<u64>,
     created_us: u64,
     first_output_us: Option<u64>,
+    first_argument_delta_us: Option<u64>,
     arguments_us: Option<u64>,
     done_us: u64,
     dispatch_us: Option<u64>,
@@ -493,6 +504,14 @@ mod tests {
                         let t = stages[key].as_u64().unwrap();
                         assert!(t >= last);
                         last = t;
+                    }
+                    let delta = &stages["first_argument_delta_us"];
+                    if i == 3 {
+                        assert!(delta.is_null());
+                    } else {
+                        let delta = delta.as_u64().unwrap();
+                        assert!(delta >= stages["first_output_us"].as_u64().unwrap());
+                        assert!(delta <= stages["arguments_us"].as_u64().unwrap());
                     }
                     for key in ["dispatch_us", "verified_us", "observed_us"] {
                         if i == 1 {

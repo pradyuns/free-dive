@@ -352,10 +352,17 @@ struct Response {
     /// A newer speech start arrived while it was open, so its output is not acted on.
     superseded: bool,
     first_token: bool,
+    last_ns: u64,
+    first_item_ns: Option<u64>,
+    first_argument_delta_ns: Option<u64>,
     frame_id: Option<u64>,
     audio_bytes: usize,
     /// Complete calls as (name, arguments, t_ns), held until the response ends.
     calls: Vec<(String, String, u64)>,
+}
+
+fn nonempty_delta(event: &Value) -> bool {
+    event["delta"].as_str().is_some_and(|s| !s.is_empty())
 }
 
 /// Turns server events into benchmark events for one session. Holds no audio or pixels, and
@@ -518,6 +525,29 @@ impl Trial {
             .or(v["response"]["id"].as_str())
             .unwrap_or_default()
             .to_owned();
+        // Do not reopen retired IDs, buffer orphan calls or accept time regressions.
+        if kind.starts_with("response.") {
+            if response_id.is_empty()
+                || v["response"]["id"]
+                    .as_str()
+                    .is_some_and(|id| id != response_id)
+            {
+                return;
+            }
+            if kind == "response.created" {
+                if self.responses.contains_key(&response_id) {
+                    return;
+                }
+            } else {
+                let Some(r) = self.responses.get_mut(&response_id) else {
+                    return;
+                };
+                if r.ended || t_ns < r.last_ns {
+                    return;
+                }
+                r.last_ns = t_ns;
+            }
+        }
         match kind {
             "session.updated" if !self.ready => {
                 self.ready = true;
@@ -549,6 +579,7 @@ impl Trial {
                 };
                 self.cost_current = false;
                 let r = Response {
+                    last_ns: t_ns,
                     turn,
                     frame_id: self.last_frame,
                     ..Default::default()
@@ -564,6 +595,17 @@ impl Trial {
                 let Some(r) = self.responses.get_mut(&response_id) else {
                     return;
                 };
+                if r.calls.is_empty() {
+                    match kind {
+                        "response.output_item.added" => {
+                            r.first_item_ns.get_or_insert(t_ns);
+                        }
+                        "response.function_call_arguments.delta" if nonempty_delta(v) => {
+                            r.first_argument_delta_ns.get_or_insert(t_ns);
+                        }
+                        _ => {}
+                    }
+                }
                 if kind == "response.output_audio.delta" {
                     // Discarded unplayed; only its length is kept.
                     r.audio_bytes += v["delta"].as_str().map_or(0, |d| d.len() * 3 / 4);
@@ -658,6 +700,7 @@ impl Trial {
             _ => return self.emit(t_call, frame, reject(RejectReason::Invalid)),
         };
         let action = action_kind(&burst.steps[0]);
+        // Legacy scoring timestamps receipt of the subsequently validated call.
         self.emit(t_call, frame, EventKind::ToolValidated { action });
         let at = match (calls.len(), burst.steps.as_slice()) {
             (
@@ -705,7 +748,36 @@ impl Trial {
     }
 
     fn on_response_done(&mut self, response: &Value, response_id: &str, t_ns: u64) {
+        let r = &self.responses[response_id];
+        let timing = (r.turn == Turn::Final && !r.superseded).then(|| {
+            (
+                r.frame_id,
+                r.first_item_ns,
+                r.first_argument_delta_ns,
+                r.calls.first().map(|c| c.2),
+            )
+        });
+        let before = self.events.len();
+        let start = Instant::now();
         self.on_calls(response_id, t_ns, response["status"] == "completed");
+        if let Some((frame, first_item_ns, first_argument_delta_ns, arguments_done_ns)) = timing {
+            // Measure through successful mock capture. The legacy dispatch/effect
+            // timestamps are synthetic ordering offsets and cannot measure this.
+            let verified_effect_ns = self.events[before..]
+                .last()
+                .filter(|e| e.event == EventKind::EffectObserved {} && e.frame_id.is_some())
+                .map(|_| t_ns.saturating_add(start.elapsed().as_nanos() as u64));
+            self.emit(
+                t_ns,
+                frame,
+                EventKind::ResponseTiming {
+                    first_item_ns,
+                    first_argument_delta_ns,
+                    arguments_done_ns,
+                    verified_effect_ns,
+                },
+            );
+        }
         if response["status"] == "cancelled" {
             self.emit(t_ns, None, EventKind::ResponseCancelled {});
         }
@@ -821,6 +893,12 @@ pub struct Summary {
     /// Speech end to first output and to a complete validated call, right target or not.
     pub first_token: Option<bench::Stats>,
     pub tool_call: Option<bench::Stats>,
+    /// Receipt and measured mock-effect times per non-superseded final response.
+    pub first_item: Option<bench::Stats>,
+    pub first_argument_delta: Option<bench::Stats>,
+    pub arguments_done: Option<bench::Stats>,
+    pub response_done: Option<bench::Stats>,
+    pub verified_effect: Option<bench::Stats>,
     /// Lower bound on the age of the frame the model used, at its validated call. It credits the
     /// newest frame sent before `response.created` arrived; the model may have used an older one.
     pub frame_age_lower_bound: Option<bench::Stats>,
@@ -880,12 +958,33 @@ pub fn summarize(events: &[BenchEvent]) -> Summary {
         mut tool_call,
         mut frame_age_lower_bound,
     ] = [(); 5].map(|_| vec![]);
+    let mut timings: [Vec<u64>; 5] = Default::default();
     for run in runs.values() {
         let at = |pred: &dyn Fn(&EventKind) -> bool| run.iter().find(|e| pred(&e.event));
         if let Some(e) = at(&|k| *k == EventKind::SessionReady {}) {
             setup.push(e.t_ns);
         }
         if let Some(end) = at(&|k| *k == EventKind::SpeechEnd {}).map(|e| e.t_ns) {
+            for e in run {
+                if let EventKind::ResponseTiming {
+                    first_item_ns,
+                    first_argument_delta_ns,
+                    arguments_done_ns,
+                    verified_effect_ns,
+                } = e.event
+                {
+                    let times = [
+                        first_item_ns,
+                        first_argument_delta_ns,
+                        arguments_done_ns,
+                        Some(e.t_ns),
+                        verified_effect_ns,
+                    ];
+                    for (samples, time) in timings.iter_mut().zip(times) {
+                        samples.extend(time.and_then(|t| t.checked_sub(end)));
+                    }
+                }
+            }
             let since_end = |pred: &dyn Fn(&EventKind) -> bool| {
                 run.iter()
                     .find(|e| pred(&e.event) && e.t_ns >= end)
@@ -980,6 +1079,13 @@ pub fn summarize(events: &[BenchEvent]) -> Summary {
             None => s.unknown_cost_runs += 1,
         }
     }
+    [
+        s.first_item,
+        s.first_argument_delta,
+        s.arguments_done,
+        s.response_done,
+        s.verified_effect,
+    ] = timings.map(stats);
     (
         s.setup,
         s.recognition,
@@ -1013,6 +1119,11 @@ impl fmt::Display for Summary {
             ("first_token*", self.first_token),
             ("tool_call*", self.tool_call),
             ("frame_age_lb", self.frame_age_lower_bound),
+            ("first_item", self.first_item),
+            ("first_arg_delta", self.first_argument_delta),
+            ("arguments_done", self.arguments_done),
+            ("response_done", self.response_done),
+            ("verified_effect", self.verified_effect),
         ] {
             match stats {
                 Some(s) => writeln!(
@@ -1025,7 +1136,10 @@ impl fmt::Display for Summary {
                 None => writeln!(f, "{name:<15} n=0")?,
             }
         }
-        writeln!(f, "* all runs with a complete call, right target or not")?;
+        writeln!(
+            f,
+            "* legacy first output and receipt of subsequently validated arguments"
+        )?;
         writeln!(
             f,
             "frame_age_lb is a lower bound: which frame the model used is unknown"
@@ -1470,6 +1584,59 @@ mod tests {
     }
 
     #[test]
+    fn response_timing_separates_receipts_from_verified_effect() {
+        let mut trial = Trial::new("r".into(), 1, &CASES[0], &MODELS[0]);
+        trial.final_command_started();
+        trial.speech_ended(100 * MS);
+        let created = json!({"type":"response.created","response":{"id":"a"}});
+        let delta = |d: &str| json!({"type":"response.function_call_arguments.delta","response_id":"a","delta":d});
+        feed(
+            &mut trial,
+            &[
+                (101, tool_done("a", 130., 108.)),
+                (102, created.clone()),
+                (
+                    103,
+                    json!({"type":"response.output_item.added","response_id":"a"}),
+                ),
+                (104, delta("")),
+                (100, delta("out-of-order")),
+                (110, delta("do-not-log")),
+                (111, delta("later")),
+                (120, tool_done("a", 130., 108.)),
+            ],
+        );
+        assert!(!trial.events.iter().any(|e| matches!(
+            e.event,
+            EventKind::ToolValidated { .. }
+                | EventKind::Dispatched {}
+                | EventKind::EffectObserved {}
+                | EventKind::ResponseTiming { .. }
+        )));
+        feed(&mut trial, &[(150, usage_done("a", "completed"))]);
+        let count = trial.events.len();
+        feed(
+            &mut trial,
+            &[
+                (151, created),
+                (152, delta("stale")),
+                (153, tool_done("a", 130., 108.)),
+                (154, usage_done("a", "completed")),
+            ],
+        );
+        assert_eq!(trial.events.len(), count);
+        let trace = serde_json::to_string(&trial.events).unwrap();
+        assert!(!trace.contains("do-not-log") && !trace.contains("burst_id"));
+        let s = summarize(&serde_json::from_str::<Vec<BenchEvent>>(&trace).unwrap());
+        assert_eq!(s.first_item.unwrap().median_ns, 3 * MS);
+        assert_eq!(s.first_argument_delta.unwrap().median_ns, 10 * MS);
+        assert_eq!(s.arguments_done.unwrap().median_ns, 20 * MS);
+        assert_eq!(s.response_done.unwrap().median_ns, 50 * MS);
+        assert!(s.verified_effect.unwrap().median_ns >= 50 * MS);
+        assert_eq!(s.bench.first_try_successes, 1);
+    }
+
+    #[test]
     fn correct_click_reaches_effect_with_frame_age_recognition_and_cost() {
         let trial = click_trial(130., 108.);
         assert!(trial.done());
@@ -1554,6 +1721,9 @@ mod tests {
             (s.mille_hit, s.reported_runs, trial.micro_usd()),
             (1, 1, Some(5525))
         );
+        assert!(s.first_item.is_some() && s.first_argument_delta.is_none());
+        assert!(s.arguments_done.is_some() && s.response_done.is_some());
+        assert!(s.verified_effect.is_none());
         // Gemini sends no usage and no deltas: everything lands together after end of speech.
         assert!(
             !trial
@@ -1577,6 +1747,7 @@ mod tests {
         let gemini = load(include_str!(
             "../fixtures/live/google_gemini-3.8-live-frame1000.jsonl"
         ));
+        assert!(gpt.response_done.is_none() && gemini.verified_effect.is_none());
         assert_eq!(
             (gpt.runs, gpt.bench.first_try_successes, gpt.cancelled),
             (20, 18, 10)
@@ -2196,6 +2367,17 @@ mod tests {
             (1, 1, 1)
         );
         assert_eq!(s.bench.first_action[1].unwrap().median_ns, 700 * MS);
+        assert_eq!(s.arguments_done.unwrap().median_ns, 700 * MS);
+        assert_eq!(s.response_done.unwrap().median_ns, 710 * MS);
+        assert_eq!(
+            trial
+                .events
+                .iter()
+                .filter(|e| matches!(e.event, EventKind::ResponseTiming { .. }))
+                .count(),
+            1
+        );
+        assert!(s.verified_effect.unwrap().median_ns >= 710 * MS);
     }
 
     #[test]
