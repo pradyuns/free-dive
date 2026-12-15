@@ -1,6 +1,7 @@
 import AppKit
 
 var args = Array(CommandLine.arguments.dropFirst())
+if args == ["--offscreen-targets"] { runOffscreenTargets() }
 var seed: UInt64 = 42
 if let index = args.firstIndex(of: "--seed"), index + 1 < args.count,
    let number = UInt64(args[index + 1]) {
