@@ -97,6 +97,12 @@ func checkMacTargets() {
     precondition(!resolver.recheck(focused))
     control.identity -= 1
 
+    let zeroTagAttempt = resolver.resolve(drag)!
+    let zeroTagResult = resolver.simulateDrag(zeroTagAttempt, tag: 0, interrupted: { false }) { _ in
+        preconditionFailure("Drag with a zero synthetic input tag emitted an event")
+    }
+    precondition(zeroTagResult == .notStarted, "Drag with a zero synthetic input tag must be refused")
+
     enum Drift { case invalidation, inventory, destination }
     for drift in [Drift.invalidation, .inventory, .destination] {
         let attempt = resolver.resolve(drag)!
