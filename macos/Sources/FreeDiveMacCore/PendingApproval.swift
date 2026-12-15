@@ -5,8 +5,8 @@ public enum ApprovalPlacement {
     public static func frame(target: CGRect, visible: CGRect, size: CGSize) -> CGRect? {
         guard !target.isEmpty, visible.contains(target), size.width > 0, size.height > 0,
               size.width <= visible.width, size.height <= visible.height else { return nil }
-        let x = max(visible.minX, min(target.midX - size.width / 2, visible.maxX - size.width))
-        for y in [target.minY - 8 - size.height, target.maxY + 8] {
+        let x = max(visible.minX, min((target.midX - size.width / 2).rounded(), visible.maxX - size.width))
+        for y in [(target.minY - 8 - size.height).rounded(.down), (target.maxY + 8).rounded(.up)] {
             let frame = CGRect(origin: CGPoint(x: x, y: y), size: size)
             if visible.contains(frame) { return frame }
         }

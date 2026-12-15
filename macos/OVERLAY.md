@@ -10,11 +10,11 @@ The demo shows a sample window and temporary desktop overlays. It uses no microp
 
 ## Try the session
 
-1. Choose **Annotate**. The click-through outline should follow the sample attachment area. Move the window and check that stale ink disappears. **Clarify** displays an ambiguous recipient without opening an approval.
-2. Choose **Email** and **Review send**. The amber Bloom and an anchored panel should appear. Press a fresh Tab or click Send. Only a simulated result should appear. Try Message, Payment and Deletion. Review the recipient, amount or selected item before continuing.
+1. Choose Email and try the simulated reply **Chandhan**. Both choices should remain. Choose **The first one** or click a contact. Selecting a recipient never sends anything. **Change** should invalidate the current review. Try **Neither of these** to pause.
+2. For a send, look for an amber Bloom and a Tab cue below the draft. Press a fresh Tab or click Send. Only a simulated result should appear. Repeat with a message, a long draft, payment and deletion. Scroll a long draft to read it in place. Draft-only should stop after choosing a recipient without asking for approval. Use **Restart** to repeat a scenario.
 3. Repeat with a held Tab, a modified Tab, a mouse release over the button after pressing elsewhere, Escape, loss of focus and a ten-second timeout. None should complete. Ordinary Tab navigation outside the panel must keep working.
 4. Try **Take over**, **Private**, **Unverified** and **Stop**. No approval should survive. Stop hides the strip and removes ink. The sample window stays open for another run.
-5. With two displays, move the sample window to a display left of or below the primary, then annotate again. Test the popover near both screen edges and disconnect the display during review. Check Reduce Motion with Bloom active.
+5. Choose **Annotate** to test click-through ink. With two displays, move the sample window to a display left of or below the primary, then annotate again. Test the popover near both screen edges and disconnect the display during review. Check Reduce Motion with Bloom active.
 
 ## Automated checks
 

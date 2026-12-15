@@ -51,17 +51,41 @@ func checkNativeControls() {
     }
     let screen = NSScreen.screens[0].visibleFrame
     let target = CGRect(x: screen.midX, y: screen.midY, width: 100, height: 32)
-    for effect in ReviewEffect.allCases {
+    for effect in [ReviewEffect.email(.freeDive), .message(.studio), .payment, .deletion] {
         let panel = ReviewPanel(effect: effect, target: target, visible: screen, tag: 1, currentRevision: { 1 })!
         precondition(!panel.isVisible && panel.canBecomeKey && !panel.canBecomeMain)
         precondition(screen.contains(panel.frame) && !target.intersects(panel.frame))
-        let views = (panel.contentView as! NSBox).contentView!.subviews
-        precondition(views.count == 4)
-        for field in views.compactMap({ $0 as? NSTextField }) {
-            precondition(field.intrinsicContentSize.width <= field.bounds.width, "Truncated approval details")
+        precondition(panel.contentView!.bounds.size == ApprovalCue.size, "content \(panel.contentView!.bounds) panel \(panel.frame)")
+        for region in [ApprovalCue.action, ApprovalCue.hint, ApprovalCue.cancel] {
+            precondition(panel.contentView!.bounds.contains(region))
         }
-        let buttons = views.compactMap { $0 as? NSButton }
-        precondition(buttons.count == 2 && buttons.allSatisfy { $0.keyEquivalent.isEmpty })
+        precondition(!ApprovalCue.action.intersects(ApprovalCue.cancel))
+        precondition(!ApprovalCue.hint.intersects(ApprovalCue.cancel))
     }
     print("Native Bloom and approval layout checks passed")
+}
+
+@MainActor
+func checkRecipientFlow() {
+    var flow = DemoDraft()
+    precondition(flow.recipient == nil && flow.commit == nil)
+    flow.reply("Chandhan")
+    precondition(flow.recipient == nil && flow.commit == nil)
+    flow.reply("the first one")
+    let previous = flow.commit!
+    precondition(previous == .email(.freeDive))
+    flow.changeRecipient()
+    precondition(flow.commit == nil)
+    flow.reply("Studio North")
+    precondition(flow.commit == .email(.studio) && flow.commit != previous)
+    flow = DemoDraft(scenario: .draftOnly)
+    flow.reply("Free Dive")
+    precondition(flow.recipient == .freeDive && flow.commit == nil)
+    flow = DemoDraft(scenario: .message)
+    flow.reply("the second one")
+    precondition(flow.commit == .message(.studio))
+    flow.changeRecipient()
+    flow.reply("yes")
+    precondition(flow.commit == nil)
+    print("Recipient selection, draft-only and change checks passed")
 }

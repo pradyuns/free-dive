@@ -7,17 +7,17 @@ import SwiftUI
 final class OverlayDemo: NSObject, NSWindowDelegate {
     private let directory: URL
     private let ink = OverlayPanelManager()
-    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 370),
+    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 568),
                                   styleMask: [.titled, .closable], backing: .buffered, defer: false)
     private let strip = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                                 backing: .buffered, defer: false)
-    private let caption = NSTextField(labelWithString: "")
-    private let target = NSButton()
     private let options = NSPopUpButton()
+    private let draftArea = NSView(frame: CGRect(x: 20, y: 225, width: 580, height: 260))
+    private let caption = NSTextField(labelWithString: "")
+    private var draft = DemoDraft()
     private var review: ReviewPanel?
     private var revision = 0
     private var status: SessionStatus = .listening
-    private var effect: ReviewEffect { ReviewEffect.allCases[options.indexOfSelectedItem] }
 
     init(directory: URL) {
         self.directory = directory
@@ -37,29 +37,26 @@ final class OverlayDemo: NSObject, NSWindowDelegate {
         strip.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         let title = NSTextField(labelWithString: "Bloom")
         title.font = .systemFont(ofSize: 24, weight: .semibold)
-        title.frame = NSRect(x: 26, y: 300, width: 160, height: 36)
+        title.frame = NSRect(x: 26, y: 511, width: 160, height: 36)
         let note = NSTextField(labelWithString: "Sample data only. Nothing is captured, sent, charged or deleted.")
-        note.frame = NSRect(x: 26, y: 271, width: 555, height: 22)
+        note.frame = NSRect(x: 26, y: 488, width: 555, height: 22)
         note.textColor = .secondaryLabelColor
-        options.addItems(withTitles: ["Email", "Message", "Payment", "Deletion"])
+        options.addItems(withTitles: DemoScenario.allCases.map(\.rawValue))
         options.target = self
         options.action = #selector(selectEffect)
-        options.frame = NSRect(x: 22, y: 171, width: 155, height: 32)
-        target.target = self
-        target.action = #selector(requestReview)
-        target.bezelStyle = .rounded
-        target.frame = NSRect(x: 433, y: 168, width: 165, height: 36)
-        caption.frame = NSRect(x: 26, y: 222, width: 575, height: 23)
+        options.frame = NSRect(x: 426, y: 513, width: 175, height: 32)
+        caption.frame = NSRect(x: 30, y: 154, width: 284, height: 36)
+        caption.textColor = .secondaryLabelColor
         let content = window.contentView!
-        for view in [title, note, options, target, caption] { content.addSubview(view) }
+        for view in [title, note, options, draftArea, caption] { content.addSubview(view) }
         let choices: [(String, SessionStatus)] = [
-            ("Listen", .listening), ("Annotate", .acting), ("Clarify", .clarify), ("Take over", .takeover),
+            ("Listen", .listening), ("Annotate", .acting), ("Restart", .clarify), ("Take over", .takeover),
             ("Pause", .paused), ("Private", .privacy), ("Unverified", .uncertain), ("Stop", .stopped)
         ]
         for (index, item) in choices.enumerated() {
             let button = NSButton(title: item.0, target: self, action: #selector(simulate(_:)))
             button.tag = SessionStatus.allCases.firstIndex(of: item.1)!
-            button.frame = NSRect(x: 22 + index % 4 * 145, y: 96 - index / 4 * 44, width: 140, height: 34)
+            button.frame = NSRect(x: 22 + index % 4 * 145, y: 64 - index / 4 * 44, width: 140, height: 34)
             content.addSubview(button)
         }
         NotificationCenter.default.addObserver(self, selector: #selector(screenChange),
@@ -69,11 +66,24 @@ final class OverlayDemo: NSObject, NSWindowDelegate {
     }
 
     @objc private func selectEffect() {
-        target.title = "Review " + effect.summary.action.lowercased()
-        show(.listening)
+        draft = DemoDraft(scenario: DemoScenario.allCases[options.indexOfSelectedItem])
+        if draft.scenario.needsRecipient { show(.clarify) }
+        else { requestReview() }
     }
 
-    @objc private func simulate(_ button: NSButton) { show(SessionStatus.allCases[button.tag]) }
+    private func reply(_ text: String, expected: Int) {
+        guard status == .clarify, revision == expected else { return }
+        draft.reply(text)
+        guard draft.recipient != nil else { return show(.clarify) }
+        if draft.scenario == .draftOnly { show(.draftSaved) }
+        else { requestReview() }
+    }
+
+    @objc private func simulate(_ button: NSButton) {
+        let next = SessionStatus.allCases[button.tag]
+        if next == .clarify { selectEffect() }
+        else { show(next) }
+    }
     @objc private func screenChange() { show(.paused) }
 
     private func show(_ next: SessionStatus) {
@@ -82,17 +92,20 @@ final class OverlayDemo: NSObject, NSWindowDelegate {
         review = nil
         old?.cancelReview()
         status = next
-        target.isEnabled = [.listening, .acting].contains(next)
+        let expected = revision
+        let view = DraftView(draft: draft, status: next, reply: { [weak self] in
+            self?.reply($0, expected: expected)
+        }, change: { [weak self] in
+            self?.draft.changeRecipient()
+            self?.show(.clarify)
+        }, cancel: { [weak self] in self?.show(.paused) })
+        let body = NSHostingView(rootView: view)
+        body.frame = draftArea.bounds
+        draftArea.subviews = [body]
         caption.stringValue = switch next {
-        case .listening, .approval:
-            switch effect {
-            case .email: "Field notes   ·   Hi Chandhan, here are the notes from today’s walk."
-            case .message: "Meet at the trailhead?"
-            case .payment, .deletion: effect.summary.detail
-            }
-        case .acting: "Sample attachment · Field notes.pdf"
-        case .complete: "Simulated result only · " + effect.summary.action
-        case .clarify: "Which Chandhan?  ·  Chandhan K. (Free Dive)  /  Chandhan R. (Studio)"
+        case .approval: "Escape cancels · Demo only"
+        case .complete: "Simulation complete · No external action"
+        case .clarify: "Choosing a contact won’t send anything."
         default: next.rawValue
         }
         if [.stopped, .privacy, .paused, .takeover].contains(next) {
@@ -134,8 +147,11 @@ final class OverlayDemo: NSObject, NSWindowDelegate {
     }
 
     @objc private func requestReview() {
-        guard target.isEnabled, let screen = window.screen else { return }
-        let anchor = window.convertToScreen(target.convert(target.bounds, to: nil))
+        guard let effect = draft.commit, let screen = window.screen else { return show(.paused) }
+        // Reserve a footer below the visible draft for native approval.
+        let slot = CGRect(x: draftArea.bounds.maxX - ApprovalCue.size.width, y: 0,
+                          width: ApprovalCue.size.width, height: 1)
+        let anchor = window.convertToScreen(draftArea.convert(slot, to: nil))
         show(.approval)
         let expected = revision
         // Fixture events can only resolve to .simulated, never .approved.
@@ -145,7 +161,7 @@ final class OverlayDemo: NSObject, NSWindowDelegate {
                                       verify: { _ in .fixture }) else { return show(.paused) }
         review = panel
         panel.present { [weak self] decision in
-            guard let self, revision == expected else { return }
+            guard let self, revision == expected, draft.commit == effect else { return }
             review = nil
             show(decision == .simulated ? .complete : .paused)
         }
@@ -155,7 +171,9 @@ final class OverlayDemo: NSObject, NSWindowDelegate {
         if review != nil || status == .acting { show(.paused) }
     }
 
-    func windowDidChangeScreen(_ notification: Notification) { show(.paused) }
+    func windowDidChangeScreen(_ notification: Notification) {
+        if review != nil || status == .acting { show(.paused) }
+    }
     func windowWillMiniaturize(_ notification: Notification) { show(.paused) }
 
     func windowWillClose(_ notification: Notification) {

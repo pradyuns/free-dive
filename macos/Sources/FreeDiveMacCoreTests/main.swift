@@ -66,9 +66,9 @@ precondition(!accepts(tab))
 
 let screen = CGRect(x: -1440, y: -200, width: 1440, height: 870)
 for y in [-198, 610] {
-    let anchor = CGRect(x: -50, y: y, width: 45, height: 30)
+    let anchor = CGRect(x: -50.5, y: CGFloat(y) + 0.5, width: 45, height: 30)
     let frame = ApprovalPlacement.frame(target: anchor, visible: screen, size: CGSize(width: 300, height: 120))!
-    precondition(screen.contains(frame) && !frame.intersects(anchor))
+    precondition(frame == frame.integral && screen.contains(frame) && !frame.intersects(anchor))
 }
 precondition(ApprovalPlacement.frame(target: .zero, visible: screen, size: .zero) == nil)
 

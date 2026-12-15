@@ -3,13 +3,14 @@ import SwiftUI
 enum SessionStatus: String, CaseIterable {
     case listening = "Listening"
     case acting = "Attaching field notes"
-    case clarify = "Which Chandhan?"
+    case clarify = "Waiting for your reply"
     case approval = "Waiting for your approval"
     case takeover = "You have control"
     case paused = "Paused"
     case privacy = "Private step · Capture off"
     case uncertain = "Couldn’t verify · Check before retrying"
-    case complete = "Verified"
+    case complete = "Simulation complete"
+    case draftSaved = "Draft saved"
     case stopped = "Session stopped"
 
     var quiet: Bool { [.takeover, .privacy, .paused, .stopped, .uncertain].contains(self) }

@@ -19,6 +19,7 @@ let overlayDirectory = URL(fileURLWithPath: #filePath)
 if args.contains("--overlay-check") {
     _ = NSApplication.shared
     checkNativeControls()
+    checkRecipientFlow()
     checkInk(overlayDirectory)
     exit(0)
 }
