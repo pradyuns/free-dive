@@ -18,6 +18,7 @@ use fd_protocol::models::{ModelAdapterKind, ModelOutputEvent};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex;
 use std::time::Duration;
 
 pub const HAIKU_5_5: &str = "claude-haiku-5-5";
@@ -28,14 +29,63 @@ const CACHE_TTL_SECS: u32 = 300;
 // Haiku 5.5 bills every token of a request at 5x once its prompt passes this length.
 const LONG_PROMPT_TOKENS: u64 = 100_000;
 
-// shortcut: assumes the host encodes the overview at one pixel per logical point, as CHA-7
-// measured; scale the coordinates here if the host starts downsampling frames.
+// `check_frame_size` enforces the one-pixel-per-point mapping this prompt states.
 const SYSTEM_PROMPT: &str = "You operate a Mac desktop for the user through tools. You never \
 speak: reply only with tool calls and no text. Each user turn has a screenshot of one display, \
 that display's logical bounds and a transcript of what the user said. Screenshot pixel (px, py) \
 is the logical point (x + px, y + py), where x and y are the display origin. \
 execute_action_burst takes global logical points; ink tools take thousandths of the screenshot. \
 If the request is unclear or no tool fits, call no tool.";
+
+// Haiku 5.5 is on the high-resolution vision tier. The provider downscales a larger image,
+// which would break the pixel-to-point mapping, so such frames are refused instead.
+const MAX_IMAGE_EDGE_PX: u32 = 2576;
+const MAX_IMAGE_PATCHES: u32 = 4784;
+
+/// Pixel size from the first JPEG start-of-frame header.
+fn jpeg_size(jpeg: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 2;
+    if !jpeg.starts_with(&[0xFF, 0xD8]) {
+        return None;
+    }
+    while let Some(seg) = jpeg.get(i..i + 9) {
+        if seg[0] != 0xFF {
+            return None;
+        }
+        // SOF0-SOF15, except DHT (C4), JPG (C8) and DAC (CC), which share the range.
+        if matches!(seg[1], 0xC0..=0xCF) && !matches!(seg[1], 0xC4 | 0xC8 | 0xCC) {
+            let h = u16::from_be_bytes([seg[5], seg[6]]);
+            let w = u16::from_be_bytes([seg[7], seg[8]]);
+            return Some((w.into(), h.into()));
+        }
+        i += 2 + usize::from(u16::from_be_bytes([seg[2], seg[3]]));
+    }
+    None
+}
+
+/// The overview must be one pixel per logical point and small enough to reach the model
+/// unresized, or its coordinates would not map back to the display.
+fn check_frame_size(frame: &CaptureFramePacket) -> Result<(), ModelSessionError> {
+    let b = frame.display.bounds;
+    let Some((w, h)) = jpeg_size(&frame.overview_jpeg) else {
+        return Err(ModelSessionError::Capability(
+            "overview is not a readable JPEG".into(),
+        ));
+    };
+    if f64::from(w) != b.width || f64::from(h) != b.height {
+        return Err(ModelSessionError::Capability(format!(
+            "overview is {w}x{h} px but the display is {}x{} points",
+            b.width, b.height
+        )));
+    }
+    let (pw, ph) = (w.div_ceil(28), h.div_ceil(28));
+    if pw * 28 > MAX_IMAGE_EDGE_PX || ph * 28 > MAX_IMAGE_EDGE_PX || pw * ph > MAX_IMAGE_PATCHES {
+        return Err(ModelSessionError::Capability(format!(
+            "a {w}x{h} overview would be downscaled by the provider"
+        )));
+    }
+    Ok(())
+}
 
 /// The Anthropic key. Read only from `ANTHROPIC_API_KEY` and never printed.
 pub struct ApiKey(String);
@@ -147,6 +197,8 @@ enum Block {
         id: String,
         name: String,
         json: String,
+        /// Set by `content_block_stop`. An unterminated block may have lost arguments.
+        done: bool,
     },
     /// Audio or any other block type we did not ask for. Its tokens are still billed.
     Dropped,
@@ -200,6 +252,7 @@ impl Stream {
                         id: text(&b["id"]),
                         name: text(&b["name"]),
                         json: String::new(),
+                        done: false,
                     },
                     _ => Block::Dropped,
                 };
@@ -214,10 +267,20 @@ impl Stream {
                     delta["type"].as_str(),
                 ) {
                     (Some(Block::Text(t)), Some("text_delta")) => t.push_str(&text(&delta["text"])),
-                    (Some(Block::ToolUse { json, .. }), Some("input_json_delta")) => {
-                        json.push_str(&text(&delta["partial_json"]))
-                    }
+                    (
+                        Some(Block::ToolUse {
+                            json, done: false, ..
+                        }),
+                        Some("input_json_delta"),
+                    ) => json.push_str(&text(&delta["partial_json"])),
                     _ => {}
+                }
+            }
+            "content_block_stop" => {
+                if let Some(Block::ToolUse { done, .. }) =
+                    index.and_then(|i| self.blocks.get_mut(&i))
+                {
+                    *done = true;
                 }
             }
             "message_delta" => {
@@ -315,6 +378,7 @@ impl ClaudeSession {
             .frame
             .as_ref()
             .ok_or(ModelSessionError::Stale("frame"))?;
+        check_frame_size(frame)?;
         if self.last_prompt_tokens >= self.renew_at_input_tokens {
             // Tool results can carry approval details, so only the goal crosses over.
             self.history.clear();
@@ -326,8 +390,10 @@ impl ClaudeSession {
             content.push(json!({"type": "text", "text": format!("Active goal: {goal}")}));
         }
         let b = frame.display.bounds;
+        // The API rejects rather than resizes the image if the check above ever drifts.
         content.push(json!({"type": "image", "source": {
-            "type": "base64", "media_type": "image/jpeg", "data": B64.encode(&frame.overview_jpeg)}}));
+            "type": "base64", "media_type": "image/jpeg", "data": B64.encode(&frame.overview_jpeg)},
+            "transformations": {"oversized_image": "error"}}));
         content.push(json!({"type": "text", "text": format!(
             "Display logical bounds: x={} y={} width={} height={}.\nUser said: {final_transcript}",
             b.x, b.y, b.width, b.height)}));
@@ -373,9 +439,11 @@ impl ClaudeSession {
             .ok_or(ModelSessionError::Stale("turn"))
     }
 
-    pub fn feed(&mut self, turn_id: u64, bytes: &[u8]) -> Result<(), ModelSessionError> {
-        self.turn_mut(turn_id)?.stream.push(bytes);
-        Ok(())
+    /// Returns true once `message_stop` has arrived; `finish` then validates the message.
+    pub fn feed(&mut self, turn_id: u64, bytes: &[u8]) -> Result<bool, ModelSessionError> {
+        let stream = &mut self.turn_mut(turn_id)?.stream;
+        stream.push(bytes);
+        Ok(stream.complete)
     }
 
     /// After a dropped stream: `None` if the message had already completed (call `finish`),
@@ -391,11 +459,23 @@ impl ClaudeSession {
         Ok(Some(body))
     }
 
-    /// Drops the unfinished turn on barge-in or cancellation. Its late output is stale.
+    /// Drops the unfinished turn and any undrained action bursts on barge-in or cancellation.
+    /// Their late output is stale. Usage records are kept.
     pub fn interrupt(&mut self) {
         if let Some(turn) = self.turn.take() {
             self.record(turn.stream.usage);
         }
+        let open = &mut self.open_results;
+        self.events.retain(|e| {
+            let ModelOutputEvent::ActionBurst(b) = e else {
+                return true;
+            };
+            if let Some((_, r)) = open.iter_mut().find(|(id, _)| *id == b.burst_id) {
+                r["content"] = json!("not run: cancelled before execution");
+                r["is_error"] = json!(true);
+            }
+            false
+        });
     }
 
     /// Ends the turn. Actions are emitted only for a complete message whose frame is still
@@ -428,15 +508,25 @@ impl ClaudeSession {
         if policy_generation != self.policy_generation {
             return Err(ModelSessionError::Stale("policy generation"));
         }
+        if s.blocks
+            .values()
+            .any(|b| matches!(b, Block::ToolUse { done: false, .. }))
+        {
+            return Err(ModelSessionError::Incomplete(
+                "unterminated tool call".into(),
+            ));
+        }
         let mut assistant = Vec::new();
         let mut results = Vec::new();
+        // Later actions in a reply may depend on earlier calls, so one rejection stops them.
+        let mut rejected = false;
         for block in s.blocks.into_values() {
             match block {
                 Block::Text(text) if !text.is_empty() => {
                     assistant.push(json!({"type": "text", "text": text}));
                     self.events.push(ModelOutputEvent::NoOpChatterIgnored);
                 }
-                Block::ToolUse { id, name, json } => {
+                Block::ToolUse { id, name, json, .. } => {
                     if self.dispatched.contains(&id) {
                         continue; // replayed by a retry or proxy
                     }
@@ -445,11 +535,17 @@ impl ClaudeSession {
                         .ok()
                         .filter(Value::is_object);
                     let decoded = match &input {
+                        _ if rejected && name == "execute_action_burst" => {
+                            Err(ModelSessionError::InvalidToolPayload(
+                                "not run: an earlier call in this reply was rejected".into(),
+                            ))
+                        }
                         Some(args) => decode_tool(&id, &name, args.clone(), display),
                         None => Err(ModelSessionError::InvalidToolPayload(
                             "arguments are not a JSON object".into(),
                         )),
                     };
+                    rejected |= decoded.is_err();
                     let (content, is_error) = match decoded {
                         Ok(event) => {
                             self.dispatched.insert(id.clone());
@@ -590,6 +686,15 @@ impl ModelSession for ClaudeSession {
         {
             return Err(ModelSessionError::Stale("frame"));
         }
+        if frame.policy_generation > self.policy_generation {
+            self.interrupt();
+            // Earlier screenshots were captured under the old policy and may show what it now hides.
+            for message in &mut self.history {
+                if let Some(content) = message["content"].as_array_mut() {
+                    content.retain(|b| b["type"] != "image");
+                }
+            }
+        }
         self.policy_generation = frame.policy_generation;
         self.frame = Some(frame.clone());
         Ok(())
@@ -616,18 +721,24 @@ pub struct ClaudeClient {
 /// A request failure and whether resending the same body may succeed.
 type Attempt = Result<(), (ModelSessionError, bool)>;
 
+/// A timed-out turn is not resent: by the time a resend answered, its actions would be stale.
+fn transport(e: reqwest::Error) -> (ModelSessionError, bool) {
+    let retry = !e.is_timeout();
+    (ModelSessionError::Transport(e.to_string()), retry)
+}
+
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl ClaudeClient {
     /// Reads the key from the environment and validates the endpoint before any command.
     pub async fn connect(config: &VisionSttConfig) -> Result<Self, ModelSessionError> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|e| ModelSessionError::Transport(e.to_string()))?;
-        let client = Self {
-            http,
-            base_url: config.vision_base_url.trim_end_matches('/').to_owned(),
-            key: ApiKey::from_env()?,
-        };
+        // Before the key is read or anything is sent: it must never reach a plain-HTTP host.
+        if !config.vision_base_url.starts_with("https://") {
+            return Err(ModelSessionError::Capability(
+                "the base URL must use https".into(),
+            ));
+        }
+        let client = Self::new(&config.vision_base_url, ApiKey::from_env()?, IDLE_TIMEOUT)?;
         let url = format!("{}/v1/models/{}", client.base_url, config.vision_model_id);
         let model: Value = client
             .send(client.http.get(url))
@@ -638,6 +749,21 @@ impl ClaudeClient {
             .map_err(|e| ModelSessionError::Transport(e.to_string()))?;
         validate_startup(config, &model)?;
         Ok(client)
+    }
+
+    fn new(base_url: &str, key: ApiKey, idle: Duration) -> Result<Self, ModelSessionError> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .read_timeout(idle)
+            // A followed redirect would carry the key and the frame to another host.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| ModelSessionError::Transport(e.to_string()))?;
+        Ok(Self {
+            http,
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            key,
+        })
     }
 
     fn authed(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -653,7 +779,6 @@ impl ClaudeClient {
         &self,
         req: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, (ModelSessionError, bool)> {
-        let transport = |e: reqwest::Error| (ModelSessionError::Transport(e.to_string()), true);
         let resp = self.authed(req).send().await.map_err(transport)?;
         let status = resp.status();
         if status.is_success() {
@@ -672,22 +797,24 @@ impl ClaudeClient {
     }
 
     /// Runs one command turn, resending once if the stream drops before the message
-    /// completes. Hosts cancel this future on barge-in, then call `session.interrupt()`.
+    /// completes. The session is locked only between reads, so the host can push frames or
+    /// call `interrupt()` meanwhile; either ends the turn without dispatching.
     pub async fn run_turn(
         &self,
-        session: &mut ClaudeSession,
+        session: &Mutex<ClaudeSession>,
         final_transcript: &str,
     ) -> Result<(), ModelSessionError> {
-        let (turn, mut body) = session.begin_turn(final_transcript)?;
+        let lock = || session.lock().expect("session lock poisoned");
+        let (turn, mut body) = lock().begin_turn(final_transcript)?;
         let mut resent = false;
         loop {
             let attempt = self.stream(session, turn, &body).await;
-            let Some(resend) = session.reconnect(turn)? else {
+            let Some(resend) = lock().reconnect(turn)? else {
                 break;
             };
             let retryable = attempt.as_ref().err().is_none_or(|(_, r)| *r);
             if resent || !retryable {
-                session.interrupt();
+                lock().interrupt();
                 return Err(attempt.err().map_or(
                     ModelSessionError::Incomplete("stream ended early".into()),
                     |(e, _)| e,
@@ -696,15 +823,18 @@ impl ClaudeClient {
             resent = true;
             body = resend;
         }
-        session.finish(turn)
+        lock().finish(turn)
     }
 
-    async fn stream(&self, session: &mut ClaudeSession, turn: u64, body: &Value) -> Attempt {
+    async fn stream(&self, session: &Mutex<ClaudeSession>, turn: u64, body: &Value) -> Attempt {
         let url = format!("{}/v1/messages", self.base_url);
         let mut resp = self.send(self.http.post(url).json(body)).await?;
-        let transport = |e: reqwest::Error| (ModelSessionError::Transport(e.to_string()), true);
         while let Some(chunk) = resp.chunk().await.map_err(transport)? {
-            session.feed(turn, &chunk).map_err(|e| (e, false))?;
+            let mut session = session.lock().expect("session lock poisoned");
+            // The turn ends at message_stop even if the server keeps the connection open.
+            if session.feed(turn, &chunk).map_err(|e| (e, false))? {
+                break;
+            }
         }
         Ok(())
     }
@@ -717,6 +847,12 @@ mod tests {
     use fd_protocol::geometry::{DisplayMetrics, LogicalPoint, LogicalRect};
     use fd_protocol::overlay::InkCommand;
     use serde_json::json;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
 
     const BURST: &[u8] = include_bytes!("../fixtures/claude/burst_click.sse");
     const MALFORMED: &[u8] = include_bytes!("../fixtures/claude/malformed_tools.sse");
@@ -1070,8 +1206,9 @@ mod tests {
     #[ignore = "calls the Anthropic API"]
     async fn live_haiku_clicks_save_on_the_recorded_dialog() {
         let client = ClaudeClient::connect(&config()).await.unwrap();
-        let mut s = session();
-        client.run_turn(&mut s, "Click Save.").await.unwrap();
+        let s = Mutex::new(session());
+        client.run_turn(&s, "Click Save.").await.unwrap();
+        let mut s = s.into_inner().unwrap();
         let usage = s.drain_usage();
         let cost: u64 = usage.iter().map(|u| u.cost_micro_usd).sum();
         println!("usage {usage:?}");
@@ -1108,5 +1245,395 @@ mod tests {
         let header = &req.headers()["x-api-key"];
         assert!(header.is_sensitive());
         assert!(!format!("{:?}", req.headers()).contains(secret));
+    }
+
+    /// A complete reply made only of tool calls, each `(id, name, arguments JSON)`.
+    fn tool_reply(calls: &[(&str, &str, &str)]) -> String {
+        let mut events = vec![json!({"type": "message_start",
+            "message": {"usage": {"input_tokens": 10, "output_tokens": 1}}})];
+        for (i, (id, name, args)) in calls.iter().enumerate() {
+            events.push(json!({"type": "content_block_start", "index": i,
+                "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}));
+            events.push(json!({"type": "content_block_delta", "index": i,
+                "delta": {"type": "input_json_delta", "partial_json": args}}));
+            events.push(json!({"type": "content_block_stop", "index": i}));
+        }
+        events.push(
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"},
+            "usage": {"output_tokens": 20}}),
+        );
+        events.push(json!({"type": "message_stop"}));
+        events.iter().map(|e| format!("data: {e}\n\n")).collect()
+    }
+
+    fn click_args(x: f64, y: f64) -> String {
+        json!({"burst_id": "b", "steps": [{"kind": "click", "at": {"x": x, "y": y},
+            "button": "left", "count": 1}]})
+        .to_string()
+    }
+
+    /// The smallest JPEG header `jpeg_size` reads: SOI, an APP0 segment, then SOF0.
+    fn fake_jpeg(width: u16, height: u16) -> Vec<u8> {
+        let ([h1, h0], [w1, w0]) = (height.to_be_bytes(), width.to_be_bytes());
+        vec![
+            0xFF, 0xD8, 0xFF, 0xE0, 0, 4, 0, 0, 0xFF, 0xC0, 0, 11, 8, h1, h0, w1, w0, 1, 1, 0x11,
+            0, 0xFF, 0xD9,
+        ]
+    }
+
+    fn frame_of(bounds: LogicalRect, jpeg: Vec<u8>) -> CaptureFramePacket {
+        let mut f = frame(1, 1);
+        f.display.bounds = bounds;
+        f.overview_jpeg = jpeg;
+        f
+    }
+
+    #[test]
+    fn a_rejected_action_stops_later_actions_in_the_same_reply() {
+        let mut s = session();
+        let (turn, _) = s.begin_turn("Click Save, then press Enter.").unwrap();
+        let enter =
+            r#"{"burst_id":"b","steps":[{"kind":"shortcut","key":"enter","modifiers":[]}]}"#;
+        let reply = tool_reply(&[
+            (
+                "toolu_offscreen",
+                "execute_action_burst",
+                &click_args(9000., 64.),
+            ),
+            ("toolu_enter", "execute_action_burst", enter),
+        ]);
+        feed(&mut s, turn, reply.as_bytes());
+        s.finish(turn).unwrap();
+        assert!(
+            s.drain_events().is_empty(),
+            "Enter must not run after the click failed"
+        );
+        let (_, next) = s.begin_turn("Again.").unwrap();
+        let results = next["messages"][2]["content"].as_array().unwrap();
+        assert!(
+            results[..2].iter().all(|r| r["is_error"] == true),
+            "{results:?}"
+        );
+    }
+
+    #[test]
+    fn an_unterminated_tool_block_never_widens_a_targeted_clear() {
+        let complete = tool_reply(&[("toolu_clear", "clear_ink", "")]);
+        let stop = format!(
+            "data: {}\n\n",
+            json!({"type": "content_block_stop", "index": 0})
+        );
+        // The delta that named the target and the block's stop were lost in transit.
+        let unterminated = complete.replace(&stop, "");
+        let mut s = session();
+        let (turn, _) = s.begin_turn("Clear the arrow.").unwrap();
+        feed(&mut s, turn, unterminated.as_bytes());
+        assert!(matches!(
+            s.finish(turn),
+            Err(ModelSessionError::Incomplete(_))
+        ));
+        assert!(s.drain_events().is_empty());
+
+        // A terminated call with no arguments is a real clear-all.
+        let (turn, _) = s.begin_turn("Clear everything.").unwrap();
+        feed(&mut s, turn, complete.as_bytes());
+        s.finish(turn).unwrap();
+        assert_eq!(
+            s.drain_events(),
+            vec![ModelOutputEvent::Ink(InkCommand::ClearInk {
+                target_id: None
+            })]
+        );
+    }
+
+    #[test]
+    fn a_policy_change_purges_earlier_screenshots_from_the_next_request() {
+        let mut s = session();
+        let (turn, _) = s.begin_turn("Click the first contact.").unwrap();
+        feed(&mut s, turn, BURST);
+        s.finish(turn).unwrap();
+        s.push_frame(&frame(2, 2)).unwrap();
+        let (_, next) = s.begin_turn("Now click Save.").unwrap();
+        let images = next["messages"]
+            .to_string()
+            .matches(r#""type":"image""#)
+            .count();
+        assert_eq!(images, 1, "only the generation 2 screenshot may be sent");
+        assert_eq!(
+            next["messages"].as_array().unwrap().len(),
+            3,
+            "text history is kept"
+        );
+    }
+
+    #[test]
+    fn interruption_and_policy_change_cancel_undrained_actions_but_keep_usage() {
+        let cancels: [fn(&mut ClaudeSession); 2] =
+            [|s| s.interrupt(), |s| s.push_frame(&frame(2, 2)).unwrap()];
+        for cancel in cancels {
+            let mut s = session();
+            let (turn, _) = s.begin_turn("Click the first contact.").unwrap();
+            feed(&mut s, turn, BURST);
+            s.finish(turn).unwrap();
+            cancel(&mut s);
+            assert!(s.drain_events().is_empty());
+            assert_eq!(s.drain_usage().len(), 1);
+            // The model is told the click never ran.
+            let (_, next) = s.begin_turn("Again.").unwrap();
+            let result = &next["messages"][2]["content"][0];
+            assert_eq!(result["tool_use_id"], "toolu_fixture_click");
+            assert_eq!(result["is_error"], true, "{result}");
+        }
+    }
+
+    #[test]
+    fn frames_the_provider_would_resize_or_that_are_not_one_pixel_per_point_are_refused() {
+        for (bounds, jpeg) in [
+            // Past the 2576 px long edge, so Haiku 5.5 would downscale it.
+            (
+                LogicalRect::new(0., 0., 3440., 1440.),
+                fake_jpeg(3440, 1440),
+            ),
+            // A Retina capture at two pixels per point.
+            (LogicalRect::new(0., 0., 800., 500.), fake_jpeg(1600, 1000)),
+            (LogicalRect::new(0., 0., 800., 500.), b"not a jpeg".to_vec()),
+        ] {
+            let mut s = ClaudeSession::new(&config());
+            s.push_frame(&frame_of(bounds, jpeg)).unwrap();
+            let result = s.begin_turn("Click Save.");
+            assert!(
+                matches!(result, Err(ModelSessionError::Capability(_))),
+                "{bounds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_large_display_left_of_the_primary_round_trips_screenshot_pixels_to_global_points() {
+        // 2560x1440 is exactly the tier's token budget: 92 x 52 = 4784 patches.
+        let bounds = LogicalRect::new(-2560., 0., 2560., 1440.);
+        let mut s = ClaudeSession::new(&config());
+        s.push_frame(&frame_of(bounds, fake_jpeg(2560, 1440)))
+            .unwrap();
+        let (turn, body) = s.begin_turn("Click the bottom-right corner.").unwrap();
+        let image = &body["messages"][0]["content"][0];
+        assert_eq!(
+            image["transformations"],
+            json!({"oversized_image": "error"})
+        );
+        // Screenshot pixel (2559, 1439) is global point (-2560 + 2559, 0 + 1439).
+        let reply = tool_reply(&[
+            (
+                "toolu_corner",
+                "execute_action_burst",
+                &click_args(-1., 1439.),
+            ),
+            ("toolu_primary", "execute_action_burst", &click_args(1., 0.)),
+        ]);
+        feed(&mut s, turn, reply.as_bytes());
+        s.finish(turn).unwrap();
+        let events = s.drain_events();
+        let [ModelOutputEvent::ActionBurst(burst)] = events.as_slice() else {
+            panic!("expected only the on-display click, got {events:?}");
+        };
+        assert_eq!(burst.burst_id, "toolu_corner");
+    }
+
+    const SSE_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+
+    /// Reads one request: headers plus a `content-length` body.
+    async fn read_request(sock: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0; 8192];
+        loop {
+            let n = sock.read(&mut chunk).await.unwrap();
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            let Some(end) = text.find("\r\n\r\n") else {
+                if n == 0 {
+                    return text;
+                }
+                continue;
+            };
+            let len = text[..end]
+                .lines()
+                .find_map(|l| {
+                    let l = l.to_ascii_lowercase();
+                    l.strip_prefix("content-length:")
+                        .map(|v| v.trim().parse().unwrap())
+                })
+                .unwrap_or(0);
+            if n == 0 || buf.len() >= end + 4 + len {
+                return text;
+            }
+        }
+    }
+
+    /// Serves one request with `head`, then `tail` once `go` fires, then holds the
+    /// connection open. Signals `sent` after the head is written.
+    fn serve_once(
+        listener: TcpListener,
+        head: Vec<u8>,
+        tail: Vec<u8>,
+        sent: oneshot::Sender<()>,
+        go: oneshot::Receiver<()>,
+    ) {
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            read_request(&mut sock).await;
+            sock.write_all(&head).await.unwrap();
+            let _ = sent.send(());
+            let _ = go.await;
+            let _ = sock.write_all(&tail).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+    }
+
+    fn test_client(addr: SocketAddr, idle: Duration) -> ClaudeClient {
+        let key = ApiKey("test-only-dummy-key".into());
+        ClaudeClient::new(&format!("http://{addr}"), key, idle).unwrap()
+    }
+
+    async fn listener() -> (TcpListener, SocketAddr) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        (l, addr)
+    }
+
+    #[tokio::test]
+    async fn connect_refuses_plain_http_before_sending_the_key() {
+        if std::env::var_os("ANTHROPIC_API_KEY").is_none() {
+            // SAFETY: no other test in this crate reads or writes the environment concurrently.
+            unsafe { std::env::set_var("ANTHROPIC_API_KEY", "test-only-dummy-key") };
+        }
+        let (plain, addr) = listener().await;
+        let mut c = config();
+        c.vision_base_url = format!("http://{addr}");
+        let result = timeout(Duration::from_secs(1), ClaudeClient::connect(&c))
+            .await
+            .expect("connect waited on the plain-HTTP host");
+        assert!(
+            matches!(result, Err(ModelSessionError::Capability(_))),
+            "{result:?}"
+        );
+        let contacted = timeout(Duration::from_millis(200), plain.accept()).await;
+        assert!(contacted.is_err(), "the plain-HTTP host was contacted");
+    }
+
+    #[tokio::test]
+    async fn redirects_are_refused_so_neither_the_key_nor_the_frame_moves() {
+        let (origin, origin_addr) = listener().await;
+        let (target, target_addr) = listener().await;
+        tokio::spawn(async move {
+            let (mut sock, _) = origin.accept().await.unwrap();
+            read_request(&mut sock).await;
+            let redirect = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://{target_addr}/v1/messages\r\n\
+                 content-length: 0\r\n\r\n"
+            );
+            sock.write_all(redirect.as_bytes()).await.unwrap();
+        });
+        let (leak_tx, mut leak_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let (mut sock, _) = target.accept().await.unwrap();
+            let _ = leak_tx.send(read_request(&mut sock).await);
+        });
+        let s = Mutex::new(session());
+        let client = test_client(origin_addr, Duration::from_secs(5));
+        let result = timeout(Duration::from_secs(2), client.run_turn(&s, "Click Save."))
+            .await
+            .expect("turn hung");
+        assert!(result.is_err());
+        tokio::task::yield_now().await;
+        if let Ok(leaked) = leak_rx.try_recv() {
+            panic!(
+                "redirect target received a request:\n{}",
+                &leaked[..leaked.len().min(400)]
+            );
+        }
+        assert!(s.lock().unwrap().drain_events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_policy_change_or_interrupt_during_the_network_wait_discards_the_turn() {
+        let cancels: [fn(&mut ClaudeSession); 2] =
+            [|s| s.push_frame(&frame(2, 2)).unwrap(), |s| s.interrupt()];
+        for cancel in cancels {
+            let (l, addr) = listener().await;
+            let head = cut_before(BURST, "event: message_delta");
+            let (sent_tx, sent_rx) = oneshot::channel();
+            let (go_tx, go_rx) = oneshot::channel();
+            serve_once(
+                l,
+                [SSE_HEAD, head].concat(),
+                BURST[head.len()..].to_vec(),
+                sent_tx,
+                go_rx,
+            );
+            let s = Arc::new(Mutex::new(session()));
+            let client = test_client(addr, Duration::from_secs(5));
+            let task = tokio::spawn({
+                let s = s.clone();
+                async move { client.run_turn(&s, "Click the first contact.").await }
+            });
+            sent_rx.await.unwrap();
+            // The host keeps capturing while the model answers.
+            cancel(&mut s.lock().unwrap());
+            go_tx.send(()).unwrap();
+            let result = timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(result, Err(ModelSessionError::Stale(_))),
+                "{result:?}"
+            );
+            assert!(s.lock().unwrap().drain_events().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_complete_message_ends_at_message_stop_while_the_connection_stays_open() {
+        let (l, addr) = listener().await;
+        let (sent_tx, _sent) = oneshot::channel();
+        let (_go, go_rx) = oneshot::channel();
+        serve_once(l, [SSE_HEAD, BURST].concat(), vec![], sent_tx, go_rx);
+        let s = Mutex::new(session());
+        // An idle bound far past the test's deadline: only message_stop can end the turn.
+        let client = test_client(addr, Duration::from_secs(30));
+        let turn = client.run_turn(&s, "Click the first contact.");
+        timeout(Duration::from_secs(2), turn)
+            .await
+            .expect("waited for close")
+            .unwrap();
+        assert_eq!(
+            s.lock().unwrap().drain_events(),
+            vec![click_burst("toolu_fixture_click")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_stream_times_out_without_dispatching() {
+        let (l, addr) = listener().await;
+        let (sent_tx, _sent) = oneshot::channel();
+        let (_go, go_rx) = oneshot::channel();
+        let head = cut_before(BURST, "event: message_stop");
+        serve_once(l, [SSE_HEAD, head].concat(), vec![], sent_tx, go_rx);
+        let s = Mutex::new(session());
+        let client = test_client(addr, Duration::from_millis(200));
+        let turn = client.run_turn(&s, "Click the first contact.");
+        let result = timeout(Duration::from_secs(2), turn)
+            .await
+            .expect("idle time unbounded");
+        assert!(
+            matches!(result, Err(ModelSessionError::Transport(_))),
+            "{result:?}"
+        );
+        let mut s = s.lock().unwrap();
+        assert!(s.drain_events().is_empty());
+        assert!(
+            !s.drain_usage().is_empty(),
+            "the stalled attempt is still billed"
+        );
     }
 }
