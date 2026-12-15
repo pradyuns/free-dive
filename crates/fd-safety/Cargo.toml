@@ -6,3 +6,6 @@ license.workspace = true
 
 [dependencies]
 fd-protocol.workspace = true
+
+[dev-dependencies]
+fd-driver-mock.workspace = true

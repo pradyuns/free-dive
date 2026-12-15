@@ -1,6 +1,9 @@
 //! Model-agnostic remote streaming adapter contracts & validated tool decoders.
 //! - Adapter A (`OmniWsConfig`): Gemini Live API, OpenAI Realtime API.
 //! - Adapter B (`VisionSttConfig`): Claude, Grok, Fireworks/Together/Baseten/vLLM/SGLang.
+//!   `claude` implements it on Claude Haiku 5.5.
+
+pub mod claude;
 
 use fd_protocol::actions::ActionStep;
 use fd_protocol::driver::CaptureFramePacket;
@@ -19,6 +22,14 @@ pub enum ModelSessionError {
     MissingCredentials(String),
     #[error("invalid tool call payload: {0}")]
     InvalidToolPayload(String),
+    #[error("endpoint or settings unusable: {0}")]
+    Capability(String),
+    #[error("stale or missing {0}; output discarded")]
+    Stale(&'static str),
+    #[error("response incomplete ({0}); nothing dispatched")]
+    Incomplete(String),
+    #[error("the provider declined the request")]
+    Refused,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +45,10 @@ pub struct VisionSttConfig {
     pub vision_base_url: String,
     pub vision_model_id: String,
     pub stt_websocket_url: String,
+    /// Start a fresh conversation once a request's prompt reaches this many tokens.
+    pub renew_at_input_tokens: u64,
+    /// How long the provider keeps the cached prompt prefix: 0 (no caching) or 300 (5 minutes).
+    pub prompt_cache_ttl_secs: u32,
 }
 
 pub trait ModelSession: Send + Sync {

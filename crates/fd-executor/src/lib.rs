@@ -152,15 +152,7 @@ impl<'a> BurstExecutor<'a> {
             .pending
             .take_if(|p| p.nonce == nonce)
             .ok_or_else(|| blocked("Unknown or consumed approval"))?;
-        if let Err(err) = self
-            .driver
-            .send_host_ui(HostUiCommand::DismissNativeConfirmation {
-                approval_token: pending.nonce,
-            })
-        {
-            self.ui_failed = true;
-            return Err(driver_error(err));
-        }
+        self.dismiss(pending.nonce)?;
         if !approved {
             return Ok(());
         }
@@ -169,6 +161,27 @@ impl<'a> BurstExecutor<'a> {
             return Err(blocked("Confirmation target or risk changed"));
         }
         self.dispatch(&pending.step, pending.group, &fresh)
+    }
+
+    /// The host calls this on every speech onset and every frame of unheard (out-of-order) audio,
+    /// before the interruption can be cleared:
+    /// a spoken correction must leave no earlier approval usable. No-op without a prompt.
+    pub fn cancel_confirmation(&mut self) -> Result<(), AbortReason> {
+        match self.pending.take() {
+            Some(pending) => self.dismiss(pending.nonce),
+            None => Ok(()),
+        }
+    }
+
+    fn dismiss(&mut self, nonce: String) -> Result<(), AbortReason> {
+        self.driver
+            .send_host_ui(HostUiCommand::DismissNativeConfirmation {
+                approval_token: nonce,
+            })
+            .map_err(|err| {
+                self.ui_failed = true;
+                driver_error(err)
+            })
     }
 }
 

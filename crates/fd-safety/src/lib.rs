@@ -1,6 +1,8 @@
 //! Client-side fail-closed action authorization, domain/vault redaction rules,
 //! and synthetic vs. physical input takeover tracking.
 
+pub mod intent;
+
 use fd_protocol::actions::{
     ActionStep, MAX_DRAG_WAYPOINTS, MAX_TYPED_TEXT_CHARS, MAX_WAIT_DURATION_MS,
 };

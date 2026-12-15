@@ -709,7 +709,9 @@ fn print_stt(events: &[BenchEvent]) {
     }
 }
 
-pub fn print_report(events: &[BenchEvent]) {
+/// Prints the report for `events`, which were all recorded under `rules`, as `merge_traces`
+/// checks.
+pub fn print_report(rules: RunnerRules, events: &[BenchEvent]) {
     let mut tasks: BTreeMap<&str, Vec<BenchEvent>> = BTreeMap::new();
     for e in events {
         tasks.entry(&e.task).or_default().push(e.clone());
@@ -722,10 +724,7 @@ pub fn print_report(events: &[BenchEvent]) {
             continue;
         }
         // The stale case is a different task, so it is never pooled with the paired cases.
-        for (stratum, stale) in [
-            ("paired cases", false),
-            ("stale stress case (frame moves at speech end)", true),
-        ] {
+        for (stratum, stale) in [("paired cases", false), (stale_stratum(rules), true)] {
             let part: Vec<BenchEvent> = evs
                 .iter()
                 .filter(|e| frame_moves(e.seed) == stale)
@@ -898,6 +897,10 @@ fn frame_moves(seed: u64) -> bool {
 
 fn vision_run_id(batch: &str, condition: Condition, provider: &str, trial: u32) -> String {
     format!("{batch}/{}-{provider}-{trial}", condition.name())
+}
+
+fn stt_run_id(batch: &str, task: &str, case: &str, trial: u32) -> String {
+    format!("{batch}/{task}/{case}/{trial}")
 }
 
 fn session_id(salt: u64, condition: Condition, trial: u32) -> u64 {
@@ -1166,7 +1169,8 @@ fn persist(path: &Path, events: &[BenchEvent], result: Result<(), String>) -> Re
     if !events.is_empty() {
         write_jsonl(path, events)?;
         println!("trace: {}", path.display());
-        print_report(events);
+        // A live run always uses the fixed runner.
+        print_report(RunnerRules::Strict, events);
     }
     result
 }
@@ -1320,7 +1324,7 @@ async fn run_stt(
                 check_budget(events)?;
                 let mut trace = Trace {
                     events: &mut *events,
-                    run_id: format!("{batch}/{task}/{}/{trial}", case.name),
+                    run_id: stt_run_id(&batch, &task, case.name, trial),
                     task: task.clone(),
                     seed: u64::from(trial),
                     origin: Instant::now(),
@@ -1390,30 +1394,123 @@ fn record_stt(trace: &mut Trace<'_>, case: &Case, status: reqwest::StatusCode, v
     trace.emit(0, None, usage.event(UsageCall::Stt));
 }
 
-/// Joins trace files, refusing any run that appears in more than one, so separate trials
-/// can never be merged into one.
-fn merge_traces(files: Vec<(&str, Vec<BenchEvent>)>) -> Result<Vec<BenchEvent>, String> {
+/// Runner rules a trace was recorded under, read from the trace itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunnerRules {
+    /// The original runner. Run IDs have no batch prefix, warm-ups record no readiness, and
+    /// only the prefill arm saw the stale case's frame move.
+    Legacy,
+    /// The fixed runner. Every run ID starts with a `bench::batch_id`, every warm-up records
+    /// `prefill_done` and `prefix_ready`, and every arm sees the stale case's frame move.
+    Strict,
+}
+
+/// Heading for the stale stratum. A legacy trace's arms did not face the same frame, so its
+/// heading must not read as a cross-arm comparison.
+fn stale_stratum(rules: RunnerRules) -> &'static str {
+    match rules {
+        RunnerRules::Legacy => {
+            "stale stress case, legacy: frame moved in the prefill arm only, arms not comparable"
+        }
+        RunnerRules::Strict => "stale stress case (frame moves at speech end)",
+    }
+}
+
+/// `bench::batch_id`: lowercase hex epoch nanoseconds, a dash, then a decimal counter.
+fn is_batch_id(s: &str) -> bool {
+    s.split_once('-').is_some_and(|(ns, n)| {
+        !ns.is_empty()
+            && !n.is_empty()
+            && ns.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && n.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// Rules one event's run ID was written under. The fixed runner writes the legacy ID behind a
+/// batch prefix. `None` when neither runner writes that ID for the event's task and seed.
+fn id_rules(e: &BenchEvent) -> Option<RunnerRules> {
+    let (rules, id) = match e.run_id.split_once('/') {
+        Some((batch, id)) if is_batch_id(batch) => (RunnerRules::Strict, id),
+        _ => (RunnerRules::Legacy, e.run_id.as_str()),
+    };
+    let (arm, provider) = e.task.split_once(':')?;
+    let known = if arm == "stt" {
+        CASES
+            .iter()
+            .any(|c| id == format!("{}/{}/{}", e.task, c.name, e.seed))
+    } else {
+        CONDITIONS.iter().any(|c| c.name() == arm) && id == format!("{arm}-{provider}-{}", e.seed)
+    };
+    known.then_some(rules)
+}
+
+/// Rules one run was recorded under. Its ID and its warm-up readiness events must agree.
+fn run_rules(run: &[&BenchEvent]) -> Result<RunnerRules, String> {
+    let rules = id_rules(run[0])
+        .filter(|&r| run.iter().all(|e| id_rules(e) == Some(r)))
+        .ok_or("not a run ID this runner writes for its task and seed")?;
+    let has = |f: fn(&EventKind) -> bool| run.iter().any(|e| f(&e.event));
+    let warmed = has(|k| *k == EventKind::PrefillSent {});
+    let ready = has(|k| matches!(k, EventKind::PrefixReady { .. }));
+    let done = has(|k| *k == EventKind::PrefillDone {});
+    let consistent = match rules {
+        RunnerRules::Legacy => !ready && !done,
+        RunnerRules::Strict => ready == warmed && done == warmed,
+    };
+    if !consistent {
+        return Err(format!(
+            "{rules:?} run ID, but prefill_sent={warmed} prefix_ready={ready} prefill_done={done}"
+        ));
+    }
+    Ok(rules)
+}
+
+/// Joins trace files recorded under one set of runner rules. Refuses an empty file, a run in
+/// two files or in one file given twice, a run ID neither runner writes, and legacy runs
+/// with strict ones, in any order or inside one file.
+fn merge_traces(
+    files: Vec<(&str, Vec<BenchEvent>)>,
+) -> Result<(RunnerRules, Vec<BenchEvent>), String> {
     let mut owner: BTreeMap<String, &str> = BTreeMap::new();
+    let mut first: Option<(RunnerRules, String)> = None;
     let mut all = Vec::new();
     for (file, events) in files {
+        if events.is_empty() {
+            return Err(format!("{file} has no events"));
+        }
+        let mut runs: BTreeMap<&str, Vec<&BenchEvent>> = BTreeMap::new();
         for e in &events {
-            match owner.get(&e.run_id) {
-                Some(&first) if first != file => {
-                    return Err(format!("run {} is in both {first} and {file}", e.run_id));
+            runs.entry(&e.run_id).or_default().push(e);
+        }
+        for (id, run) in runs {
+            if let Some(other) = owner.insert(id.to_owned(), file) {
+                return Err(format!("run {id} is in both {other} and {file}"));
+            }
+            let rules = run_rules(&run).map_err(|e| format!("{file}: run {id}: {e}"))?;
+            let here = format!("run {id} in {file}");
+            match &first {
+                None => first = Some((rules, here)),
+                Some((seen, there)) if *seen != rules => {
+                    let (legacy, strict) = match rules {
+                        RunnerRules::Legacy => (&here, there),
+                        RunnerRules::Strict => (there, &here),
+                    };
+                    return Err(format!(
+                        "refusing to pool legacy and strict traces: {legacy} is legacy, \
+                         {strict} is strict. Report each set on its own."
+                    ));
                 }
                 Some(_) => {}
-                None => {
-                    owner.insert(e.run_id.clone(), file);
-                }
             }
         }
         all.extend(events);
     }
-    Ok(all)
+    let (rules, _) = first.ok_or("no trace files given")?;
+    Ok((rules, all))
 }
 
 /// Reads the trace files given to `prefill report`.
-fn load_report(paths: &[String]) -> Result<Vec<BenchEvent>, String> {
+fn load_report(paths: &[String]) -> Result<(RunnerRules, Vec<BenchEvent>), String> {
     let mut files = Vec::new();
     for path in paths {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
@@ -1451,7 +1548,8 @@ pub async fn cli(args: &[String]) -> Result<(), String> {
             ("stt", run_stt(trials()?, specs, &mut events).await)
         }
         Some("report") => {
-            print_report(&load_report(&args[1..])?);
+            let (rules, events) = load_report(&args[1..])?;
+            print_report(rules, &events);
             return Ok(());
         }
         _ => return Err(USAGE.into()),
@@ -2128,14 +2226,155 @@ event: message_delta",
             bench::parse_jsonl(include_str!("../fixtures/live/cha7-vision-sonnet.jsonl")).unwrap();
         let stt = bench::parse_jsonl(include_str!("../fixtures/live/cha7-stt.jsonl")).unwrap();
         let merged = merge_traces(vec![("sonnet", sonnet.clone()), ("stt", stt.clone())]);
-        assert_eq!(merged.unwrap().len(), sonnet.len() + stt.len());
+        assert_eq!(merged.unwrap().1.len(), sonnet.len() + stt.len());
         let twice = merge_traces(vec![("a", sonnet.clone()), ("b", sonnet)]).unwrap_err();
         assert!(twice.contains("both a and b"), "{twice}");
     }
 
+    fn fixture_path(name: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/live")
+            .join(name);
+        path.to_str().unwrap().to_owned()
+    }
+
+    fn fixture(name: &str) -> Vec<BenchEvent> {
+        bench::parse_jsonl(&std::fs::read_to_string(fixture_path(name)).unwrap()).unwrap()
+    }
+
+    const LEGACY: &str = "cha7-vision-haiku-nemotron.jsonl";
+    const STRICT: &str = "recheck/cha7-vision-haiku-strict-recheck.jsonl";
+
+    #[tokio::test]
+    async fn report_command_refuses_legacy_and_strict_files_in_either_order() {
+        let (legacy, strict) = (fixture_path(LEGACY), fixture_path(STRICT));
+        for paths in [[&legacy, &strict], [&strict, &legacy]] {
+            let args = ["report".to_owned(), paths[0].clone(), paths[1].clone()];
+            let err = cli(&args).await.unwrap_err();
+            assert!(err.contains("refusing to pool"), "{err}");
+            assert!(err.contains(&legacy) && err.contains(&strict), "{err}");
+        }
+    }
+
+    #[test]
+    fn report_refuses_one_file_holding_legacy_and_strict_runs() {
+        let mut mixed = fixture(LEGACY);
+        mixed.extend(fixture(STRICT));
+        let err = merge_traces(vec![("mixed.jsonl", mixed)]).unwrap_err();
+        assert!(
+            err.contains("refusing to pool") && err.contains("mixed.jsonl"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn report_refuses_run_ids_neither_runner_writes() {
+        // A CHA-6 realtime trace sits in the same folder, so `fixtures/live/*.jsonl` finds it.
+        let realtime = "openai_gpt-realtime-2.1-frame333.jsonl";
+        for files in [
+            vec![(realtime, fixture(realtime))],
+            vec![(LEGACY, fixture(LEGACY)), (realtime, fixture(realtime))],
+            vec![(realtime, fixture(realtime)), (LEGACY, fixture(LEGACY))],
+        ] {
+            let err = merge_traces(files).unwrap_err();
+            assert!(
+                err.contains(realtime) && err.contains("not a run ID"),
+                "{err}"
+            );
+        }
+        // The report recovers each run's case from its seed, so the run ID must agree.
+        let mut wrong_seed = fixture(LEGACY);
+        wrong_seed[0].seed += 1;
+        let err = merge_traces(vec![(LEGACY, wrong_seed)]).unwrap_err();
+        assert!(err.contains("not a run ID"), "{err}");
+        // `bench::batch_id` writes lowercase hex, so an uppercase prefix is not a batch.
+        let mut upper = fixture(STRICT);
+        for e in &mut upper {
+            let (batch, id) = e.run_id.split_once('/').unwrap();
+            e.run_id = format!("{}/{id}", batch.to_uppercase());
+        }
+        let err = merge_traces(vec![(STRICT, upper)]).unwrap_err();
+        assert!(err.contains("not a run ID"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn report_refuses_an_empty_file_or_no_files() {
+        let sonnet = fixture("cha7-vision-sonnet.jsonl");
+        for files in [
+            vec![("empty.jsonl", vec![])],
+            vec![("sonnet.jsonl", sonnet), ("empty.jsonl", vec![])],
+        ] {
+            let err = merge_traces(files).unwrap_err();
+            assert!(err.contains("empty.jsonl"), "{err}");
+        }
+        assert!(cli(&["report".to_owned()]).await.is_err());
+    }
+
+    #[test]
+    fn report_refuses_the_same_file_given_twice() {
+        let sonnet = fixture("cha7-vision-sonnet.jsonl");
+        let err = merge_traces(vec![("a", sonnet.clone()), ("a", sonnet)]).unwrap_err();
+        assert!(err.contains("is in both a and a"), "{err}");
+    }
+
+    #[test]
+    fn report_refuses_readiness_events_that_contradict_the_run_id() {
+        let is_readiness = |e: &BenchEvent| {
+            matches!(
+                e.event,
+                EventKind::PrefixReady { .. } | EventKind::PrefillDone {}
+            )
+        };
+        let mut legacy = fixture(LEGACY);
+        let warmed = legacy
+            .iter()
+            .find(|e| e.event == EventKind::PrefillSent {})
+            .unwrap()
+            .clone();
+        legacy.push(BenchEvent {
+            event: EventKind::PrefixReady { ready: true },
+            ..warmed
+        });
+        let mut strict = fixture(STRICT);
+        strict.retain(|e| !is_readiness(e));
+        let mut half = fixture(STRICT);
+        half.retain(|e| e.event != EventKind::PrefillDone {});
+        for (name, events) in [(LEGACY, legacy), (STRICT, strict), (STRICT, half)] {
+            let err = merge_traces(vec![(name, events)]).unwrap_err();
+            assert!(err.contains("prefill_sent="), "{err}");
+        }
+    }
+
+    #[test]
+    fn each_runner_writes_run_ids_the_report_recognizes() {
+        for name in ["cha7-stt.jsonl", LEGACY, "cha7-vision-sonnet.jsonl"] {
+            let (rules, _) = merge_traces(vec![(name, fixture(name))]).unwrap();
+            assert_eq!(rules, RunnerRules::Legacy, "{name}");
+        }
+        let (rules, _) = merge_traces(vec![(STRICT, fixture(STRICT))]).unwrap();
+        assert_eq!(rules, RunnerRules::Strict);
+        // No strict STT trace is committed, so use the fixed runner's ID builder. A live
+        // vision trial is checked in `failed_warm_up_stops_the_trial_before_the_later_step`.
+        let task = "stt:openrouter/deepgram/nova-3@deepgram";
+        let mut stt = ev(
+            &stt_run_id(&bench::batch_id(), task, "chatter", 4),
+            0,
+            EventKind::SpeechEnd {},
+        );
+        (stt.task, stt.seed) = (task.to_owned(), 4);
+        let (rules, _) = merge_traces(vec![("stt", vec![stt])]).unwrap();
+        assert_eq!(rules, RunnerRules::Strict);
+    }
+
+    #[test]
+    fn legacy_stale_stratum_says_only_the_prefill_arm_saw_the_frame_move() {
+        assert!(stale_stratum(RunnerRules::Legacy).contains("frame moved in the prefill arm only"));
+        assert!(!stale_stratum(RunnerRules::Strict).contains("legacy"));
+    }
+
     /// Runs every `prefill report` command published in the results doc through the CLI's
     /// loader, expanding a `*` in a file name as the shell would.
-    fn published_reports() -> Vec<Vec<BenchEvent>> {
+    fn published_reports() -> Vec<(RunnerRules, Vec<BenchEvent>)> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         include_str!("../../../docs/m0/CHA-7-results.md")
             .lines()
@@ -2169,30 +2408,38 @@ event: message_delta",
     }
 
     #[test]
-    fn published_report_commands_reproduce_the_published_paired_haiku_numbers() {
+    fn published_report_commands_reproduce_the_published_paired_first_actions() {
         let reports = published_reports();
         assert_eq!(reports.len(), 2, "original trials and strict re-check");
+        assert_eq!(reports[0].0, RunnerRules::Legacy);
+        assert_eq!(reports[1].0, RunnerRules::Strict);
+        let arms = ["post_speech", "local_prep", "prefill"];
+        let first_action = |events: &[BenchEvent], arm: &str, provider: &str| {
+            let task = format!("{arm}:{provider}");
+            let paired: Vec<BenchEvent> = events
+                .iter()
+                .filter(|e| e.task == task && !frame_moves(e.seed))
+                .cloned()
+                .collect();
+            bench::summarize(&paired).first_action[1].unwrap()
+        };
         // Per command: paired first actions per arm, and validated-call medians in ms for
         // post-speech, local preparation and prefill, as published.
+        let haiku = "anthropic/claude-haiku-5-5";
         for (events, n, medians) in [
-            (&reports[0], 6, [970, 989, 990]),
-            (&reports[1], 2, [967, 896, 858]),
+            (&reports[0].1, 6, [970, 989, 990]),
+            (&reports[1].1, 2, [967, 896, 858]),
         ] {
-            for (arm, median) in ["post_speech", "local_prep", "prefill"]
-                .into_iter()
-                .zip(medians)
-            {
-                let task = format!("{arm}:anthropic/claude-haiku-5-5");
-                let paired: Vec<BenchEvent> = events
-                    .iter()
-                    .filter(|e| e.task == task && !frame_moves(e.seed))
-                    .cloned()
-                    .collect();
-                let s = bench::summarize(&paired).first_action[1].unwrap();
+            for (arm, median) in arms.into_iter().zip(medians) {
+                let s = first_action(events, arm, haiku);
                 let ms = (s.median_ns + 500_000) / 1_000_000;
-                assert_eq!((s.n, ms), (n, median), "{task}");
+                assert_eq!((s.n, ms), (n, median), "{arm}");
             }
         }
+        // Nemotron's arms rank on different sets of successful steps, as published.
+        let nemotron = "openrouter/nvidia/nemotron-3.5-super-vl@together+mille";
+        let n = arms.map(|arm| first_action(&reports[0].1, arm, nemotron).n);
+        assert_eq!(n, [6, 5, 5]);
     }
 
     /// Reads one HTTP/1.1 request, headers and body, and returns it as text.
@@ -2263,7 +2510,8 @@ event: message_delta",
             url,
         };
         let mut events = Vec::new();
-        let result = vision_trial(&live, "b", Condition::Prefill, 0, 1, &mut events).await;
+        let batch = bench::batch_id();
+        let result = vision_trial(&live, &batch, Condition::Prefill, 0, 1, &mut events).await;
         assert_eq!(
             requests.load(Ordering::SeqCst),
             2,
@@ -2285,6 +2533,11 @@ event: message_delta",
             }
         )));
         assert!(events.iter().all(|e| e.step == 0));
+        // The report reads the fixed runner's partial trace as strict.
+        assert_eq!(
+            merge_traces(vec![("trial", events)]).unwrap().0,
+            RunnerRules::Strict
+        );
     }
 
     fn stt(status: reqwest::StatusCode, reply: Value) -> Vec<BenchEvent> {

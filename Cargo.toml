@@ -8,6 +8,7 @@ members = [
     "crates/fd-executor",
     "crates/fd-models",
     "crates/fd-driver-mock",
+    "crates/fd-session",
     "crates/fd-daemon",
 ]
 

@@ -3,6 +3,7 @@ import Foundation
 import FreeDiveMacCore
 
 checkMacTargets()
+try await checkCapturePolicy()
 
 let transform = MacCoordinateTransform(primaryDisplayHeight: 982.0)
 
