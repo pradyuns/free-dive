@@ -37,6 +37,7 @@ enum SessionAction {
 // The child cannot submit an approval or write into the public event stream.
 final class Candidate {
     private let child = Process()
+    private let exited = DispatchSemaphore(value: 0)
     private let channel: FileHandle
 
     init(path: String) throws {
@@ -55,12 +56,19 @@ final class Candidate {
         child.standardInput = peer
         child.standardOutput = peer
         child.standardError = FileHandle.nullDevice
+        child.terminationHandler = { [exited] _ in exited.signal() }
         try child.run()
     }
 
     func close() {
         try? channel.close()
-        if child.isRunning { child.terminate() }
+        // EOF lets the adapter flush trace events written after its last reply.
+        // Bound every wait, including cleanup of a child that ignores SIGTERM.
+        guard exited.wait(timeout: .now() + .seconds(1)) == .timedOut, child.isRunning else { return }
+        child.terminate()
+        guard exited.wait(timeout: .now() + .milliseconds(250)) == .timedOut, child.isRunning else { return }
+        kill(child.processIdentifier, SIGKILL)
+        _ = exited.wait(timeout: .now() + .seconds(1))
     }
 
     func request(_ input: [String: Any]) throws -> SessionAction {

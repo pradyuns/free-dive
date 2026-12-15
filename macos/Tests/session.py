@@ -1,6 +1,7 @@
 """Exercise the real Swift -> CHA-4 wire, including unsafe histories that look fast."""
 import copy
 import json
+import os
 import pathlib
 import tempfile
 import subprocess
@@ -138,4 +139,40 @@ for line in sys.stdin:
     assert kind(wrong_click[-2]) == "dispatched"
     assert wrong_click[-1]["event"] == {"type": "step_failed", "reason": "content_mismatch"}
     assert wrong_click[-1]["attempt"] == 0
+
+# The final reply can reach the host before the adapter flushes its trace.
+# Left arrows exercise all six fixtures without requesting approval.
+with tempfile.TemporaryDirectory() as tmp:
+    adapter = pathlib.Path(tmp).resolve() / "shutdown"
+    for stuck in (False, True):
+        adapter.write_text("""#!/usr/bin/env python3
+import json, os, pathlib, signal, sys, time
+root = pathlib.Path(__file__).parent
+stuck = %r
+if stuck:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+(root / "pid").write_text(str(os.getpid()))
+for line in sys.stdin:
+    frame = json.loads(line)
+    print(json.dumps(dict(token=frame["token"], action="arrow", direction="left")), flush=True)
+if stuck:
+    time.sleep(30)
+time.sleep(0.1)
+(root / "complete").write_text(frame["run_id"])
+""" % stuck)
+        adapter.chmod(0o700)
+        raw = subprocess.check_output([bench, "--session", "--adapter", str(adapter)],
+                                      text=True, timeout=10)
+        events = [json.loads(line) for line in raw.splitlines()]
+        assert events[-1]["task"] == "deletion"
+        if not stuck:
+            assert (adapter.parent / "complete").read_text() == events[-1]["run_id"]
+        pid = int((adapter.parent / "pid").read_text())
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            pass
+        else:
+            raise AssertionError(f"adapter {pid} survived host exit")
+
 print(report)
