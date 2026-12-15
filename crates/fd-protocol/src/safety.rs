@@ -6,8 +6,7 @@ use serde::{Deserialize, Serialize};
 pub enum RiskTier {
     /// Positively recognized benign navigation/canvas interaction.
     Green,
-    /// Sensitive/external sink (`Send`, `Delete`, `Export`, `Cmd+Enter`, terminal shell):
-    /// halts injection and requires physical local approval in the native host.
+    /// Only the step that commits an external or destructive change needs physical approval.
     Yellow,
     /// Password vaults, secure text fields, OS auth prompts, failed target lookup on
     /// protected/unknown context, or credential exfiltration: hard-blocked fail-closed.
@@ -79,4 +78,13 @@ impl WindowScope {
     pub fn contains(&self, target: &HitTargetSnapshot) -> bool {
         self.group.owner_pid == target.owner_pid && self.window_ids.contains(&target.window_id)
     }
+}
+
+/// Evidence from the trusted host for this exact step, never a model argument.
+/// A commit revision must change if the payload, recipient, amount or selection changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionEffect {
+    Reversible,
+    Commit { summary: String, revision: u64 },
+    Unknown,
 }

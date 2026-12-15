@@ -31,6 +31,20 @@ flowchart TD
 5. **Verify and finish.** Recheck the target and details, dispatch the approved action once and look for evidence of success. Show “Sent to Sam” only after verification. If the app times out, show “Couldn’t verify. Check before retrying.” Never automatically repeat a send, deletion or charge.
 6. **Stay in control.** Escape, a spoken stop or physical takeover stops further automation and invalidates pending approval. Preserve unsent work. End Session stops mic and screen capture and clears pending requests. Restarting cannot reuse an approval.
 
+## What the user sees
+
+| State | Example on-screen text | What happens next |
+|---|---|---|
+| Listening | “Listening · Mail” | The selected app and microphone state stay visible. |
+| Acting | “Drafting a reply to Sam” | Keep working without stealing focus. Let the user interrupt. |
+| Waiting for approval | “Send to Sam Chen · 1 attachment” with preview, **Tab to approve** and **Esc to cancel** | No automatic input while the panel is active. Show enough information to distinguish two people with the same name. |
+| Private step | “Paused for sign-in · Resume when ready” | The user works privately. Never show the secret in the overlay. |
+| Stopped | “Draft kept · Nothing sent” | Return control and keep the current work. |
+| Outcome unknown | “Couldn’t verify the order · Check order history” | Never claim failure or success without evidence. Do not retry automatically. |
+| Done | “Sent to Sam Chen” | Display a brief result. Stay silent. |
+
+**Scope matters.** The assistant should stop once the requested goal is complete. A draft-only request must never become a send request. If two recipients match, clarify which one before drafting. That is a missing detail, separate from permission to send. Live interpretation of the goal, recipient and outcome is still planned.
+
 ## Where the pause belongs
 
 | Request | Proceed without prompting | Pause once at the final effect |

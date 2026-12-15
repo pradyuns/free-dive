@@ -1,7 +1,9 @@
 use crate::actions::{AbortReason, ActionStep};
 use crate::geometry::{DisplayMetrics, LogicalPoint, LogicalRect};
 use crate::overlay::{HostUiCommand, InkCommand};
-use crate::safety::{HitTargetSnapshot, MaskRect, WindowGroup, WindowProcessSnapshot, WindowScope};
+use crate::safety::{
+    ActionEffect, HitTargetSnapshot, MaskRect, WindowGroup, WindowProcessSnapshot, WindowScope,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -64,12 +66,21 @@ pub trait OsDriver: Send + Sync {
     /// 2b. Render trusted host-only orb state or native physical confirmation prompt.
     fn send_host_ui(&self, command: HostUiCommand) -> Result<(), DriverError>;
 
-    /// 3. Recheck the group, membership and target identities at dispatch. Abort on drift.
+    /// Resolve the effect from live app state, including shortcuts and default
+    /// buttons. Opening a review dialog and committing it are different steps.
+    fn action_effect(
+        &self,
+        step: &ActionStep,
+        targets: &[HitTargetSnapshot],
+    ) -> Result<ActionEffect, DriverError>;
+
+    /// 3. Recheck the group, targets and exact effect at dispatch. Abort on drift.
     fn execute_authorized_step(
         &self,
         step: &ActionStep,
         group: WindowGroup,
         targets: &[HitTargetSnapshot],
+        effect: &ActionEffect,
     ) -> Result<(), DriverError>;
 
     /// Poll immediate cancellation / window-change state from the native host.

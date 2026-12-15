@@ -6,7 +6,7 @@ use fd_protocol::actions::{
 use fd_protocol::driver::{DriverError, OsDriver};
 use fd_protocol::geometry::LogicalPoint;
 use fd_protocol::overlay::HostUiCommand;
-use fd_protocol::safety::{RiskTier, WindowGroup};
+use fd_protocol::safety::{ActionEffect, WindowGroup};
 use fd_safety::{Assessment, classify_step};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -82,7 +82,7 @@ impl<'a> BurstExecutor<'a> {
         let group = self.driver.window_scope().map_err(driver_error)?.group;
         for step in &burst.steps {
             let assessment = self.assess(step, group, intent)?;
-            if assessment.verdict.tier == RiskTier::Yellow {
+            if let ActionEffect::Commit { summary, .. } = &assessment.effect {
                 let mut bytes = [0; 16];
                 getrandom::fill(&mut bytes).map_err(|_| blocked("No approval entropy"))?;
                 let nonce = format!("{:032x}", u128::from_be_bytes(bytes));
@@ -90,7 +90,7 @@ impl<'a> BurstExecutor<'a> {
                     .send_host_ui(HostUiCommand::PresentNativeConfirmation {
                         approval_token: nonce.clone(),
                         anchor: assessment.anchor.unwrap_or(LogicalPoint::new(640.0, 120.0)),
-                        action_summary: format!("{step:?}"),
+                        action_summary: summary.clone(),
                         risk_reason: assessment.verdict.reason.clone(),
                     })
                     .map_err(driver_error)?;
@@ -141,7 +141,7 @@ impl<'a> BurstExecutor<'a> {
     ) -> Result<(), AbortReason> {
         self.check_interrupt(group)?;
         self.driver
-            .execute_authorized_step(step, group, &assessment.targets)
+            .execute_authorized_step(step, group, &assessment.targets, &assessment.effect)
             .map_err(driver_error)
     }
 
@@ -250,10 +250,122 @@ mod tests {
     }
 
     #[test]
+    fn prepare_without_prompts_then_confirm_only_the_final_click() {
+        for (prepare, commit) in [
+            ("Compose", "Send email"),
+            ("Compose", "Send message"),
+            ("Checkout", "Place order"),
+            ("Delete...", "Delete permanently"),
+        ] {
+            let driver = MockOsDriver::default();
+            let vad = AtomicBool::new(false);
+            let mut exec = BurstExecutor::new(&driver, &vad);
+            let a = LogicalPoint::new(15., 20.);
+            let b = LogicalPoint::new(30., 40.);
+            let mut final_target = driver.hit_test(b).unwrap();
+            final_target.element_id = 2;
+            final_target.label = Some(commit.into());
+            driver.hit_overrides.lock().unwrap().push((b, final_target));
+            *driver.next_hit_label.lock().unwrap() = Some(prepare.into());
+
+            let mut plan = burst(click(a));
+            plan.steps.push(ActionStep::Move { to: b });
+            plan.steps.push(click(b));
+            let report = exec.execute_burst(&plan, commit);
+            assert_eq!(report.completed_steps, 2);
+            assert_eq!(report.aborted, Some(AbortReason::ConfirmationRequired));
+            assert_eq!(driver.host_ui_commands.lock().unwrap().len(), 1);
+            assert_eq!(*driver.injected_steps.lock().unwrap(), plan.steps[..2]);
+            exec.resolve_confirmation(&nonce(&driver), true).unwrap();
+            assert_eq!(*driver.injected_steps.lock().unwrap(), plan.steps);
+        }
+    }
+
+    #[test]
+    fn changed_payment_revision_blocks_approval_even_when_the_button_stays_put() {
+        let driver = MockOsDriver::default();
+        let vad = AtomicBool::new(false);
+        let mut exec = BurstExecutor::new(&driver, &vad);
+        let order = |revision| ActionEffect::Commit {
+            summary: "Pay Trail Goods USD 54.20".into(),
+            revision,
+        };
+        *driver.effect_override.lock().unwrap() = Some(order(1));
+        let plan = burst(click(LogicalPoint::new(3., 4.)));
+        assert_eq!(
+            exec.execute_burst(&plan, "pay").aborted,
+            Some(AbortReason::ConfirmationRequired)
+        );
+        let token = nonce(&driver);
+        *driver.effect_override.lock().unwrap() = Some(order(2));
+        assert!(exec.resolve_confirmation(&token, true).is_err());
+        assert!(exec.resolve_confirmation(&token, true).is_err());
+        assert!(driver.injected_steps.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn enter_depends_on_the_active_command_and_unknown_effects_never_prompt() {
+        let driver = MockOsDriver::default();
+        let vad = AtomicBool::new(false);
+        let mut exec = BurstExecutor::new(&driver, &vad);
+        let point = LogicalPoint::new(0., 0.);
+        let mut field = driver.focused_target().unwrap();
+        field.role = Some("AXSearchField".into());
+        driver.hit_overrides.lock().unwrap().push((point, field));
+        let enter = burst(ActionStep::Shortcut {
+            modifiers: vec![],
+            key: ShortcutKey::Enter,
+        });
+        assert_eq!(
+            exec.execute_burst(&enter, "send a message").completed_steps,
+            1
+        );
+        driver.hit_overrides.lock().unwrap()[0].1.role = Some("AXTextArea".into());
+        assert!(matches!(
+            exec.execute_burst(&enter, "").aborted,
+            Some(AbortReason::SafetyBlocked { .. })
+        ));
+        driver.hit_overrides.lock().unwrap()[0].1.label = Some("Chat".into());
+        let draft = SpeculativeActionBurst {
+            burst_id: "draft".into(),
+            steps: vec![
+                ActionStep::TypeText { text: "Hi".into() },
+                ActionStep::Shortcut {
+                    modifiers: vec![KeyModifier::Cmd],
+                    key: ShortcutKey::B,
+                },
+                ActionStep::Shortcut {
+                    modifiers: vec![],
+                    key: ShortcutKey::Backspace,
+                },
+            ],
+        };
+        assert_eq!(
+            exec.execute_burst(&draft, "draft a message")
+                .completed_steps,
+            3
+        );
+        assert!(driver.host_ui_commands.lock().unwrap().is_empty());
+        assert_eq!(
+            exec.execute_burst(&enter, "send").aborted,
+            Some(AbortReason::ConfirmationRequired)
+        );
+        let tab = burst(ActionStep::Shortcut {
+            modifiers: vec![],
+            key: ShortcutKey::Tab,
+        });
+        assert_eq!(exec.execute_burst(&tab, "").completed_steps, 0);
+        assert_eq!(driver.host_ui_commands.lock().unwrap().len(), 1);
+        exec.resolve_confirmation(&nonce(&driver), false).unwrap();
+        assert_eq!(driver.injected_steps.lock().unwrap().len(), 4);
+    }
+
+    #[test]
     fn pending_blocks_even_green_bursts_and_approval_consumes_only_the_saved_step() {
         let driver = MockOsDriver::default();
         let vad = AtomicBool::new(false);
         let mut exec = BurstExecutor::new(&driver, &vad);
+        *driver.next_hit_label.lock().unwrap() = Some("Send".into());
         let step = ActionStep::Shortcut {
             modifiers: vec![],
             key: ShortcutKey::Space,
@@ -309,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn control_text_is_blocked_and_only_unmodified_arrows_are_allowlisted() {
+    fn control_text_is_blocked_and_navigation_runs_without_a_prompt() {
         let driver = MockOsDriver::default();
         let vad = AtomicBool::new(false);
         let mut exec = BurstExecutor::new(&driver, &vad);
@@ -324,12 +436,12 @@ mod tests {
         assert!(driver.injected_steps.lock().unwrap().is_empty());
         for (key, modifiers) in [
             (ShortcutKey::Tab, vec![]),
-            (ShortcutKey::KeypadEnter, vec![]),
+            (ShortcutKey::F, vec![KeyModifier::Cmd]),
             (ShortcutKey::ArrowRight, vec![KeyModifier::Cmd]),
         ] {
             let report = exec.execute_burst(&burst(ActionStep::Shortcut { modifiers, key }), "");
-            assert_eq!(report.aborted, Some(AbortReason::ConfirmationRequired));
-            exec.resolve_confirmation(&nonce(&driver), false).unwrap();
+            assert_eq!(report.completed_steps, 1);
+            assert!(driver.host_ui_commands.lock().unwrap().is_empty());
         }
         let arrow = ActionStep::Shortcut {
             modifiers: vec![],
@@ -369,6 +481,7 @@ mod tests {
         let mut exec = BurstExecutor::new(&driver, &vad);
         let from = LogicalPoint::new(2., 3.);
         let to = LogicalPoint::new(8., 9.);
+        *driver.next_hit_label.lock().unwrap() = Some("Compose".into());
         let mut menu = driver.hit_test(to).unwrap();
         menu.window_id = 102;
         menu.label = Some("Zoom".into());
@@ -383,11 +496,8 @@ mod tests {
             to,
             interpolation_steps: 12,
         });
-        assert_eq!(
-            exec.execute_burst(&drag, "").aborted,
-            Some(AbortReason::ConfirmationRequired)
-        );
-        exec.resolve_confirmation(&nonce(&driver), false).unwrap();
+        assert_eq!(exec.execute_burst(&drag, "").completed_steps, 1);
+        assert!(driver.host_ui_commands.lock().unwrap().is_empty());
         driver.hit_overrides.lock().unwrap()[0]
             .1
             .is_secure_text_field = true;
@@ -400,6 +510,6 @@ mod tests {
             .is_secure_text_field = false;
         driver.hit_overrides.lock().unwrap()[0].1.owner_pid += 1;
         assert_eq!(exec.execute_burst(&burst(click(to)), "").completed_steps, 0);
-        assert_eq!(driver.injected_steps.lock().unwrap().len(), 2);
+        assert_eq!(driver.injected_steps.lock().unwrap().len(), 3);
     }
 }

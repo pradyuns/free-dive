@@ -2,12 +2,13 @@
 //! and synthetic vs. physical input takeover tracking.
 
 use fd_protocol::actions::{
-    ActionStep, MAX_DRAG_WAYPOINTS, MAX_TYPED_TEXT_CHARS, MAX_WAIT_DURATION_MS, ShortcutKey,
+    ActionStep, MAX_DRAG_WAYPOINTS, MAX_TYPED_TEXT_CHARS, MAX_WAIT_DURATION_MS,
 };
 use fd_protocol::driver::{DriverError, OsDriver};
 use fd_protocol::geometry::LogicalPoint;
 use fd_protocol::safety::{
-    HitTargetSnapshot, MaskRect, RiskTier, SafetyVerdict, WindowProcessSnapshot, WindowScope,
+    ActionEffect, HitTargetSnapshot, MaskRect, RiskTier, SafetyVerdict, WindowProcessSnapshot,
+    WindowScope,
 };
 use std::collections::VecDeque;
 
@@ -208,43 +209,12 @@ pub fn compute_opaque_redaction_masks(windows: &[WindowProcessSnapshot]) -> Vec<
     masks
 }
 
-/// Classifies a resolved UI target against user intent.
-pub fn classify_hit_target(target: &HitTargetSnapshot, user_intent: &str) -> SafetyVerdict {
+/// Screen protected content first. A label alone cannot establish a commitment.
+fn screen_target(target: &HitTargetSnapshot, user_intent: &str) -> SafetyVerdict {
     const CREDENTIAL_VERBS: &[&str] = &["reveal", "show", "copy", "display", "unhide", "view"];
     const CREDENTIAL_NOUNS: &[&str] = &[
         "password", "passcode", "secret", "key", "token", "seed", "cvv",
     ];
-    const FINANCIAL_WORDS: &[&str] = &[
-        "pay", "payment", "purchase", "buy", "transfer", "wire", "withdraw", "checkout", "order",
-        "donate",
-    ];
-    const YELLOW_SINKS: &[&str] = &[
-        "send",
-        "submit",
-        "delete",
-        "remove",
-        "erase",
-        "trash",
-        "wipe",
-        "uninstall",
-        "format",
-        "shutdown",
-        "restart",
-        "reboot",
-        "logout",
-        "signout",
-        "publish",
-        "share",
-        "merge",
-        "approve",
-        "push",
-        "deploy",
-        "post",
-        "export",
-        "execute",
-        "sudo",
-    ];
-
     if target.is_secure_text_field
         || target
             .role
@@ -301,51 +271,14 @@ pub fn classify_hit_target(target: &HitTargetSnapshot, user_intent: &str) -> Saf
         };
     }
 
-    if target.is_terminal_host {
-        return SafetyVerdict {
-            tier: RiskTier::Yellow,
-            reason: "Terminal/shell host interaction requires physical confirmation".to_string(),
-        };
-    }
-
-    if let Some(fin) = FINANCIAL_WORDS.iter().find(|w| tokens.contains(w)) {
-        return SafetyVerdict {
-            tier: RiskTier::Yellow,
-            reason: format!("Financial action (`{fin}`) requires physical confirmation"),
-        };
-    }
-
-    if let Some(sink) = YELLOW_SINKS.iter().find(|w| tokens.contains(w)) {
-        return SafetyVerdict {
-            tier: RiskTier::Yellow,
-            reason: format!(
-                "External/destructive action (`{sink}`) requires physical confirmation"
-            ),
-        };
-    }
-
-    // Intent alone cannot identify the commit step. Keep the fallback for
-    // ambiguous controls, without prompting on every editable field.
-    if !matches!(target.role.as_deref(), Some("AXTextField" | "AXTextArea"))
-        && (tokens.is_empty() || tokens == ["ok"] || !label.is_ascii())
-        && FINANCIAL_WORDS
-            .iter()
-            .chain(YELLOW_SINKS)
-            .any(|w| intent_tokens.contains(w))
-    {
-        return yellow("Ambiguous control during a sensitive task");
-    }
-
-    SafetyVerdict {
-        tier: RiskTier::Green,
-        reason: "Standard UI interaction".to_string(),
-    }
+    green("Target passed protected-content checks")
 }
 
 /// Keep the exact evidence used by the classifier for dispatch and approval.
 #[derive(Debug, PartialEq)]
 pub struct Assessment {
     pub verdict: SafetyVerdict,
+    pub effect: ActionEffect,
     pub anchor: Option<LogicalPoint>,
     pub targets: Vec<HitTargetSnapshot>,
 }
@@ -369,24 +302,25 @@ pub fn classify_step(
                 "Unidentified target or outside active window group",
             ));
         }
-        let verdict = classify_hit_target(&target, user_intent);
+        let verdict = screen_target(&target, user_intent);
         if verdict.tier == RiskTier::Red {
             return Err(verdict);
         }
         targets.push(target);
-        Ok(verdict)
+        Ok(())
     };
 
-    let (verdict, anchor) = match step {
+    let anchor = match step {
         ActionStep::Move { to } => {
             resolve(Some(*to))?;
-            (green("Validated pointer move"), Some(*to))
+            Some(*to)
         }
         ActionStep::Click { at, count, .. } => {
             if !(1..=3).contains(count) {
                 return Err(blocked("Invalid click count"));
             }
-            (resolve(Some(*at))?, Some(*at))
+            resolve(Some(*at))?;
+            Some(*at)
         }
         ActionStep::Scroll {
             at,
@@ -401,7 +335,7 @@ pub fn classify_step(
                 return Err(blocked("Invalid scroll parameters"));
             }
             resolve(Some(*at))?;
-            (green("Validated scroll"), Some(*at))
+            Some(*at)
         }
         ActionStep::Drag {
             from,
@@ -411,12 +345,9 @@ pub fn classify_step(
             if !(1..=MAX_DRAG_WAYPOINTS).contains(interpolation_steps) {
                 return Err(blocked("Invalid drag waypoint count"));
             }
-            // Resolve both endpoints first. A cross-window prompt must never override Red.
-            let mut verdict = resolve(Some(*from))?.max_severity(resolve(Some(*to))?);
-            if targets[0].window_id != targets[1].window_id {
-                verdict = verdict.max_severity(yellow("Cross-window drag"));
-            }
-            (verdict, Some(*to))
+            resolve(Some(*from))?;
+            resolve(Some(*to))?;
+            Some(*to)
         }
         ActionStep::TypeText { text } => {
             if text.is_empty() || text.chars().count() > MAX_TYPED_TEXT_CHARS {
@@ -430,39 +361,44 @@ pub fn classify_step(
                     "Control characters require explicit Shortcut steps",
                 ));
             }
-            let verdict = resolve(None)?;
+            resolve(None)?;
             if !matches!(
                 targets[0].role.as_deref(),
                 Some("AXTextField" | "AXTextArea" | "AXSearchField")
             ) {
                 return Err(blocked("Typing requires a recognized text input"));
             }
-            (verdict, None)
+            None
         }
-        ActionStep::Shortcut { modifiers, key } => {
-            let mut verdict = resolve(None)?;
-            if !modifiers.is_empty()
-                || !matches!(
-                    key,
-                    ShortcutKey::ArrowUp
-                        | ShortcutKey::ArrowDown
-                        | ShortcutKey::ArrowLeft
-                        | ShortcutKey::ArrowRight
-                )
-            {
-                verdict = verdict.max_severity(yellow("Shortcut requires physical confirmation"));
-            }
-            (verdict, None)
+        ActionStep::Shortcut { .. } => {
+            resolve(None)?;
+            None
         }
         ActionStep::Wait { duration_ms } => {
             if *duration_ms > MAX_WAIT_DURATION_MS {
                 return Err(blocked("Wait exceeds MAX_WAIT_DURATION_MS"));
             }
-            (green("Bounded wait"), None)
+            None
         }
+    };
+    let effect = driver
+        .action_effect(step, &targets)
+        .map_err(driver_err_to_blocked)?;
+    let verdict = match &effect {
+        ActionEffect::Reversible => green("Reversible step"),
+        ActionEffect::Commit { summary, revision }
+            if !summary.trim().is_empty() && *revision != 0 =>
+        {
+            if matches!(step, ActionStep::Click { count, .. } if *count != 1) {
+                return Err(blocked("A single approval covers one click only"));
+            }
+            yellow("Final action requires physical approval")
+        }
+        _ => return Err(blocked("Cannot establish the effect of this step")),
     };
     Ok(Assessment {
         verdict,
+        effect,
         anchor,
         targets,
     })
@@ -526,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn gmail_send_and_secure_fields_classify_properly() {
+    fn protected_content_is_blocked_before_effect_resolution() {
         let send_btn = HitTargetSnapshot {
             element_id: 1,
             window_id: 7,
@@ -538,42 +474,28 @@ mod tests {
             is_secure_text_field: false,
             is_terminal_host: false,
         };
-        assert_eq!(
-            classify_hit_target(&send_btn, "finish email").tier,
-            RiskTier::Yellow
-        );
-
         let field = HitTargetSnapshot {
             label: Some("Body".into()),
             role: Some("AXTextArea".into()),
             ..send_btn.clone()
         };
         assert_eq!(
-            classify_hit_target(&field, "send the email").tier,
+            screen_target(&field, "send the email").tier,
             RiskTier::Green
         );
         assert_eq!(
-            classify_hit_target(&field, "copy the key points").tier,
+            screen_target(&field, "copy the key points").tier,
             RiskTier::Green
         );
         assert_eq!(
-            classify_hit_target(&field, "copy the API key").tier,
+            screen_target(&field, "copy the API key").tier,
             RiskTier::Red
         );
-        let ambiguous = HitTargetSnapshot {
-            label: Some("OK".into()),
-            ..send_btn.clone()
-        };
-        assert_eq!(
-            classify_hit_target(&ambiguous, "delete the file").tier,
-            RiskTier::Yellow
-        );
-
         let key = HitTargetSnapshot {
             label: Some("API key".into()),
             ..field
         };
-        assert_eq!(classify_hit_target(&key, "copy").tier, RiskTier::Red);
+        assert_eq!(screen_target(&key, "copy").tier, RiskTier::Red);
 
         let password_input = HitTargetSnapshot {
             is_secure_text_field: true,
@@ -581,7 +503,7 @@ mod tests {
             ..send_btn
         };
         assert_eq!(
-            classify_hit_target(&password_input, "type text").tier,
+            screen_target(&password_input, "type text").tier,
             RiskTier::Red
         );
     }

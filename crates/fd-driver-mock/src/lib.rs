@@ -1,16 +1,17 @@
 //! Deterministic headless `OsDriver` for CI and fail-closed safety/protocol unit tests
 //! without requiring macOS Screen Recording or Accessibility TCC grants.
 
-use fd_protocol::actions::{AbortReason, ActionStep};
+use fd_protocol::actions::{AbortReason, ActionStep, KeyModifier, ShortcutKey};
 use fd_protocol::driver::{AppMenuShortcut, CaptureFramePacket, DriverError, OsDriver};
 use fd_protocol::geometry::{DisplayMetrics, LogicalPoint, LogicalRect};
 use fd_protocol::overlay::{HostUiCommand, InkCommand};
 use fd_protocol::safety::{
-    HitTargetSnapshot, MaskRect, WindowGroup, WindowProcessSnapshot, WindowScope,
+    ActionEffect, HitTargetSnapshot, MaskRect, WindowGroup, WindowProcessSnapshot, WindowScope,
 };
 use std::sync::Mutex;
 
 pub struct MockOsDriver {
+    pub effect_override: Mutex<Option<ActionEffect>>,
     pub attached_windows: Mutex<Vec<u64>>,
     pub hit_overrides: Mutex<Vec<(LogicalPoint, HitTargetSnapshot)>>,
     pub active_window_id: Mutex<u64>,
@@ -26,6 +27,7 @@ pub struct MockOsDriver {
 impl Default for MockOsDriver {
     fn default() -> Self {
         Self {
+            effect_override: Mutex::new(None),
             attached_windows: Mutex::new(Vec::new()),
             hit_overrides: Mutex::new(Vec::new()),
             active_window_id: Mutex::new(101),
@@ -74,11 +76,86 @@ impl OsDriver for MockOsDriver {
         Ok(())
     }
 
+    // Simulated app semantics for the smoke runner and policy tests only.
+    // A native host must inspect the actual command binding and document state.
+    fn action_effect(
+        &self,
+        step: &ActionStep,
+        targets: &[HitTargetSnapshot],
+    ) -> Result<ActionEffect, DriverError> {
+        use ActionEffect::{Reversible, Unknown};
+        use ShortcutKey::*;
+        if let Some(effect) = self.effect_override.lock().unwrap().clone() {
+            return Ok(effect);
+        }
+        if matches!(
+            step,
+            ActionStep::Wait { .. } | ActionStep::Move { .. } | ActionStep::Scroll { .. }
+        ) {
+            return Ok(Reversible);
+        }
+        if targets.iter().any(|t| t.is_terminal_host) {
+            return Ok(Unknown);
+        }
+        let target = targets
+            .last()
+            .ok_or_else(|| DriverError::TargetUnavailable("No target".into()))?;
+        let editing = matches!(
+            target.role.as_deref(),
+            Some("AXTextField" | "AXTextArea" | "AXSearchField")
+        );
+        let commit = |summary: &str| ActionEffect::Commit {
+            summary: summary.into(),
+            revision: 1,
+        };
+        let activate = || match target
+            .label
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            _ if editing => Reversible,
+            "send" | "send email" | "send message" | "send (cmd+enter)" => {
+                commit("Send this message")
+            }
+            "pay" | "pay now" | "place order" | "buy now" => commit("Confirm payment"),
+            "delete" | "delete permanently" | "move to trash" => commit("Delete the selection"),
+            "publish" | "post" => commit("Publish this content"),
+            "compose" | "checkout" | "review order" | "payment method" | "delete..." | "zoom"
+            | "cancel" | "search" => Reversible,
+            _ => Unknown,
+        };
+        Ok(match step {
+            ActionStep::Click { .. } | ActionStep::Drag { .. } => activate(),
+            ActionStep::TypeText { .. } if editing => Reversible,
+            ActionStep::Shortcut { modifiers, key } => match (modifiers.as_slice(), key) {
+                ([], Tab | Escape | ArrowLeft | ArrowRight | ArrowUp | ArrowDown)
+                | ([KeyModifier::Shift], Tab)
+                | ([KeyModifier::Cmd], ArrowLeft | ArrowRight | ArrowUp | ArrowDown | F | Z) => {
+                    Reversible
+                }
+                ([], Delete | ForwardDelete | Backspace) if editing => Reversible,
+                ([KeyModifier::Cmd], A | B | I | U | C | V | X) if editing => Reversible,
+                ([KeyModifier::Cmd], Enter | KeypadEnter) => commit("Send this message"),
+                ([], Enter | KeypadEnter) if editing => match target.role.as_deref() {
+                    Some("AXSearchField") => Reversible,
+                    _ if target.label.as_deref() == Some("Chat") => commit("Send this message"),
+                    _ => Unknown,
+                },
+                ([], Enter | KeypadEnter | Space) => activate(),
+                _ => Unknown,
+            },
+            _ => Unknown,
+        })
+    }
+
     fn execute_authorized_step(
         &self,
         step: &ActionStep,
         group: WindowGroup,
         targets: &[HitTargetSnapshot],
+        effect: &ActionEffect,
     ) -> Result<(), DriverError> {
         let scope = self.window_scope()?;
         if scope.group != group || targets.iter().any(|t| !scope.contains(t)) {
@@ -96,7 +173,7 @@ impl OsDriver for MockOsDriver {
                 targets == [self.hit_test(*from)?, self.hit_test(*to)?]
             }
         };
-        if !same_targets {
+        if !same_targets || &self.action_effect(step, targets)? != effect {
             return Err(DriverError::TargetUnavailable(
                 "Target changed before dispatch".into(),
             ));

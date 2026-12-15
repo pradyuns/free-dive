@@ -29,6 +29,8 @@ sequenceDiagram
     E->>S: Classify the click
     S->>M: Resolve the control under the pointer
     M-->>S: Send button in scope
+    S->>M: Resolve the effect of this click
+    M-->>S: Commit message, revision 1
     S-->>E: Yellow, confirmation required
     E->>M: Request a prompt with a host-only nonce
     E-->>D: ConfirmationRequired
@@ -41,7 +43,7 @@ sequenceDiagram
 | Available in the scaffold | Planned host and provider work |
 |---|---|
 | Rust and Swift coordinate transforms, Rust half-open display bounds | Live ScreenCaptureKit stream, Retina crops, policy checks and pixel masking |
-| Rust classification and one-use approval tested with a mock driver | Resolve live AX targets and window relationships. Pause the native input queue during confirmation, offset the AppKit panel and reject synthetic events |
+| Rust effect checks and one-use approval with a mock driver, plus an in-memory Swift Tab filter | Resolve live AX targets, effects and window relationships. Verify physical input origin. Pause the native input queue during confirmation, offset the AppKit panel and reject synthetic events |
 | Swift panel factory and JS display-origin translation | Create one click-through ink panel per display and call `freeDiveSetDisplayOrigin` when screens change |
 | Synthetic event ledger, 250 ms takeover reset and mock step dispatch | Host-owned cancellable waypoint queue, tagged input, event tap verification and drag cleanup |
 | Model schemas and ink decoders, four-frame speech gate, dwell resolver and bounded memory | Model transports, mic capture, FFT features, transcription and session resumption |
