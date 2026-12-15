@@ -37,6 +37,8 @@ free-dive/
 
 ## Quickstart (macOS)
 
+See [local Mac bundle and signing setup](macos/SIGNING.md) to package the Swift host.
+
 ```bash
 # 1. Run portable Rust unit tests and headless mock smoke check
 cargo test --workspace
