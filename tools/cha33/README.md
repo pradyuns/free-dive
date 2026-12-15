@@ -67,6 +67,24 @@ Leading zeros do not distinguish IDs. An unreadable, empty, malformed or
 duplicate plan, missing or extra trial, or changed scenario or probe class
 causes a nonzero exit with no metrics. A match gives `"plan_status": "verified"`.
 
+Record the plan digest before collecting outcomes. The scorer hashes the
+plan sorted by numeric speaker and trial, with unpadded decimal IDs, one
+ASCII space between fields and one LF after each row. For a plan already in
+this canonical format, use `shasum -a 256 synthetic-plan.txt` from this
+directory. Compare that earlier digest with `plan_sha256`. The digest
+identifies the plan but cannot prove when it was created.
+
+If either measurement was lost, replace the **whole pair** with its plan
+row followed by `lost`, for example `1 2 correction finished lost`.
+This requires `--plan`. Lost trials must still match the plan exactly.
+Check `lost_pairs` and `lost_trials` before interpreting any results.
+Verified membership can include losses, even a completely lost batch.
+Only measured pairs contribute to metrics, groups and speaker counts.
+A missing row without an explicit loss still fails. Record the observation
+horizon separately and keep it identical for both arms. The format does
+not record that horizon, so no-stop counts across differing windows
+cannot be compared.
+
 For exploration, omit `--plan PATH` and supply pairs on stdin as usual.
 The report says `"plan_status": "unverified"` because omissions can go
 undetected. Even a verified match cannot establish that the plan itself

@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -95,7 +96,41 @@ class PlanTests(unittest.TestCase):
         exploratory = json.loads(self.invoke(self.pairs).stdout)
         self.assertEqual(verified.pop("plan_status"), "verified")
         self.assertEqual(exploratory.pop("plan_status"), "unverified")
+        self.assertEqual(verified.pop("plan_sha256"),
+                         hashlib.sha256(self.plan.read_bytes()).hexdigest())
+        self.assertIsNone(exploratory.pop("plan_sha256"))
         self.assertEqual(verified, exploratory)
+
+    def test_lost_pair_is_accounted_for_without_inventing_a_stop(self):
+        plan = read_plan([b"02 01 code paused", b"1 1 seven_nine paused"])
+        report = score([PAIR, b"2 1 code paused lost"], plan)
+        canonical = b"1 1 seven_nine paused\n2 1 code paused\n"
+        self.assertEqual(report["plan_sha256"], hashlib.sha256(canonical).hexdigest())
+        self.assertEqual(report["lost_pairs"], 1)
+        self.assertEqual(report["lost_trials"], [
+            dict(speaker=2, trial=1, scenario="code", kind="paused")])
+        self.assertEqual(report["overall"]["pairs"], 1)
+        self.assertEqual(report["overall"]["candidate"]["no_stop"], 0)
+        self.assertEqual(report["speakers"], 1)
+        for bad in (b"2 1 code finished lost", b"2 1 code paused lost extra",
+                    b"2 1 code paused PRIVATE", b"1 1 seven_nine paused lost"):
+            with self.assertRaises(ValueError):
+                score([PAIR, bad], plan)
+        with self.assertRaises(ValueError):
+            score([PAIR, b"2 1 code paused lost"])
+
+    def test_all_lost_is_explicit(self):
+        report = score([b"1 1 code finished lost"], {(1, 1): ("code", "finished")})
+        self.assertEqual(report["lost_pairs"], 1)
+        self.assertEqual(report["overall"]["pairs"], 0)
+        self.assertIsNone(report["overall"]["candidate"]["post_speech"]["median_ms"])
+
+    def test_non_digit_pause_and_zero_end(self):
+        with self.assertRaises(ValueError):
+            score([b"1 1 code - - 0 hold end 800 end 900"])
+        probes = score([PAIR.replace(b"seven_nine", b"email")])["overall"]["probe_200ms"]
+        self.assertEqual(probes["paused"]["hold"], 1)
+        self.assertEqual(probes["finished"]["n"], 0)
 
     def test_missing_extra_duplicate_and_substitution(self):
         a, b, c, d = self.pairs

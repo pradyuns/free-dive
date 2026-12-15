@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import statistics
 import sys
@@ -149,13 +150,30 @@ def read_plan(lines):
     return plan
 
 
+def plan_digest(plan):
+    digest = hashlib.sha256()
+    for (speaker, trial), (scenario, kind) in sorted(plan.items()):
+        digest.update(f"{speaker} {trial} {scenario} {kind}\n".encode("ascii"))
+    return digest.hexdigest()
+
+
 def score(lines, plan=None):
+    lost = []
     seen = {}
     groups = defaultdict(list)
     speakers = defaultdict(list)
     rows = []
     for index, line in enumerate(lines, 1):
         try:
+            fields = line.split()
+            if plan is not None and len(fields) == 5 and fields[-1] == b"lost":
+                entry = read_plan([b" ".join(fields[:4])])
+                (key, (scenario, kind)), = entry.items()
+                if key in seen:
+                    raise ValueError
+                seen.update(entry)
+                lost.append(dict(speaker=key[0], trial=key[1], scenario=scenario, kind=kind))
+                continue
             row = parse(line.decode("ascii"))
         except ValueError:
             raise ValueError(f"invalid pair on line {index}") from None
@@ -166,12 +184,15 @@ def score(lines, plan=None):
         rows.append(row)
         speakers[row.speaker].append(row)
         groups[row.speaker, row.scenario].append(row)
-    if not rows:
+    if not seen:
         raise ValueError("no pairs")
     if plan is not None and seen != plan:
         raise ValueError("pairs do not match plan")
     return {
         "plan_status": "verified" if plan is not None else "unverified",
+        "plan_sha256": plan_digest(plan) if plan is not None else None,
+        "lost_pairs": len(lost),
+        "lost_trials": lost,
         "overall": summarize(rows),
         "speakers": len(speakers),
         "seven_nine": {s: digit_pause(speakers[s]) for s in sorted(speakers)},
