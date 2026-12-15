@@ -1,0 +1,14 @@
+[package]
+name = "fd-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fd-executor.workspace = true
+fd-models.workspace = true
+fd-protocol.workspace = true
+
+[dev-dependencies]
+fd-driver-mock.workspace = true
+serde_json.workspace = true
