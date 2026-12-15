@@ -104,6 +104,7 @@ dependencies = [
 name = "fd-safety"
 version = "0.1.0"
 dependencies = [
+ "fd-driver-mock",
  "fd-protocol",
 ]
 
