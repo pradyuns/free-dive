@@ -44,12 +44,12 @@ final class OverlayDemo: NSObject, NSWindowDelegate {
         options.addItems(withTitles: ["Email", "Message", "Payment", "Deletion"])
         options.target = self
         options.action = #selector(selectEffect)
-        options.frame = NSRect(x: 22, y: 217, width: 155, height: 32)
+        options.frame = NSRect(x: 22, y: 171, width: 155, height: 32)
         target.target = self
         target.action = #selector(requestReview)
         target.bezelStyle = .rounded
-        target.frame = NSRect(x: 433, y: 214, width: 165, height: 36)
-        caption.frame = NSRect(x: 26, y: 173, width: 575, height: 23)
+        target.frame = NSRect(x: 433, y: 168, width: 165, height: 36)
+        caption.frame = NSRect(x: 26, y: 222, width: 575, height: 23)
         let content = window.contentView!
         for view in [title, note, options, target, caption] { content.addSubview(view) }
         let choices: [(String, SessionStatus)] = [
@@ -84,7 +84,12 @@ final class OverlayDemo: NSObject, NSWindowDelegate {
         status = next
         target.isEnabled = [.listening, .acting].contains(next)
         caption.stringValue = switch next {
-        case .listening, .approval: effect.summary.detail
+        case .listening, .approval:
+            switch effect {
+            case .email: "Field notes   ·   Hi Chandhan, here are the notes from today’s walk."
+            case .message: "Meet at the trailhead?"
+            case .payment, .deletion: effect.summary.detail
+            }
         case .acting: "Sample attachment · Field notes.pdf"
         case .complete: "Simulated result only · " + effect.summary.action
         case .clarify: "Which Chandhan?  ·  Chandhan K. (Free Dive)  /  Chandhan R. (Studio)"
@@ -103,7 +108,7 @@ final class OverlayDemo: NSObject, NSWindowDelegate {
             strip.orderOut(nil)
             return
         }
-        let content = NSHostingView(rootView: SessionStrip(status: next, scope: "Demo · $0.00") { [weak self] in
+        let content = NSHostingView(rootView: SessionStrip(status: next, scope: "Demo") { [weak self] in
             self?.show(.stopped)
         })
         strip.contentView = content

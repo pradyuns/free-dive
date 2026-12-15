@@ -6,7 +6,7 @@ CHA-18 uses a local fixture until the signed host can supply trusted context and
 swift run --package-path macos FreeDiveMacHost --overlay-demo
 ```
 
-The demo shows a sample window and temporary desktop overlays. It uses no microphone, screen recording, Accessibility access, providers or real actions. Close the sample window to quit. The displayed cost and contact information are fixtures.
+The demo shows a sample window and temporary desktop overlays. It uses no microphone, screen recording, Accessibility access, providers or real actions. Close the sample window to quit. The payment total and contact information are fixtures. No session cost is shown without usage evidence.
 
 ## Try the session
 

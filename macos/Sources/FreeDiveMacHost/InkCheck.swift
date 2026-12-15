@@ -45,7 +45,7 @@ func checkInk(_ directory: URL) {
 @MainActor
 func checkNativeControls() {
     for status in SessionStatus.allCases {
-        let view = NSHostingView(rootView: SessionStrip(status: status, scope: "Demo · $0.00", stop: {}))
+        let view = NSHostingView(rootView: SessionStrip(status: status, scope: "Demo", stop: {}))
         let size = view.fittingSize
         precondition(size.width >= 100 && size.width < 600 && size.height >= 44 && size.height < 120)
     }
@@ -55,7 +55,8 @@ func checkNativeControls() {
         let panel = ReviewPanel(effect: effect, target: target, visible: screen, tag: 1, currentRevision: { 1 })!
         precondition(!panel.isVisible && panel.canBecomeKey && !panel.canBecomeMain)
         precondition(screen.contains(panel.frame) && !target.intersects(panel.frame))
-        let views = panel.contentView!.subviews
+        let views = (panel.contentView as! NSBox).contentView!.subviews
+        precondition(views.count == 4)
         for field in views.compactMap({ $0 as? NSTextField }) {
             precondition(field.intrinsicContentSize.width <= field.bounds.width, "Truncated approval details")
         }

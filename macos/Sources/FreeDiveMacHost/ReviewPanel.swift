@@ -7,11 +7,36 @@ enum ReviewEffect: CaseIterable {
 
     var summary: (title: String, detail: String, action: String) {
         switch self {
-        case .email: ("Send to Chandhan K.?", "chandhan@freedive.example · Field notes", "Send")
-        case .message: ("Message Chandhan K.?", "Free Dive · “Meet at the trailhead?”", "Send")
-        case .payment: ("Pay Trail Goods $54.20?", "1 daypack · Visa ending 4242 · Includes tax", "Pay")
-        case .deletion: ("Delete Field notes.pdf?", "Documents · 1 file · Permanent", "Delete")
+        case .email: ("Send to Chandhan K.?", "chandhan@freedive.example", "Send")
+        case .message: ("Send to Chandhan K.?", "Free Dive workspace · Direct message", "Send")
+        case .payment: ("Pay Trail Goods $54.20?", "Example order · Visa ending 4242", "Pay")
+        case .deletion: ("Delete Field notes.pdf?", "Documents · Can’t be undone", "Delete")
         }
+    }
+}
+
+/// A single hit target. The keycap is a shortcut hint, not a second button.
+private final class CommitButton: NSButton {
+    var destructive = false
+
+    override func draw(_ dirtyRect: NSRect) {
+        let color = destructive ? NSColor(srgbRed: 0.76, green: 0.14, blue: 0.18, alpha: 1)
+                                : NSColor(srgbRed: 0.03, green: 0.35, blue: 0.82, alpha: 1)
+        color.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 9, yRadius: 9).fill()
+        let label = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.white
+        ])
+        let hint = NSAttributedString(string: "Tab ⇥", attributes: [
+            .font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: color
+        ])
+        let width = ceil(hint.size().width) + 10
+        let x = round((bounds.width - label.size().width - width - 7) / 2)
+        label.draw(at: CGPoint(x: x, y: round((bounds.height - label.size().height) / 2)))
+        let key = CGRect(x: bounds.maxX - x - width, y: bounds.midY - 10, width: width, height: 20)
+        NSColor.white.withAlphaComponent(0.94).setFill()
+        NSBezierPath(roundedRect: key, xRadius: 5, yRadius: 5).fill()
+        hint.draw(at: CGPoint(x: key.minX + 5, y: round((bounds.height - hint.size().height) / 2)))
     }
 }
 
@@ -21,7 +46,7 @@ enum ReviewEffect: CaseIterable {
 final class ReviewPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
-    private let approve = NSButton()
+    private let approve = CommitButton()
     private var pending: PendingApproval?
     private var heldTab = false
     private var heldMouse = false
@@ -33,7 +58,7 @@ final class ReviewPanel: NSPanel {
 
     init?(effect: ReviewEffect, target: CGRect, visible: CGRect, tag: Int64,
           currentRevision: @escaping () -> Int, verify: @escaping (CGEvent) -> GestureOrigin = { _ in .unverified }) {
-        let size = CGSize(width: 306, height: 116)
+        let size = CGSize(width: 268, height: 108)
         guard let frame = ApprovalPlacement.frame(target: target, visible: visible, size: size) else { return nil }
         self.tag = tag
         self.verify = verify
@@ -45,27 +70,30 @@ final class ReviewPanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
-        let card = NSVisualEffectView(frame: CGRect(origin: .zero, size: size))
-        card.material = .popover
-        card.state = .active
-        card.wantsLayer = true
-        card.layer?.cornerRadius = 16
-        card.layer?.masksToBounds = true
+        let card = NSBox(frame: CGRect(origin: .zero, size: size))
+        card.boxType = .custom
+        card.borderWidth = 0
+        card.titlePosition = .noTitle
+        card.contentViewMargins = .zero
+        card.fillColor = .windowBackgroundColor
+        card.cornerRadius = 16
         contentView = card
         let summary = effect.summary
         let title = NSTextField(labelWithString: summary.title)
         title.font = .systemFont(ofSize: 14, weight: .semibold)
-        title.frame = NSRect(x: 14, y: 81, width: 278, height: 20)
+        title.frame = NSRect(x: 16, y: 75, width: 236, height: 20)
         let detail = NSTextField(labelWithString: summary.detail)
         detail.font = .systemFont(ofSize: 12)
-        detail.frame = NSRect(x: 14, y: 56, width: 278, height: 20)
+        detail.textColor = .secondaryLabelColor
+        detail.frame = NSRect(x: 16, y: 55, width: 236, height: 18)
         let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelReview))
-        cancel.frame = NSRect(x: 10, y: 10, width: 122, height: 36)
-        approve.title = summary.action + "    Tab ⇥"
-        approve.bezelStyle = .rounded
-        approve.bezelColor = effect == .deletion ? .systemRed : .systemBlue
-        approve.frame = NSRect(x: 134, y: 10, width: 162, height: 36)
-        for view in [title, detail, cancel, approve] { card.addSubview(view) }
+        cancel.isBordered = false
+        cancel.frame = NSRect(x: 14, y: 13, width: 94, height: 34)
+        approve.title = summary.action
+        approve.setAccessibilityLabel(summary.action + " (Tab)")
+        approve.destructive = effect == .deletion
+        approve.frame = NSRect(x: 119, y: 13, width: 135, height: 34)
+        for view in [title, detail, cancel, approve] { card.contentView!.addSubview(view) }
     }
 
     func present(completion: @escaping (ApprovalDecision) -> Void) {
