@@ -10,10 +10,16 @@ public enum ApprovalInput {
         armedAt: CGEventTimestamp,
         syntheticTag: Int64
     ) -> Bool {
+        physicalOriginVerified && isFreshTab(event, panelFocused: panelFocused, armedAt: armedAt,
+                                              syntheticTag: syntheticTag)
+    }
+
+    static func isFreshTab(_ event: CGEvent, panelFocused: Bool, armedAt: CGEventTimestamp,
+                           syntheticTag: Int64) -> Bool {
         let modifiers: CGEventFlags = [
             .maskShift, .maskControl, .maskAlternate, .maskCommand, .maskSecondaryFn
         ]
-        return panelFocused && physicalOriginVerified
+        return panelFocused
             && event.type == .keyDown && event.timestamp > armedAt
             && event.getIntegerValueField(.keyboardEventKeycode) == 48 // macOS Tab
             && event.getIntegerValueField(.keyboardEventAutorepeat) == 0
