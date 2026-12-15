@@ -39,8 +39,22 @@ private func checkRejections(_ options: SessionOptions) async throws {
     let trace = SessionTrace(seed: 42, task: "controls")
     let label = String(window.instruction.dropFirst("Click ".count))
     let state = window.sessionState
-    guard let (_, original) = locate(label, in: window),
-          try await !click("Absent", state: state, window: window, trace: trace, options: options),
+    // Supply a stale round token with identity, geometry and label unchanged.
+    guard try await !click(label, state: state + 1, window: window, trace: trace, options: options),
+          let (target, original) = locate(label, in: window),
+          try await !click(label, state: state, window: window, trace: trace, options: options,
+                           beforeDispatch: { $0.setAccessibilityLabel("Changed") })
+    else { throw ProbeFailure.staleFrame }
+    target.setAccessibilityLabel(label)
+    guard try await !click(label, state: state, window: window, trace: trace, options: options,
+                           beforeDispatch: { $0.isEnabled = false })
+    else { throw ProbeFailure.staleFrame }
+    target.isEnabled = true
+    guard try await !click(label, state: state, window: window, trace: trace, options: options,
+                           beforeDispatch: { $0.isHidden = true })
+    else { throw ProbeFailure.staleFrame }
+    target.isHidden = false
+    guard try await !click("Absent", state: state, window: window, trace: trace, options: options),
           try await !click(label, state: state, window: window, trace: trace, options: options,
                            beforeDispatch: { $0.frame.origin.x -= $0.frame.width }),
           let (_, moved) = locate(label, in: window), !moved.contains(CGPoint(x: original.midX, y: original.midY))
@@ -53,13 +67,47 @@ private func checkRejections(_ options: SessionOptions) async throws {
     trace.emit("rejections_verified")
 }
 
+// Inspect only the moving play field, never the instruction or hit counter.
+// Keep the sampled bytes in memory so even nonconsecutive replays fail.
+private func checkPixels(_ image: CGImage, seen: inout Set<Data>) throws {
+    let area = TargetTrial.playArea
+    let width = Int(area.width) / 4, height = Int(area.height) / 4
+    guard let space = image.colorSpace, space.model == .rgb,
+          let field = image.cropping(to: area.applying(CGAffineTransform(scaleX: 2, y: 2)))
+    else { throw ProbeFailure.bitmap }
+    var pixels = Data(count: width * height * 4)
+    try pixels.withUnsafeMutableBytes { bytes in
+        guard let context = CGContext(data: bytes.baseAddress, width: width, height: height,
+                                      bitsPerComponent: 8, bytesPerRow: width * 4,
+                                      space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { throw ProbeFailure.bitmap }
+        context.interpolationQuality = .none
+        context.draw(field, in: CGRect(x: 0, y: 0, width: width, height: height))
+    }
+    // A blank buffer has no contrast. Stop scanning as soon as we find ink.
+    let contrast = pixels.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+        var low = UInt8.max, high = UInt8.min
+        for index in stride(from: 1, to: bytes.count, by: 4) {
+            let pixel = bytes[index] // green, ignoring alpha
+            low = min(low, pixel)
+            high = max(high, pixel)
+            if high - low > 64 { return true }
+        }
+        return false
+    }
+    guard contrast, seen.insert(pixels).inserted else { throw ProbeFailure.staleFrame }
+}
+
 @MainActor
-private func measure(seed: UInt64, render: Bool, options: SessionOptions) async throws -> [String] {
+private func measure(seed: UInt64, render: Bool, options: SessionOptions,
+                     seen: inout Set<Data>) async throws -> [String] {
     let trace = SessionTrace(seed: seed, task: render ? "render_ax" : "ax")
     let probe = CaptureProbe(seed: seed, live: false)
     let window = probe.window
     window.prepareSession(nil, boardTask: false)
     var commands = [String]()
+    var validationNS: UInt64 = 0
     let start = DispatchTime.now().uptimeNanoseconds
     for step in 0..<10 {
         trace.step = step
@@ -70,20 +118,27 @@ private func measure(seed: UInt64, render: Bool, options: SessionOptions) async 
         commands.append(command)
         let label = String(command.dropFirst("Click ".count))
         let ready = DispatchTime.now().uptimeNanoseconds
-        if render {
-            try autoreleasepool {
+        let image: CGImage? = try autoreleasepool {
+            if render {
                 let image = try probe.sessionImage()
                 guard let size = window.contentView?.bounds.size,
                       image.width == Int(size.width) * 2, image.height == Int(size.height) * 2
                 else { throw ProbeFailure.bitmap }
+                return image
             }
+            return nil
         }
         guard try await click(label, state: state, window: window, trace: trace, options: options)
         else { throw ProbeFailure.accessibility }
         let end = DispatchTime.now().uptimeNanoseconds
-        trace.emit("verified", ["elapsed_ns": end - ready], at: end)
+        if render {
+            guard let image else { throw ProbeFailure.bitmap }
+            try checkPixels(image, seen: &seen)
+            validationNS += DispatchTime.now().uptimeNanoseconds - end
+        }
+        trace.emit("verified", ["start_ns": ready, "elapsed_ns": end - ready], at: end)
     }
-    trace.emit("batch", ["wall_ns": DispatchTime.now().uptimeNanoseconds - start])
+    trace.emit("batch", ["wall_ns": DispatchTime.now().uptimeNanoseconds - start, "validation_ns": validationNS])
     return commands
 }
 
@@ -95,10 +150,11 @@ func runOffscreenTargets() -> Never {
         do {
             let options = try SessionOptions([])
             try await checkRejections(options)
+            var seen = Set<Data>()
             for seed in UInt64(42)...71 {
                 let renderFirst = seed.isMultiple(of: 2)
-                let first = try await measure(seed: seed, render: renderFirst, options: options)
-                let second = try await measure(seed: seed, render: !renderFirst, options: options)
+                let first = try await measure(seed: seed, render: renderFirst, options: options, seen: &seen)
+                let second = try await measure(seed: seed, render: !renderFirst, options: options, seen: &seen)
                 guard first == second else { throw ProbeFailure.staleFrame }
             }
             exit(0)
