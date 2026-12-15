@@ -10,5 +10,6 @@ fd-models.workspace = true
 fd-protocol.workspace = true
 
 [dev-dependencies]
+fd-safety.workspace = true
 fd-driver-mock.workspace = true
 serde_json.workspace = true
