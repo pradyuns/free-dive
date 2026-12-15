@@ -57,8 +57,7 @@ if probe {
             print(String(decoding: try JSONEncoder().encode(report), as: UTF8.self))
             exit(0)
         } catch {
-            let failure = error as? ProbeFailure ?? .capture
-            FileHandle.standardError.write(Data(("Capture probe failed: " + failure.rawValue + "\n").utf8))
+            FileHandle.standardError.write(Data(("Capture probe failed: " + captureDiagnostic(error) + "\n").utf8))
             exit(1)
         }
     }

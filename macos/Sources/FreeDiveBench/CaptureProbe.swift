@@ -3,13 +3,24 @@ import FreeDiveMacCore
 import ScreenCaptureKit
 
 enum ProbeFailure: String, Error {
-    case capture, geometry, redaction, staleFrame, sensitivity, accessibility, permission
+    case bitmap, imagePreparation, geometry, redaction, staleFrame, sensitivity, accessibility, permission
+}
+
+func captureDiagnostic(_ error: Error) -> String {
+    if let failure = error as? ProbeFailure { return failure.rawValue }
+    if error is CancellationError { return "cancelled" }
+    if error is EncodingError { return "encoding" }
+    let ns = error as NSError
+    // Never include localized descriptions or userInfo in probe output.
+    return "\(ns.domain) \(ns.code)"
 }
 
 struct ProbeReport: Encodable {
     let seed: String
     let source: String
     let scale: CGFloat
+    let overviewWidth: Int
+    let maskedPreparationNS: UInt64
     let captureNS: UInt64
     let preparationNS: UInt64
     let paths: [String: ProbeScore]
@@ -68,9 +79,15 @@ final class CaptureProbe {
 
     private func bitmap(_ view: NSView) throws -> CGImage {
         view.layoutSubtreeIfNeeded()
-        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw ProbeFailure.capture }
+        let bitmap = live ? view.bitmapImageRepForCachingDisplay(in: view.bounds) :
+            NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width) * 2,
+                             pixelsHigh: Int(view.bounds.height) * 2, bitsPerSample: 8,
+                             samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                             colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+        guard let rep = bitmap else { throw ProbeFailure.bitmap }
+        if !live { rep.size = view.bounds.size }
         view.cacheDisplay(in: view.bounds, to: rep)
-        guard let image = rep.cgImage else { throw ProbeFailure.capture }
+        guard let image = rep.cgImage else { throw ProbeFailure.bitmap }
         return image
     }
 
@@ -96,15 +113,11 @@ final class CaptureProbe {
         config.ignoreShadowsSingleWindow = true
         if #available(macOS 14.2, *) { config.includeChildWindows = false }
         let raw = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-        let rect = policy.content.offsetBy(dx: -source.frame.minX, dy: -source.frame.minY)
-            .applying(CGAffineTransform(scaleX: scale, y: scale)).integral
-        guard CGRect(x: 0, y: 0, width: raw.width, height: raw.height).contains(rect),
-              let image = raw.cropping(to: rect) else { throw ProbeFailure.geometry }
-        return image
+        return try ProbeImage.contentImage(raw, source: source.frame, content: policy.content, scale: scale)
     }
 
     private func stage() async throws -> (UInt64, UInt64) {
-        queue.pending = nil
+        queue.clear()
         let before = snapshot()
         guard before.allowsCapture else { throw ProbeFailure.sensitivity }
         let start = DispatchTime.now().uptimeNanoseconds
@@ -112,9 +125,7 @@ final class CaptureProbe {
         let captured = DispatchTime.now().uptimeNanoseconds
         guard snapshot() == before else { throw ProbeFailure.staleFrame }
         let labels = try landmarks()
-        guard let frame = ProbeFrame.prepare(raw, landmarks: labels, started: before, current: snapshot())
-        else { throw ProbeFailure.staleFrame }
-        queue.pending = frame
+        try queue.offer(raw, landmarks: labels, started: before, current: snapshot())
         return (captured - start, DispatchTime.now().uptimeNanoseconds - captured)
     }
 
@@ -125,17 +136,17 @@ final class CaptureProbe {
 
     // Challenge both an already prepared upload and a new capture request.
     private func expectSuppressed() async throws {
-        guard queue.pending != nil, queue.take(current: snapshot()) == nil,
-              queue.pending == nil else { throw ProbeFailure.staleFrame }
+        guard queue.hasPending, queue.take(current: snapshot()) == nil,
+              !queue.hasPending else { throw ProbeFailure.staleFrame }
         do {
             _ = try await stage()
             throw ProbeFailure.redaction
         } catch ProbeFailure.sensitivity {
-            guard queue.pending == nil else { throw ProbeFailure.staleFrame }
+            guard !queue.hasPending else { throw ProbeFailure.staleFrame }
         }
     }
 
-    private func checkVault(_ target: Target, clean: ProbeFrame) async throws {
+    private func checkVault(_ target: Target, clean: ProbeFrame, previous: Target? = nil) async throws -> UInt64 {
         let local = target.frame.insetBy(dx: -6, dy: -6)
         guard !clean.overview.isBlack(local), !clean.crop.isBlack(local),
               clean.landmarks.contains(where: { $0.name == target.id && $0.frame.intersects(local) })
@@ -144,13 +155,20 @@ final class CaptureProbe {
         vault.setFrame(rect, display: true)
         vaultPresent = true
         if live { vault.orderFrontRegardless() }
-        generation += 1
-        guard queue.pending != nil, queue.take(current: snapshot()) == nil else { throw ProbeFailure.staleFrame }
-        _ = try await stage()
+        // Keep generation fixed so vault geometry alone must invalidate the frame.
+        guard queue.hasPending, queue.take(current: snapshot()) == nil else { throw ProbeFailure.staleFrame }
+        let (_, preparation) = try await stage()
         let frame = try deliver()
         guard frame.overview.isBlack(local), frame.crop.isBlack(local),
               !frame.landmarks.contains(where: { $0.frame.intersects(local) }),
               !frame.landmarks.isEmpty else { throw ProbeFailure.redaction }
+        if let previous {
+            let old = previous.frame.insetBy(dx: -6, dy: -6)
+            guard !frame.overview.isBlack(old), !frame.crop.isBlack(old),
+                  frame.landmarks.contains(where: { $0.name == previous.id && $0.frame.intersects(old) })
+            else { throw ProbeFailure.redaction }
+        }
+        return preparation
     }
 
     func run() async throws -> ProbeReport {
@@ -166,7 +184,7 @@ final class CaptureProbe {
         let training = TargetTrial(seed: trainingSeed).targets
         let calibration = try bitmap(reference.contentView!)
         guard let (small, large) = ProbeImage.views(calibration,
-                content: canvas.bounds.size, mask: nil, crop: TargetTrial.playArea) else { throw ProbeFailure.capture }
+                content: canvas.bounds.size, mask: nil, crop: TargetTrial.playArea) else { throw ProbeFailure.bitmap }
         let targets = TargetTrial(seed: seed).targets
         let (captureNS, preparationNS) = try await stage()
         let clean = try deliver()
@@ -179,10 +197,11 @@ final class CaptureProbe {
         let crop = ProbeScore.visual(targets, image: clean.crop, reference: large, training: training)
         let paths = ["overview": overview, "crop": crop, "ax": ax]
 
-        queue.pending = clean
-        try await checkVault(targets[0], clean: clean)
+        guard queue.take(current: snapshot()) == nil else { throw ProbeFailure.staleFrame }
         _ = try await stage()
-        try await checkVault(targets[8], clean: clean)
+        let maskedPreparationNS = try await checkVault(targets[0], clean: clean)
+        _ = try await stage()
+        _ = try await checkVault(targets[8], clean: clean, previous: targets[0])
         vault.orderOut(nil)
         vaultPresent = false
         generation += 1
@@ -195,7 +214,6 @@ final class CaptureProbe {
         let privateText = NSTextField(labelWithString: "PRIVATE CANARY")
         privateText.frame = CGRect(x: 606, y: 282, width: 200, height: 24)
         canvas.addSubview(privateText)
-        generation += 1
         guard snapshot().windowID == clean.policy.windowID else { throw ProbeFailure.geometry }
         try await expectSuppressed()
         privateText.removeFromSuperview()
@@ -215,21 +233,20 @@ final class CaptureProbe {
         _ = try await stage()
         let inFlight = snapshot()
         generation += 1
-        guard ProbeFrame.prepare(calibration, landmarks: labels, started: inFlight, current: snapshot()) == nil,
-              queue.take(current: snapshot()) == nil, queue.pending == nil else { throw ProbeFailure.staleFrame }
+        guard queue.take(current: snapshot()) == nil, !queue.hasPending else { throw ProbeFailure.staleFrame }
+        do {
+            try queue.offer(calibration, landmarks: labels, started: inFlight, current: snapshot())
+            throw ProbeFailure.redaction
+        } catch ProbeFailure.staleFrame {
+            guard !queue.hasPending else { throw ProbeFailure.staleFrame }
+        }
         _ = try await stage()
         certain = false
         try await expectSuppressed()
-        let transform = MacCoordinateTransform.livePrimaryDisplay()
-        let negative = CapturePolicy(generation: 1, windowID: 1,
-            content: CGRect(x: -1200, y: -50, width: 864, height: 566),
-            vault: CGRect(x: -1210, y: -60, width: 80, height: 90),
-            protectedTab: false, secureFocus: false, certain: true)
-        let flipped = transform.appKitRect(fromTopLeft: negative.content)
-        guard transform.topLeftRect(fromAppKit: flipped) == negative.content,
-              negative.localMask == CGRect(x: 0, y: 0, width: 70, height: 80) else { throw ProbeFailure.geometry }
+        try checkNegativeOrigin()
         return ProbeReport(seed: String(seed), source: live ? "ScreenCaptureKit" : "AppKit",
                            scale: CGFloat(clean.crop.width) / clean.crop.region.width,
+                           overviewWidth: clean.overview.width, maskedPreparationNS: maskedPreparationNS,
                            captureNS: captureNS, preparationNS: preparationNS, paths: paths,
                            verified: ["vault", "moved", "protectedTab", "secureFocus", "stale", "uncertain", "negativeOrigin"])
     }

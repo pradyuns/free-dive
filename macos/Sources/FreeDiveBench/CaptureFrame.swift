@@ -32,6 +32,14 @@ struct ProbeImage {
     let height: Int
     let pixels: [UInt8]
 
+    static func contentImage(_ raw: CGImage, source: CGRect, content: CGRect, scale: CGFloat) throws -> CGImage {
+        let rect = content.offsetBy(dx: -source.minX, dy: -source.minY)
+            .applying(CGAffineTransform(scaleX: scale, y: scale)).integral
+        guard CGRect(x: 0, y: 0, width: raw.width, height: raw.height).contains(rect),
+              let image = raw.cropping(to: rect) else { throw ProbeFailure.geometry }
+        return image
+    }
+
     func pixelBounds(_ rect: CGRect) -> CGRect {
         let sx = CGFloat(width) / region.width
         let sy = CGFloat(height) / region.height
@@ -98,22 +106,33 @@ struct ProbeFrame {
     let crop: ProbeImage
     let landmarks: [Landmark]
 
-    static func prepare(_ image: CGImage, landmarks: [Landmark], started: CapturePolicy,
-                        current: CapturePolicy) -> ProbeFrame? {
-        guard started == current, current.allowsCapture else { return nil }
+    fileprivate init(_ image: CGImage, landmarks: [Landmark], started: CapturePolicy,
+                     current: CapturePolicy) throws {
+        guard started == current else { throw ProbeFailure.staleFrame }
+        guard current.allowsCapture else { throw ProbeFailure.sensitivity }
         let mask = current.localMask
         // Fixed region of interest, independent of the seed or the requested target.
         let area = TargetTrial.playArea
-        guard let (overview, crop) = ProbeImage.views(image, content: current.content.size, mask: mask, crop: area)
-        else { return nil }
-        let safe = landmarks.filter { area.contains($0.frame) && mask?.intersects($0.frame) != true }
-        return ProbeFrame(policy: current, overview: overview, crop: crop, landmarks: safe)
+        guard let views = ProbeImage.views(image, content: current.content.size, mask: mask, crop: area)
+        else { throw ProbeFailure.imagePreparation }
+        policy = current
+        (overview, crop) = views
+        self.landmarks = landmarks.filter { area.contains($0.frame) && mask?.intersects($0.frame) != true }
     }
 }
 
 // One slot per controlled session. Never deliver a stale frame or retry it.
 struct ProbeQueue {
-    var pending: ProbeFrame?
+    private var pending: ProbeFrame?
+    var hasPending: Bool { pending != nil }
+
+    mutating func clear() { pending = nil }
+
+    mutating func offer(_ image: CGImage, landmarks: [Landmark], started: CapturePolicy,
+                        current: CapturePolicy) throws {
+        clear()
+        pending = try ProbeFrame(image, landmarks: landmarks, started: started, current: current)
+    }
 
     mutating func take(current: CapturePolicy) -> ProbeFrame? {
         defer { pending = nil }
