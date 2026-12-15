@@ -199,6 +199,25 @@ func run(_ mode: Mode, bridgePath: String) async throws {
 struct SpokenActions {
     @MainActor static func main() async {
         let args = CommandLine.arguments
+        if args.count == 2, let helper = Bundle.main.url(forAuxiliaryExecutable: "spoken_intent"),
+           ["pilot-check", "pilot-audio-check"].contains(args[1]) {
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            do {
+                if args[1] == "pilot-check" { try await checkPilot(helper.path) }
+                else { try await checkAudioPilot(helper.path) }
+            } catch { print("Fixture failed:", error); exit(1) }
+            return
+        }
+        if args.count == 1 || (args.count == 2 && args[1] == "pilot-window-check"), let helper = Bundle.main.url(forAuxiliaryExecutable: "spoken_intent") {
+            do { try launchPilot(path: helper.path) }
+            catch { print("Cannot start local pilot"); exit(1) }
+            return
+        }
+        if args.count == 3 && args[1] == "pilot-check" {
+            do { try await checkPilot(args[2]) }
+            catch { print("Pilot check failed"); exit(1) }
+            return
+        }
         guard args.count == 3, let mode = Mode(rawValue: args[1]) else {
             print("usage: SpokenActions transcript|fixtures|file|paced|dictation /path/to/spoken_intent")
             exit(64)
