@@ -45,11 +45,13 @@ def usage(rows, cost=1000, label="m0:anthropic/claude-haiku-5-5+stt:openai/whisp
                        "cache_write_tokens": 0, "cache_read_tokens": 0, "cost_micro_usd": cost}}
             for r in sorted({e["run_id"] for e in rows})]
 
-def report(rows, side, *args):
-    with tempfile.NamedTemporaryFile("w", suffix=".jsonl") as f:
-        f.write("".join(json.dumps(e) + "\n" for e in side))
-        f.flush()
-        args = [a if a != "USAGE" else f.name for a in args]
+def report(rows, side, *args, stops=None):
+    with tempfile.TemporaryDirectory() as tmp:
+        trace = pathlib.Path(tmp) / "adapter.jsonl"
+        trace.write_text("".join(json.dumps(e) + "\n" for e in side))
+        if stops is not None:
+            pathlib.Path(f"{trace}.stops.jsonl").write_text("".join(json.dumps(e) + "\n" for e in stops))
+        args = [a if a != "USAGE" else str(trace) for a in args]
         return subprocess.run([scorer, *args], input="".join(json.dumps(e) + "\n" for e in rows),
                               text=True, capture_output=True)
 
@@ -80,6 +82,21 @@ crashed = suite(48271) + cut(suite(60917), "mail")
 partial = report(crashed, usage(crashed), *HO)
 assert partial.returncode == 1 and "trials=30 run=9 passed=8" in partial.stdout, partial
 assert "first_try_steps=24/90" in partial.stdout and "median=" in partial.stdout, partial.stdout
+
+# Classifying an adapter block must leave the score and spend unchanged.
+def without_blocks(result):
+    return [line for line in result.stdout.splitlines() if not line.startswith("adapter_blocks ")]
+
+side = usage(crashed)
+block = dict(side[-1], frame_id=2, t_ns=2, event={"type": "step_failed", "reason": "safety_blocked"})
+stop = dict(run_id=block["run_id"], frame_id=block["frame_id"], t_ns=block["t_ns"], reason="budget_reached")
+for stops, classified in (([stop], 1), ([dict(stop, frame_id=3)], 0), (None, 0)):
+    result = report(crashed, side + [block], *HO, stops=stops)
+    expected = (f"adapter_blocks unknown_cost=0 budget_reached={classified} invalid_png=0 "
+                f"invalid_scale=0 other=0 unclassified={1 - classified}")
+    assert result.returncode == partial.returncode and expected in result.stdout.splitlines(), result
+    assert without_blocks(result) == without_blocks(partial), result
+
 # Gate counts cover failed trials too.
 denied = [dict(e, event={"type": "approval_resolved", "approved": False})
           if kind(e) == "approval_resolved" and e["task"] == "mail" and e["seed"] == 60917 else e for e in held]

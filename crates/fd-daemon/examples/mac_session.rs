@@ -409,6 +409,12 @@ fn only_matching_explicit_evidence_classifies_blocks() {
     assert!(stop_report(&[unknown_usage, row.clone()], "").contains(
         "unknown_cost=0 budget_reached=0 invalid_png=0 invalid_scale=0 other=0 unclassified=1"
     ));
+    // Same run and timestamp, but evidence from another frame.
+    let wrong_frame = r#"{"run_id":"r","frame_id":8,"t_ns":1,"reason":"unknown_cost"}"#;
+    assert_eq!(
+        stop_report(std::slice::from_ref(&row), wrong_frame),
+        "adapter_blocks unknown_cost=0 budget_reached=0 invalid_png=0 invalid_scale=0 other=0 unclassified=1"
+    );
     let rows: Vec<_> = (1..=5)
         .map(|t_ns| BenchEvent {
             t_ns,
