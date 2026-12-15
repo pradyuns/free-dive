@@ -52,6 +52,25 @@ pub enum EventKind {
         reason: AbortReason,
     },
     Handoff {},
+    /// Speculative prefix warm-up sent at speech onset. Its output is never used.
+    PrefillSent {},
+    /// The frame changed after warm-up, so the warmed prefix was rejected.
+    PrefixStale {},
+    /// One provider call. `call` is `warm`, `complete` or `stt`. Null means not reported.
+    Usage {
+        call: String,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cache_write_tokens: Option<u64>,
+        cache_read_tokens: Option<u64>,
+        cost_micro_usd: Option<u64>,
+    },
+    /// Recognizer returned its final transcript. Counts only, never the text.
+    TranscriptFinal {
+        ref_words: u32,
+        word_errors: u32,
+        false_trigger: bool,
+    },
 }
 
 /// The `ActionStep` kind tag, so typed text and coordinates never reach the log.
