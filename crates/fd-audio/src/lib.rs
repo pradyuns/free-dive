@@ -8,7 +8,9 @@
 //!   monotonic millisecond clock, stamped when the audio was captured or the cursor was read,
 //!   not when the host delivered them. Any skew between the two moves the bound point by the
 //!   same amount. The clock must never step back, and each stream is pushed in capture order
-//!   (merge event-tap and polled cursor samples before pushing). Checked on arrival:
+//!   (merge event-tap and polled cursor samples before pushing). The host polls the cursor at
+//!   least every 40 ms (20 ms planned); a longer gap in a word's window makes its bind abstain.
+//!   Checked on arrival:
 //!   - a cursor sample not newer than the newest one is dropped, so a late sample can never
 //!     change a bind that history already decided;
 //!   - a PCM frame is in order when it starts within 10 ms of the previous frame's end, so stamp
@@ -127,7 +129,8 @@ pub struct CursorSample {
 /// contract). History is kept for 5 s. A bind's evidence window is the utterance plus 250 ms
 /// before to 110 ms after the word. Until a sample at or past its end arrives the bind is
 /// pending; from then on the answer for a command is fixed until the window's start ages out,
-/// after which it abstains for good.
+/// after which it abstains for good. A word window with a gap over 40 ms between samples,
+/// including before the first one, abstains too.
 pub struct DeicticPointerTimeline {
     samples: VecDeque<CursorSample>,
     retention_ms: u64,
@@ -200,6 +203,19 @@ impl DeicticPointerTimeline {
                 .is_some_and(|s| s.time_ms.saturating_add(40) >= utterance_end_ms);
         if covered && has_contiguous_dwell(&utterance_pts, 6.0, 60, 40) {
             return Ok(utterance_pts.last().unwrap().point);
+        }
+
+        // A hole hides a rival dwell as well as eviction does: a stalled poller or a fresh
+        // timeline. Every 40 ms of the word window must hold a sample.
+        let mut prev = win_start;
+        for s in self.samples.iter().skip_while(|s| s.time_ms < win_start) {
+            if s.time_ms.saturating_sub(prev) > 40 {
+                return Err(TimelineError::NoUnambiguousDwell);
+            }
+            if s.time_ms >= win_end {
+                break;
+            }
+            prev = s.time_ms;
         }
 
         let candidates: Vec<CursorSample> = self
@@ -469,13 +485,13 @@ mod tests {
     #[test]
     fn deictic_dwell_binds_pause_before_cursor_moves_away() {
         let mut tl = DeicticPointerTimeline::default();
-        for t in (900..=990).step_by(20) {
+        for t in (760..=980).step_by(20) {
             tl.push_sample(t, LogicalPoint::new(300.0, 400.0));
         }
-        tl.push_sample(1040, LogicalPoint::new(500.0, 650.0));
-        tl.push_sample(1100, LogicalPoint::new(720.0, 800.0));
-        // The host polls the parked cursor, so history reaches the utterance end.
-        tl.push_sample(1120, LogicalPoint::new(720.0, 800.0));
+        // Then it moves away 50 pt per 20 ms poll, through the end of the history.
+        for (i, t) in (1000..=1120).step_by(20).enumerate() {
+            tl.push_sample(t, LogicalPoint::new(350.0 + 50.0 * i as f64, 400.0));
+        }
 
         let bound = tl.resolve_deictic_point(850, 1000, 1120);
         assert_eq!(bound, Ok(LogicalPoint::new(300.0, 400.0)));
@@ -485,10 +501,10 @@ mod tests {
     fn near_simultaneous_dwells_on_two_targets_bind_neither() {
         let mut tl = DeicticPointerTimeline::default();
         // A hop between adjacent targets while saying "here": dwell midpoints 70 ms and 10 ms away.
-        for t in (900..=960).step_by(20) {
+        for t in (760..=960).step_by(20) {
             tl.push_sample(t, LogicalPoint::new(300.0, 400.0));
         }
-        // Polled until past the word window's end at 1110 ms, so the history is complete.
+        // Polled from the word window's start (750 ms) until past the word window's end at 1110 ms, so the history is complete.
         for t in (980..=1120).step_by(20) {
             tl.push_sample(t, LogicalPoint::new(340.0, 400.0));
         }

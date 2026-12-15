@@ -330,10 +330,10 @@ fn jittery_dwell_binds_to_a_recorded_sample_not_an_invented_mean() {
 fn ambiguous_dwell_between_two_targets_binds_neither() {
     let cancel = AtomicBool::new(false);
     let mut tl = SpeechTimeline::new(&cancel);
-    for t in (900..=960).step_by(20) {
+    for t in (760..=960).step_by(20) {
         tl.push_cursor(t, A);
     }
-    // Polled until past the word window's end at 1110 ms, so the history is complete.
+    // Polled from the word window's start (750 ms) until past the word window's end at 1110 ms, so the history is complete.
     for t in (980..=1120).step_by(20) {
         tl.push_cursor(t, LogicalPoint::new(340.0, 400.0));
     }
@@ -691,9 +691,12 @@ fn prads_out_of_order_sequence_neither_panics_nor_creates_a_dwell() {
 fn late_cursor_samples_are_dropped_not_inserted() {
     let cancel = AtomicBool::new(false);
     let mut tl = SpeechTimeline::new(&cancel);
-    tl.push_cursor(1200, B);
-    // Delivered late, these would form a dwell on A at the word if inserted in time order.
-    for t in (1000..=1100).step_by(20) {
+    // A cursor moving 15 pt per 20 ms poll through the word window: no dwell.
+    for (i, t) in (700..=1200).step_by(20).enumerate() {
+        tl.push_cursor(t, LogicalPoint::new(100.0 + 15.0 * i as f64, 400.0));
+    }
+    // Delivered late, these would form a dwell on A at the word if kept.
+    for t in (1010..=1090).step_by(20) {
         tl.push_cursor(t, A);
     }
     tl.push_cursor(1200, A);
@@ -756,7 +759,7 @@ fn timestamps_near_u64_max_never_panic() {
     let cancel = AtomicBool::new(false);
     let mut tl = SpeechTimeline::new(&cancel);
     let max = u64::MAX;
-    for t in (max - 400..=max).step_by(20) {
+    for t in (max - 600..=max).step_by(20) {
         tl.push_cursor(t, if t < max - 100 { A } else { B });
     }
     assert_eq!(tl.bind_deictic(max - 300, max - 250, max - 50), Ok(A));
@@ -764,4 +767,31 @@ fn timestamps_near_u64_max_never_panic() {
     let silence = [0.0; FRAME_SAMPLES];
     assert_eq!(tl.push_pcm_frame(max - 5, &silence), None);
     assert_eq!(tl.push_pcm_frame(max, &silence), None);
+}
+
+#[test]
+fn unrecorded_word_window_evidence_abstains() {
+    let bind = |tl: &SpeechTimeline| tl.bind_deictic(1950, 2000, 2100);
+    // Full history: A until 1980 ms, B from 2000 ms, a coin toss.
+    let cancel = AtomicBool::new(false);
+    let mut tl = SpeechTimeline::new(&cancel);
+    a_then_b(&mut tl, 1990, 2300);
+    assert_eq!(bind(&tl), Err(TimelineError::NoUnambiguousDwell));
+
+    // A fresh timeline that never saw A.
+    let mut tl = SpeechTimeline::new(&cancel);
+    for t in (2000..=2300).step_by(20) {
+        tl.push_cursor(t, B);
+    }
+    assert_eq!(bind(&tl), Err(TimelineError::NoUnambiguousDwell));
+
+    // The poller stalled from 1860 to 1960 ms while the cursor sat on A.
+    let mut tl = SpeechTimeline::new(&cancel);
+    for t in (0..=2300)
+        .step_by(20)
+        .filter(|t| !(1860..=1960).contains(t))
+    {
+        tl.push_cursor(t, if t < 1990 { A } else { B });
+    }
+    assert_eq!(bind(&tl), Err(TimelineError::NoUnambiguousDwell));
 }
