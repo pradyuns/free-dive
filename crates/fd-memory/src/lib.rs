@@ -112,19 +112,43 @@ fn is_single_line(text: &str) -> bool {
         .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
 }
 
-/// Flags card numbers, PINs and one-time codes (4+ digits in a word) and labelled values
-/// (`password: x`, `pin=x`, `token is x`).
-/// shortcut: pattern-based, so an unlabelled password with fewer than 4 digits still passes;
+/// Flags labelled values (`password: x`, `pin=x`, `token is x`, `pin 4821`), digit runs of 6+
+/// that may continue across spaces or dashes (card numbers, one-time codes), and long
+/// letter-digit tokens (API keys). Plain numbers such as "2048" or "1080p" pass.
+/// shortcut: pattern-based, so an unlabelled password or short unlabelled PIN still passes;
 /// replace with the host's secure-input classifier once it exposes one.
 fn looks_sensitive(text: &str) -> bool {
     let lower = text.to_lowercase();
     let words: Vec<&str> = lower.split_whitespace().collect();
-    words.iter().enumerate().any(|(i, word)| {
+    let has_digit = |w: &str| w.bytes().any(|b| b.is_ascii_digit());
+    let labelled = words.iter().enumerate().any(|(i, word)| {
         let label = word.split([':', '=']).next().unwrap_or(word);
-        let labelled_value = SECRET_LABELS.contains(&label)
-            && (label != *word || matches!(words.get(i + 1), Some(&("is" | ":" | "="))));
-        labelled_value || word.bytes().filter(u8::is_ascii_digit).count() >= 4
-    })
+        SECRET_LABELS.contains(&label)
+            && (label != *word
+                || matches!(words.get(i + 1), Some(&("is" | ":" | "=")))
+                || words.get(i + 1).is_some_and(|next| has_digit(next)))
+    });
+    let token_like = words
+        .iter()
+        .any(|w| w.len() >= 12 && has_digit(w) && w.bytes().any(|b| b.is_ascii_alphabetic()));
+    labelled || token_like || longest_digit_run(&lower) >= 6
+}
+
+fn longest_digit_run(text: &str) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let (mut best, mut run) = (0, 0);
+    for (i, c) in chars.iter().enumerate() {
+        if c.is_ascii_digit() {
+            run += 1;
+            best = best.max(run);
+        } else if !(matches!(c, ' ' | '-')
+            && run > 0
+            && chars.get(i + 1).is_some_and(char::is_ascii_digit))
+        {
+            run = 0;
+        }
+    }
+    best
 }
 
 impl WarmLedgerEntry {
@@ -932,6 +956,28 @@ mod session_tests {
         // Without arguments or call syntax, nothing in the restored context can be re-issued.
         assert!(!ctx.contains('('));
         assert!(mem.render_warm_context().is_empty());
+    }
+
+    #[test]
+    fn ordinary_numbers_in_goals_and_app_names_are_kept() {
+        // "2048" is one of the M0 benchmark tasks; numbers alone are not secrets.
+        let mut mem = session_mem();
+        for goal in ["play 2048 until you reach 512", "export at 1080p"] {
+            mem.set_active_goal("s1", goal).unwrap();
+        }
+        for goal in [
+            "my pin 4821",
+            "enter code 123456",
+            "card 4111-1111-1111-1111",
+        ] {
+            assert!(mem.set_active_goal("s1", goal).is_err(), "{goal}");
+        }
+        let label = WarmLedgerEntry {
+            app_name: "Photoshop 2025".into(),
+            ..click(1_000)
+        };
+        mem.record_warm_event("s1", 0, label).unwrap();
+        assert!(mem.rollover_context().contains("Photoshop 2025"));
     }
 
     #[test]
