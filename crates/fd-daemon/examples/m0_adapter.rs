@@ -187,10 +187,11 @@ impl Action {
         }
     }
 
-    /// For the model's view of this run's earlier actions.
-    fn describe(&self) -> String {
+    /// For the model's view of this run's earlier actions, with clicks scaled back to the
+    /// screenshot pixels the model works in (pixels per logical point on each axis).
+    fn describe(&self, (sx, sy): (f64, f64)) -> String {
         match self {
-            Self::Click { x, y } => format!("clicked ({x:.0}, {y:.0})"),
+            Self::Click { x, y } => format!("clicked ({:.0}, {:.0})", x * sx, y * sy),
             Self::Arrow(d) => format!("pressed the {d:?} arrow").to_lowercase(),
             Self::Edit { field, value } => format!("set field {field} to {value:?}"),
         }
@@ -300,6 +301,8 @@ struct Outcome {
     /// Set when this observation brought a new instruction (text or transcript).
     instruction: Option<String>,
     action: Option<Action>,
+    /// PNG pixels per logical point for this observation, per axis.
+    scale: (f64, f64),
 }
 
 /// History is per `run_id`: the current request and the actions already sent for it.
@@ -308,6 +311,8 @@ struct Run {
     id: String,
     instruction: Option<String>,
     history: Vec<String>,
+    /// `state_id` of the observation that the last history entry answered.
+    acted_on: Option<i64>,
 }
 
 async fn handle<B: Backend>(
@@ -380,12 +385,13 @@ async fn handle<B: Backend>(
         Ok(action) => Outcome {
             instruction: new,
             action: Some(action),
+            scale: (sx, sy),
         },
         Err(reason) => {
             sink.fail(reason);
             Outcome {
                 instruction: new,
-                action: None,
+                ..Outcome::default()
             }
         }
     }
@@ -422,6 +428,12 @@ async fn serve<B: Backend>(
                 ..Run::default()
             };
         }
+        // CHA-9 sends the same state_id again only to retry an action that changed nothing.
+        if run.acted_on.take() == Some(obs.state_id)
+            && let Some(last) = run.history.last_mut()
+        {
+            last.push_str(" with no visible effect");
+        }
         let sink = Sink {
             base: obs.cursor.t_ns,
             start: Instant::now(),
@@ -447,6 +459,7 @@ async fn serve<B: Backend>(
             Some(Outcome {
                 instruction,
                 action,
+                scale,
             }) => {
                 if let Some(i) = instruction.filter(|i| run.instruction.as_ref() != Some(i)) {
                     run.instruction = Some(i);
@@ -460,7 +473,8 @@ async fn serve<B: Backend>(
                         sink.push(EventKind::ToolValidated {
                             action: action.kind(),
                         });
-                        run.history.push(action.describe());
+                        run.history.push(action.describe(scale));
+                        run.acted_on = Some(obs.state_id);
                     }
                     None if action.is_some() => sink.fail(FailureCode::InvalidToolCall),
                     None => {}
@@ -1013,7 +1027,12 @@ mod tests {
             ))
             .await;
             assert!(h.reply(QUICK * 10).await.is_some());
-            h.send(&obs("t2", "r1", json!({"instruction": null}))).await;
+            h.send(&obs(
+                "t2",
+                "r1",
+                json!({"instruction": null, "state_id": 1}),
+            ))
+            .await;
             assert!(h.reply(QUICK * 10).await.is_some());
             h.send(&obs("t3", "r2", json!({"instruction": null}))).await;
             assert_eq!(h.reply(QUICK).await, None);
@@ -1037,9 +1056,64 @@ mod tests {
         );
         assert!(texts[0].contains("Send email. Recipient = a") && texts[0].contains("none"));
         assert!(
-            texts[1].contains("Send email. Recipient = a") && texts[1].contains("clicked (50, 50)")
+            texts[1].contains("Send email. Recipient = a")
+                && texts[1].contains("clicked (100, 100)")
         );
         assert_eq!(failures(&trace), [FailureCode::SafetyBlocked]);
+    }
+
+    /// The history part of each request the model received, in order.
+    fn done(m: &Mock) -> Vec<String> {
+        m.bodies
+            .borrow()
+            .iter()
+            .map(|b| {
+                let text = b["messages"][0]["content"][1]["text"].as_str().unwrap();
+                let (_, done) = text
+                    .split_once("Actions already taken for this request: ")
+                    .unwrap();
+                done.to_owned()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn history_gives_clicks_in_the_screenshot_pixels_the_model_uses() {
+        let m = Mock::default();
+        reply(&m, "click", json!({"x": 924, "y": 422}));
+        reply(&m, "arrow", json!({"direction": "left"}));
+        session(&m, u64::MAX, DEADLINE, async |mut h: Host| {
+            h.send(&obs("t1", "r1", json!({}))).await;
+            assert!(h.reply(QUICK * 10).await.is_some());
+            h.send(&obs("t2", "r1", json!({"state_id": 1}))).await;
+            assert!(h.reply(QUICK * 10).await.is_some());
+        })
+        .await;
+        assert_eq!(done(&m), ["none", "clicked (924, 422)"]);
+    }
+
+    #[tokio::test]
+    async fn a_click_the_host_retries_on_an_unchanged_state_is_never_listed_as_taken() {
+        let m = Mock::default();
+        reply(&m, "click", json!({"x": 10, "y": 10}));
+        reply(&m, "click", json!({"x": 924, "y": 422}));
+        reply(&m, "arrow", json!({"direction": "left"}));
+        session(&m, u64::MAX, DEADLINE, async |mut h: Host| {
+            // CHA-9 re-observes the same state_id only to retry a miss it never dispatched.
+            for (token, state) in [("t1", 0), ("t2", 0), ("t3", 1)] {
+                h.send(&obs(token, "r1", json!({"state_id": state}))).await;
+                assert!(h.reply(QUICK * 10).await.is_some());
+            }
+        })
+        .await;
+        assert_eq!(
+            done(&m),
+            [
+                "none",
+                "clicked (10, 10) with no visible effect",
+                "clicked (10, 10) with no visible effect; clicked (924, 422)",
+            ]
+        );
     }
 
     #[tokio::test]

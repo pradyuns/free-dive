@@ -177,7 +177,9 @@ func runSession(seed: UInt64, options: SessionOptions) async throws {
             let command = window.instruction
             let audio = try await commandAudio(enabled: options.mic && trace.attempt == 0 && (trace.step == 0 || name == "grounding"),
                                                instruction: command)
-            if trace.step == 0 && trace.attempt == 0 { trace.emit("speech_end") }
+            if trace.step == 0 && trace.attempt == 0 {
+                trace.emit("speech_end", at: audio?.speechEndNs ?? DispatchTime.now().uptimeNanoseconds)
+            }
             let image = try probe.sessionImage()
             let observed = DispatchTime.now().uptimeNanoseconds
             trace.emit("observed", at: observed)
@@ -192,7 +194,7 @@ func runSession(seed: UInt64, options: SessionOptions) async throws {
                         "cursor": ["x": cursor.x, "y": cursor.y, "t_ns": observed] as [String: Any]
                     ]
                     if !options.mic { input["instruction"] = command }
-                    input["audio"] = audio
+                    input["audio"] = audio?.packet
                     action = try adapter.request(input)
                 } else {
                     action = try window.scriptedAction()
