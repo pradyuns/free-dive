@@ -63,3 +63,16 @@ be detected from packet timestamps alone. Cancel on an uncertain boundary,
 capture failure, privacy change, takeover or session end. The host must keep
 its own turn token and revalidate it before using any returned text. This
 experiment has no authority to approve an action or select a live target.
+
+The release count comes from the source buffer including padding, independently
+of the delivery loop. The trial drops the second half of a correction and
+requires rejection before scoring. A producer that ends capture too early and
+supplies the smaller count can still lose a correction. ListeningDelivery has
+no partial-packet flush yet, so its output alone cannot certify a release.
+The timestamp guard allows the accumulated slew at a 4096-sample callback
+boundary. It cannot establish that a speaker has finished.
+
+Start recognition before feeding audio. If startup or a slow consumer fills
+the queue, discard the turn and retry. The released flag is transient during
+finalization and clears when the consumer cleans up. An interrupted run with
+--output leaves partial evidence, which the scorer refuses as incomplete.

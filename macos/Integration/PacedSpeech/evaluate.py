@@ -1,5 +1,6 @@
 """Local synthetic speech only. Run with an installed en-US dictation model and both voices."""
 import argparse
+import contextlib
 import math
 from pathlib import Path
 import statistics
@@ -35,10 +36,13 @@ def sequence():
 def score(lines):
     if not lines or lines[0] != "cancelled 0" or len(lines) != 1 + len(sequence()):
         raise ValueError("missing cancellation or incomplete run")
+    labels = set("Atlas Beacon Cove Drift Echo Foam Gale Harbor Isle Star Heart Moon Flag Bell Bolt Cloud Leaf Bookmark".split())
     expected = {}
     # Only these rows are positive commands. The runner never receives the answer key.
-    for i in [*range(18), *range(26, 44)]:
-        expected[i] = CASES[i].split()[-1]
+    for i, case in enumerate(CASES):
+        words = case.split()[1:]
+        if len(words) == 2 and words[0] == "Click" and words[1] in labels:
+            expected[i] = words[1]
     times = {mode: {} for mode in MODES}
     errors = {mode: [] for mode in MODES}
     totals = {mode: 0 for mode in MODES}
@@ -48,6 +52,8 @@ def score(lines):
         if (int(index), arm) != (i, mode) or wait < (1000 if mode == "silence" else 140) or (
                 decode < 0 or elapsed < wait + decode):
             raise ValueError(f"invalid timing or order at {i} {mode}")
+        if elapsed > 5000:
+            print("Slow post-speech result (ms)", i, mode, elapsed)
         totals[mode] += elapsed
         if hit == "-":
             continue
@@ -83,16 +89,18 @@ def main():
     args = parser.parse_args()
     if args.replay:
         return score(args.replay.read_text().splitlines())
-    with tempfile.TemporaryDirectory() as scratch:
+    with contextlib.ExitStack() as stack:
+        output = stack.enter_context(args.output.open("x+")) if args.output else subprocess.PIPE
+        scratch = stack.enter_context(tempfile.TemporaryDirectory())
         work = Path(scratch)
         subprocess.run(["bash", str(HERE / "build.sh"), "trial", str(work)], check=True)
         synthesize(work)
-        run = subprocess.run([str(work / "trial"), "0:cancel",
+        run = subprocess.run([str(work / "trial"), "0:cancel", "23:truncate", "0:task-cancel",
                               *(f"{i}:{m}" for i, m in sequence())], cwd=work,
-                             check=True, stdout=subprocess.PIPE, text=True, timeout=900)
+                             check=True, stdout=output, text=True, timeout=900)
         if args.output:
-            with args.output.open("x") as f:
-                f.write(run.stdout)
+            output.seek(0)
+            return score(output.read().splitlines())
         return score(run.stdout.splitlines())
 
 

@@ -257,6 +257,47 @@ func checkListeningSession() {
         live.stop()
     }
 
+    // Adjacent packet stamps can carry the slew of a whole capture callback.
+    for size in [512, 1024, 1600, 4096] {
+        for ppm in [-100, 100] {
+            let source = Inputs(), record = Recorder()
+            let live = make(source, record, identity: true)
+            precondition(live.start())
+            let audio = source.state.current.audio!
+            var previous: UInt64?
+            var checked = 0
+            for n in 0..<(240_000 / size) {
+                let nominal = n * size * 62_500
+                let host = 1_000_000 + nominal + nominal * ppm / 1_000_000
+                let stamp = host + (n.isMultiple(of: 2) ? 300_000 : -300_000)
+                source.state.update { $0.time = UInt64(host + size * 62_500) }
+                audio(UInt64(stamp), Array(repeating: 1, count: size))
+                worker.sync {}
+                precondition(live.running)
+                let batch = record.state.update { state in
+                    defer { state.samples.removeAll(keepingCapacity: true) }
+                    return state.samples
+                }
+                for case .pcm(let start, let samples) in batch {
+                    if let previous {
+                        let pair = SpeechPackets()
+                        do {
+                            try pair.append(startNs: previous, samples: frame)
+                            try pair.append(startNs: start, samples: samples)
+                        } catch {
+                            preconditionFailure("Rejected valid callback of \(size) samples, gap \(start - previous)")
+                        }
+                        pair.cancel()
+                        checked += 1
+                    }
+                    previous = start
+                }
+            }
+            precondition(checked > 700)
+            live.stop()
+        }
+    }
+
     // Ten minutes at either clock extreme. Compare every frame with the
     // unjittered host timeline and distinguish individual samples across seams.
     let ramp = (0..<(65_536 + 320)).map { Int16(truncatingIfNeeded: $0) }
