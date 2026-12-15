@@ -2072,6 +2072,7 @@ event: message_delta",
             (paired.attempted, paired.stale, paired.confirmed),
             (6, 0, Some(6))
         );
+        assert_eq!(paired.overlapped, None, "readiness was not recorded");
         let stale = cache_report(&part(prefill, true));
         assert_eq!((stale.attempted, stale.stale), (2, 2));
     }

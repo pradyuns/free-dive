@@ -8,7 +8,7 @@ The benchmark runner (`crates/fd-daemon/src/bench.rs`) reads and writes JSON Lin
 
 | Field | Type | Meaning |
 |---|---|---|
-| `run_id` | string | One spoken command. Unique across batches, even when seeds repeat. |
+| `run_id` | string | One spoken command. Unique across batches, even when seeds repeat: runners start it with a per-invocation batch ID, and `fd-daemon prefill report` refuses a `run_id` that appears in more than one file. |
 | `seed` | u64 | Seed that generated the task layout. |
 | `task` | string | Benchmark name, such as `grounding`, `2048` or `approval`. |
 | `step` | u32 | 0 is the first action. Later steps count up from 1. |
@@ -31,14 +31,21 @@ Unknown fields are rejected, both at the top level and inside `event`.
 | `approval_resolved` | `approved` (bool) | Person answered the prompt. |
 | `dispatched` | | Authorized input sent to the host. |
 | `effect_observed` | | Expected change seen. Stops the step timer. |
-| `step_failed` | `reason` | Attempt ended. `reason` is one closed code with no payload: `physical_mouse_takeover`, `physical_key_interrupt`, `vad_barge_in`, `escape_pressed`, `unexpected_window_change`, `confirmation_required`, `safety_blocked`, `target_miss`, `unchanged_board` or `content_mismatch`. |
+| `step_failed` | `reason` | Attempt ended. `reason` is one closed code with no payload: `physical_mouse_takeover`, `physical_key_interrupt`, `vad_barge_in`, `escape_pressed`, `unexpected_window_change`, `confirmation_required`, `safety_blocked`, `target_miss`, `unchanged_board`, `content_mismatch`, `invalid_tool_call` (the response was not exactly one valid tool call for the step) or `incomplete_response` (the provider call failed, or ended with no stop or finish reason). |
 | `handoff` | | Person took over the step manually. |
 | `prefill_sent` | | Speculative prefix warm-up sent at speech onset. Its output is discarded and never becomes an action. |
 | `prefix_stale` | | The frame or session changed after warm-up, so the warmed prefix was rejected and a full request was sent. |
-| `usage` | `call`, `input_tokens`, `output_tokens`, `cache_write_tokens`, `cache_read_tokens`, `cost_micro_usd` | One provider call. `call` is `warm`, `complete` or `stt`; any other value is rejected. Token and cost fields are integers or null. Null means the provider did not report it, and the report shows it as unknown. Cost is integer micro-USD. |
+| `prefill_done` | | The warm-up call returned, with or without usage. Its `t_ns` is when it returned, so with `prefill_sent` it gives the warm-up's real duration. |
+| `prefix_ready` | `ready` (bool) | Stamped at the moment the step-0 completion was sent. `ready` is true only if the warm-up had already returned. A completion sent while the warm-up was still running is **overlapped**. |
+| `usage` | `call`, `input_tokens`, `output_tokens`, `cache_write_tokens`, `cache_read_tokens`, `cost_micro_usd` | One provider call. `call` is `warm`, `complete` or `stt`; any other value is rejected. Token and cost fields are integers or null. Null means the provider did not report it, and the report shows it as unknown. Cost is integer micro-USD. A call that failed or ended before final usage arrived is still recorded, with null cost. |
 | `transcript_final` | `ref_words`, `word_errors`, `false_trigger` (bool) | Recognizer returned its final transcript. Holds word counts only, never the text. `false_trigger` marks a transcript for audio that held no command. |
 
-The prefill benchmark (`crates/fd-daemon/src/prefill.rs`) adds these four types. `bench::summarize` ignores them, and `fd-daemon prefill report` turns them into cache-hit, wasted-call, cost and recognition summaries.
+The prefill benchmark (`crates/fd-daemon/src/prefill.rs`) adds the last six types. `bench::summarize` ignores them, and `fd-daemon prefill report` turns them into cache-hit, wasted-call, cost and recognition summaries.
+
+- A vision step succeeds only if the stream ended with a stop or finish reason and held exactly one tool call: one `execute_action_burst` with one left single-click on the target. Anything else ends the attempt with `step_failed`.
+- The live runner stops sending paid requests once known spend passes its cap or any recorded call has a null cost. The partial trace is written either way.
+- Each vision task is reported in two strata that are never pooled: the paired cases, and the stale stress case, in which the frame changes before speech ends in every condition. The stratum comes from `seed`, which is the trial number.
+- Overlapped runs are counted on their own and are never counted as eligible or confirmed cache hits. For traces with no `prefix_ready` record, overlap is reported as unknown.
 
 ## What the report counts
 
