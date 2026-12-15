@@ -11,8 +11,9 @@ final class SelectedWindowCapture {
     private var serial: UInt64 = 0
     private var acquiring = false
 
-    init(selection: CaptureWindow, readScope: @escaping () -> CaptureScope?) {
-        gate = WindowCaptureGate(selected: selection)
+    init(selection: CaptureWindow, overviewSizing: OverviewSizing = .compact,
+         readScope: @escaping () -> CaptureScope?) {
+        gate = WindowCaptureGate(selected: selection, overviewSizing: overviewSizing)
         self.readScope = readScope
     }
 
@@ -43,14 +44,11 @@ final class SelectedWindowCapture {
               source.owningApplication?.processID == scope.window.pid,
               source.isOnScreen, source.frame == scope.frame else { return block() }
         let filter = SCContentFilter(desktopIndependentWindow: source)
-        let width = (scope.frame.width * scope.scale).rounded()
-        let height = (scope.frame.height * scope.scale).rounded()
         guard CGFloat(filter.pointPixelScale) == scope.scale,
-              (1...16384).contains(width), (1...16384).contains(height),
-              width * height <= 40_000_000 else { return block() }
+              let size = scope.nativeSize else { return block() }
         let config = SCStreamConfiguration()
-        config.width = Int(width)
-        config.height = Int(height)
+        config.width = size.width
+        config.height = size.height
         config.showsCursor = false
         config.ignoreShadowsSingleWindow = true
         config.includeChildWindows = false

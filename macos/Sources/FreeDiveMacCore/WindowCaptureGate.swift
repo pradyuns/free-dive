@@ -52,6 +52,15 @@ package struct CaptureScope: Equatable, Sendable {
         self.sensitivity = sensitivity
     }
 
+    /// Use the same bounded native grid for acquisition and raster validation.
+    package var nativeSize: (width: Int, height: Int)? {
+        let width = (frame.width * scale).rounded()
+        let height = (frame.height * scale).rounded()
+        guard (1...16_384).contains(width), (1...16_384).contains(height),
+              width * height <= 40_000_000 else { return nil }
+        return (Int(width), Int(height))
+    }
+
     fileprivate func safe(for selected: CaptureWindow) -> Bool {
         window == selected && window.pid > 0 && window.pid != getpid() && window.id != 0
             && sensitivity == .safe && frame.validCaptureRect && scale.isFinite && scale > 0
@@ -70,6 +79,23 @@ extension CGRect {
     }
 }
 
+/// Fixed for the lifetime of a selection and its delivery history.
+package enum OverviewSizing: Sendable {
+    case compact
+    case logicalPoints
+
+    func supports(_ scope: CaptureScope) -> Bool {
+        guard self == .logicalPoints else { return true }
+        let frame = scope.frame
+        // Require a whole-point window on a known native grid. Never round
+        // the origin, resize to a budget, or enlarge an undersampled image.
+        return (scope.scale == 1 || scope.scale == 2)
+            && Int32(exactly: frame.minX) != nil && Int32(exactly: frame.minY) != nil
+            && Int32(exactly: frame.width) != nil && Int32(exactly: frame.height) != nil
+            && scope.nativeSize != nil
+    }
+}
+
 package enum CaptureDestination { case upload, prefill }
 
 package struct CaptureTicket: Sendable {
@@ -79,6 +105,7 @@ package struct CaptureTicket: Sendable {
 }
 
 package struct PreparedCapture: Sendable {
+    package let windowBounds: CGRect
     package let overview: Data
     package let detail: Data?
     package let cropBounds: CGRect?
@@ -92,6 +119,7 @@ package struct PreparedCapture: Sendable {
 @MainActor
 package final class WindowCaptureGate {
     private let selected: CaptureWindow
+    private let overviewSizing: OverviewSizing
     private var sequence: UInt64?
     private var generation: UInt64 = 0
     private var scope: CaptureScope?
@@ -103,7 +131,10 @@ package final class WindowCaptureGate {
     private var delivered: [CaptureDestination: FrameFingerprint] = [:]
     private var fingerprint: FrameFingerprint?
 
-    package init(selected: CaptureWindow) { self.selected = selected }
+    package init(selected: CaptureWindow, overviewSizing: OverviewSizing = .compact) {
+        self.selected = selected
+        self.overviewSizing = overviewSizing
+    }
 
     private func invalidate(keepDeliveries: Bool = false) {
         active = nil
@@ -129,7 +160,7 @@ package final class WindowCaptureGate {
         sequence = serial
         guard next.generation >= generation else { return suspend() }
         generation = next.generation
-        guard next.safe(for: selected) else { return suspend() }
+        guard next.safe(for: selected), overviewSizing.supports(next) else { return suspend() }
         if isSuspended {
             guard resumeRequested else { return }
             isSuspended = false
@@ -170,7 +201,7 @@ package final class WindowCaptureGate {
     package func stage(_ raw: CGImage, ticket: CaptureTicket, crop: CGRect?, speechOnset: Bool,
                        checkpoint: (StageCheckpoint) -> Void = { _ in }) async throws {
         guard active == ticket.id, let sequence, sequence > ticket.sequence else { return }
-        let result = try await CaptureRaster.prepare(raw, scope: ticket.scope, crop: crop)
+        let result = try await CaptureRaster.prepare(raw, scope: ticket.scope, crop: crop, sizing: overviewSizing)
         checkpoint(.prepared)
         guard active == ticket.id else { return }
         let destinations = [CaptureDestination.upload, .prefill].filter {
