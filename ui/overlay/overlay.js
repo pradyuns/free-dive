@@ -26,7 +26,7 @@ const ttlTimers = new Map();
 // into panel-local CSS pixels by subtracting this display's top-left global origin.
 let displayOrigin = { x: 0, y: 0 };
 
-export function setDisplayOrigin(x, y) {
+function setDisplayOrigin(x, y) {
   displayOrigin = { x: finiteNumber(x, 0), y: finiteNumber(y, 0) };
 }
 
@@ -146,7 +146,7 @@ function validId(id) {
   return typeof id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(id);
 }
 
-export function dispatchInkCommand(cmd) {
+function dispatchInkCommand(cmd) {
   if (cmd.op === "clear_ink") {
     if (cmd.target_id != null && !validId(cmd.target_id)) return;
   } else if (cmd.op === "update_checklist_item") {
