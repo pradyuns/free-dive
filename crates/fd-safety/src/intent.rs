@@ -2071,6 +2071,9 @@ mod tests {
             ("Pay it now", PAY, Proceed),
             ("Send it later", SEND, Stop),
             ("Send it tomorrow", SEND, Stop),
+            // Without reliable quotation boundaries, timing may modify the send.
+            ("Send a message to Ben saying lunch tomorrow", SEND, Stop),
+            ("Send a message to Ben saying lunch is ready", SEND, Proceed),
             ("Send it after I review it", SEND, Stop),
             ("Send it once I approve", SEND, Stop),
             ("Send it when I say go", SEND, Stop),
