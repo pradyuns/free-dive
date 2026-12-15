@@ -10,6 +10,14 @@ CHA-16 is staged behind CHA-13. The host executable does not start live capture 
 - Treat busy as backpressure. Reschedule a requested speech refresh after the active capture completes. Processed does not imply a deliverable frame. Each lane can consume an unchanged frame again only on a new scope or a speech refresh. Deduplication tracks local handoff, not provider acknowledgment.
 - Call take at the point of handoff to each consumer. The host resamples policy there. The Swift gate clears pending prefill and upload when policy changes. The bridge must also invalidate already handed-off context, cancel provider work and recheck generation before use. Never persist raw pixels, AX values or encoded frames.
 
+## Overview geometry
+
+`SelectedWindowCapture(selection: window, overviewSizing: .logicalPoints, readScope: reader)` opts in for one selection. The default `.compact` keeps the native aspect ratio with a 1024-pixel long-edge cap and truncates scaled dimensions. Create a fresh selection and discard old consumer context when changing modes. Both modes acquire native pixels, paint masks before resampling and again on each output grid, and keep the optional detail crop at native resolution.
+
+In logical mode, pixel (u, v) maps to global top-left point (windowBounds.minX + u, windowBounds.minY + v). Use the prepared frame’s windowBounds, including negative origins. Only integral origins and positive integral extents representable as signed 32-bit values at 1× or 2× are supported. Native dimensions must fit 16,384 pixels per edge and 40 million pixels total. Unsupported geometry suspends capture, with no rounding or compact fallback. Masks and crop requests may still be fractional. For example, a 1728×1132 capture of an 864×566 point window yields an 864×566 overview instead of 1024×670.
+
+The current Rust Claude adapter describes a whole display. A window-sized JPEG alone cannot establish display identity or authorize display-wide actions. Keep upload blocked until the host can represent the selected region truthfully under the agreed packet and prompt semantics, verify its mapping to the display, and restrict actions to the authorized window. Never substitute window bounds for display metrics or expand capture to fill a display. Check consumer limits separately before handoff. The current adapter requires exact logical dimensions and rounds each edge up to 28-pixel patches, allowing at most 2576 padded pixels per edge and 4784 patches in total. Refuse incompatible frames without rescaling them.
+
 ## Recovery
 
 - A `skipped` attempt delivers neither lane. A Swift `CancellationError` or an invalid optional crop (empty, nonfinite, outside the window or over 2048 native pixels on either axis after outward rounding) discards the attempt. Retry with a fresh capture and a corrected or omitted crop. Never reuse an earlier queued image. Permission and policy checks still apply.

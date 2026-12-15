@@ -14,6 +14,7 @@ struct FrameFingerprint: Equatable, Sendable {
 }
 
 struct CaptureRaster: Sendable {
+    private let windowBounds: CGRect
     private let overview: CGImage
     private let detail: CGImage?
     private let elements: [CaptureElement]
@@ -55,7 +56,7 @@ struct CaptureRaster: Sendable {
     }
 
     func encode() async throws -> PreparedCapture {
-        try PreparedCapture(overview: Self.jpeg(overview), detail: detail.map(Self.jpeg),
+        try PreparedCapture(windowBounds: windowBounds, overview: Self.jpeg(overview), detail: detail.map(Self.jpeg),
                             cropBounds: fingerprint.crop, elements: elements, generation: generation, masks: masks)
     }
 
@@ -68,10 +69,11 @@ struct CaptureRaster: Sendable {
         return data as Data
     }
 
-    static func prepare(_ raw: CGImage, scope: CaptureScope, crop: CGRect?) async throws -> CaptureRaster {
+    static func prepare(_ raw: CGImage, scope: CaptureScope, crop: CGRect?,
+                        sizing: OverviewSizing) async throws -> CaptureRaster {
         let region = scope.frame
-        guard (region.width * scope.scale).rounded() == CGFloat(raw.width),
-              (region.height * scope.scale).rounded() == CGFloat(raw.height) else {
+        guard sizing.supports(scope), let size = scope.nativeSize,
+              size.width == raw.width, size.height == raw.height else {
             throw CaptureFailure.geometry
         }
         if let crop, !crop.validCaptureRect || !region.contains(crop) {
@@ -83,8 +85,14 @@ struct CaptureRaster: Sendable {
         native.draw(raw, in: CGRect(x: 0, y: 0, width: raw.width, height: raw.height))
         paint(masks, on: native, in: region)
         guard let clean = native.makeImage() else { throw CaptureFailure.raster }
-        let ratio = min(1, 1024 / CGFloat(max(raw.width, raw.height)))
-        let overview = try bitmap(max(1, Int(CGFloat(raw.width) * ratio)), max(1, Int(CGFloat(raw.height) * ratio)))
+        let overview: CGContext
+        switch sizing {
+        case .compact:
+            let ratio = min(1, 1024 / CGFloat(max(raw.width, raw.height)))
+            overview = try bitmap(max(1, Int(CGFloat(raw.width) * ratio)), max(1, Int(CGFloat(raw.height) * ratio)))
+        case .logicalPoints:
+            overview = try bitmap(Int(region.width), Int(region.height))
+        }
         overview.draw(clean, in: CGRect(x: 0, y: 0, width: overview.width, height: overview.height))
         paint(masks, on: overview, in: region)
         let small = try freeze(overview)
@@ -107,7 +115,7 @@ struct CaptureRaster: Sendable {
         }
         let fingerprint = FrameFingerprint(overview: small.digest, detail: detail?.digest,
                                            crop: aligned, visibleElements: elements)
-        return CaptureRaster(overview: small.image, detail: detail?.image, elements: elements,
+        return CaptureRaster(windowBounds: region, overview: small.image, detail: detail?.image, elements: elements,
                              generation: scope.generation, masks: masks, fingerprint: fingerprint)
     }
 }

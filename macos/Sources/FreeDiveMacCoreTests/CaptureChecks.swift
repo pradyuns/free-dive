@@ -6,6 +6,7 @@ import ImageIO
 // Only synthetic images and typed, value-free AX evidence enter this test.
 @MainActor
 func checkCapturePolicy() async throws {
+    try await checkOverviewSizing()
     let window = CaptureWindow(id: 12, pid: getpid() + 1)
     let frame = CGRect(x: -880, y: -130, width: 640, height: 400)
     let mask = CGRect(x: -855.25, y: -110.25, width: 56.5, height: 39.5)
@@ -273,4 +274,76 @@ private func checkMask(_ jpeg: Data, width: Int, height: Int, x: Int, y: Int) th
     ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
     let pixels = ctx.data!.assumingMemoryBound(to: UInt8.self)
     precondition(pixels[y * width + x] < 4 && pixels[(height - 2) * width + x] > 250)
+}
+
+@MainActor
+private func checkOverviewSizing() async throws {
+    let window = CaptureWindow(id: 13, pid: getpid() + 1)
+    let bounds = CGRect(x: -1200, y: -650, width: 864, height: 566)
+    let mask = CGRect(x: -1175.25, y: -630.25, width: 56.5, height: 39.5)
+    let crop = CGRect(x: -1195, y: -646, width: 128, height: 80)
+    var scope = CaptureScope(window: window, generation: 1, tab: 42, frame: bounds, scale: 2,
+                             masks: [mask], elements: [], sensitivity: .safe)
+    func image(secret: CGFloat) -> CGImage {
+        let ctx = CGContext(data: nil, width: 1728, height: 1132, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        ctx.setFillColor(gray: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: 1728, height: 1132))
+        ctx.setFillColor(red: secret, green: 0, blue: 0, alpha: 1)
+        ctx.fill(CGRect(x: 49, y: 1013, width: 114, height: 80))
+        return ctx.makeImage()!
+    }
+    var serial: UInt64 = 0
+    @MainActor func observe(_ gate: WindowCaptureGate) {
+        serial += 1
+        gate.observe(scope, sequence: serial)
+    }
+    @MainActor func offer(_ gate: WindowCaptureGate, secret: CGFloat, refresh: Bool = false) async throws {
+        observe(gate)
+        let ticket = gate.begin()!
+        observe(gate)
+        try await gate.stage(image(secret: secret), ticket: ticket, crop: crop, speechOnset: refresh)
+        observe(gate)
+    }
+
+    let compact = WindowCaptureGate(selected: window)
+    try await offer(compact, secret: 0)
+    let original = compact.take(.upload)!
+    try checkMask(original.overview, width: 1024, height: 670, x: 55, y: 45)
+
+    let gate = WindowCaptureGate(selected: window, overviewSizing: .logicalPoints)
+    try await offer(gate, secret: 0)
+    let first = gate.take(.upload)!
+    precondition(first.windowBounds == bounds && first.cropBounds == crop && first.detail == original.detail)
+    try checkMask(first.overview, width: 864, height: 566, x: 45, y: 35)
+    try checkMask(first.detail!, width: 256, height: 160, x: 65, y: 60)
+    try await offer(gate, secret: 1)
+    precondition(gate.take(.upload) == nil && gate.take(.prefill)?.overview == first.overview)
+    try await offer(gate, secret: 1, refresh: true)
+    precondition(gate.take(.upload)?.overview == first.overview)
+
+    for change in 0..<5 {
+        let good = scope
+        switch change {
+        case 0: scope.frame.origin.x += 0.5
+        case 1: scope.frame.size.height += 0.25
+        case 2: scope.scale = 1.5
+        case 3: scope.scale = 0.5
+        default: scope.frame.size.width = 9000
+        }
+        observe(gate)
+        precondition(gate.isSuspended && gate.begin() == nil && gate.take(.prefill) == nil)
+        scope = good
+        observe(gate)
+        precondition(gate.begin() == nil)
+        gate.requestResume()
+        try await offer(gate, secret: 0)
+        precondition(gate.take(.upload) != nil)
+    }
+
+    // At 1x a wide window must retain its full extent beyond the compact cap.
+    scope.scale = 1
+    scope.frame.size = CGSize(width: 1728, height: 1132)
+    try await offer(gate, secret: 0)
+    try checkMask(gate.take(.upload)!.overview, width: 1728, height: 1132, x: 45, y: 35)
 }
