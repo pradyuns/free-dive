@@ -35,7 +35,7 @@ Unknown fields are rejected, both at the top level and inside `event`.
 | `handoff` | | Person took over the step manually. |
 | `prefill_sent` | | Speculative prefix warm-up sent at speech onset. Its output is discarded and never becomes an action. |
 | `prefix_stale` | | The frame or session changed after warm-up, so the warmed prefix was rejected and a full request was sent. |
-| `usage` | `call`, `input_tokens`, `output_tokens`, `cache_write_tokens`, `cache_read_tokens`, `cost_micro_usd` | One provider call. `call` is `warm`, `complete` or `stt`. Token and cost fields are integers or null. Null means the provider did not report it, and the report shows it as unknown. Cost is integer micro-USD. |
+| `usage` | `call`, `input_tokens`, `output_tokens`, `cache_write_tokens`, `cache_read_tokens`, `cost_micro_usd` | One provider call. `call` is `warm`, `complete` or `stt`; any other value is rejected. Token and cost fields are integers or null. Null means the provider did not report it, and the report shows it as unknown. Cost is integer micro-USD. |
 | `transcript_final` | `ref_words`, `word_errors`, `false_trigger` (bool) | Recognizer returned its final transcript. Holds word counts only, never the text. `false_trigger` marks a transcript for audio that held no command. |
 
 The prefill benchmark (`crates/fd-daemon/src/prefill.rs`) adds these four types. `bench::summarize` ignores them, and `fd-daemon prefill report` turns them into cache-hit, wasted-call, cost and recognition summaries.
