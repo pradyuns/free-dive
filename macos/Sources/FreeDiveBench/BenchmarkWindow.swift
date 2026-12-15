@@ -375,7 +375,7 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
     // Only gaps inside the play area count as background.
     private func targetID(for event: NSEvent) -> String? {
         let point = canvas.convert(event.locationInWindow, from: nil)
-        guard CGRect(x: 32, y: 174, width: 536, height: 336).contains(point) else { return nil }
+        guard TargetTrial.playArea.contains(point) else { return nil }
         return trial.targets.first { $0.frame.contains(point) }?.id ?? "background"
     }
 

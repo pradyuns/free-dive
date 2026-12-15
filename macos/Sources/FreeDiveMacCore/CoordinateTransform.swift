@@ -26,6 +26,11 @@ public struct MacCoordinateTransform: Sendable {
         CGPoint(x: point.x, y: primaryDisplayHeight - point.y)
     }
 
+    /// Reflecting a rect about the primary display's midline is its own inverse.
+    public func topLeftRect(fromAppKit rect: CGRect) -> CGRect {
+        appKitRect(fromTopLeft: rect)
+    }
+
     /// Converts top-left logical rect to `AppKit` frame rect.
     public func appKitRect(fromTopLeft rect: CGRect) -> CGRect {
         CGRect(

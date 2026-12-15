@@ -28,8 +28,9 @@ if args == ["--self-test"] {
     checkFixtures()
     exit(0)
 }
-guard args.isEmpty || args == ["--smoke-check"] else {
-    FileHandle.standardError.write(Data("Usage: FreeDiveBench [--seed UINT64] [--voice] [--goals | --self-test | --smoke-check]\n".utf8))
+let probe = args == ["--capture-check"] || args == ["--capture-live"]
+guard args.isEmpty || args == ["--smoke-check"] || probe else {
+    FileHandle.standardError.write(Data("Usage: FreeDiveBench [--seed UINT64] [--voice] [--goals | --self-test | --smoke-check | --capture-check | --capture-live]\n".utf8))
     exit(2)
 }
 
@@ -48,6 +49,21 @@ for (title, action, key) in [
     edit.addItem(withTitle: title, action: action, keyEquivalent: key)
 }
 app.mainMenu = menu
+if probe {
+    let live = args == ["--capture-live"]
+    Task { @MainActor in
+        do {
+            let report = try await CaptureProbe(seed: seed, live: live).run()
+            print(String(decoding: try JSONEncoder().encode(report), as: UTF8.self))
+            exit(0)
+        } catch {
+            let failure = error as? ProbeFailure ?? .capture
+            FileHandle.standardError.write(Data(("Capture probe failed: " + failure.rawValue + "\n").utf8))
+            exit(1)
+        }
+    }
+    app.run()
+}
 let window = BenchmarkWindow(seed: seed, voice: voice)
 if args == ["--smoke-check"] {
     window.smokeCheck()

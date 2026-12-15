@@ -63,3 +63,33 @@ python3 macos/Tests/replay.py "$(swift build --package-path macos --show-bin-pat
 The first command checks 104 seeds, 20 layouts and 100 board attempts per seed, plus form transitions. The second exercises AppKit controls in an offscreen window and emits an example run. The third checks public JSON from normal and voice replays, including intentional wrong commits and review invalidation through an in-process accessibility setter. These tests use local events and menu actions. They cannot establish physical keyboard routing or assistant performance.
 
 For [live comparisons](../PLAN.md#three-spike-benchmarks), reserve unseen seeds and spoken variants before tuning. Compare providers on the same trials, reporting first-try accuracy, verified actions per minute, sample size, median and exploratory p95 for first and later actions separately. Exclude human review time from model latency. Follow with the [broader scenarios](../PLAN.md#5-scenario-backlog--observable-acceptance-criteria), including interruptions and unfamiliar apps.
+
+## Capture and privacy probe
+
+On macOS 14 or later, run these commands from the repository root. The first probe uses offscreen AppKit rendering and requires no screen capture permission. The second briefly shows the synthetic window and a floating test vault. It requires an existing Screen Recording grant for the launching process. A missing grant stops the live test. There is no fallback to desktop capture.
+
+```sh
+swift build --package-path macos -c release --product FreeDiveBench
+bench="$(swift build --package-path macos -c release --show-bin-path)/FreeDiveBench"
+python3 macos/Tests/capture.py "$bench"
+python3 macos/Tests/capture.py "$bench" --capture-live
+"$bench" --capture-live --seed 42
+```
+
+Keep the mouse and keyboard idle during the live run. ScreenCaptureKit selects a single window by process and window ID. The probe has no network sink. The final queue consumer inspects frames in memory and emits aggregate JSON only. It never writes a screenshot, accessibility label or field value. On failure it exits nonzero with a local diagnostic category.
+
+### Reading a result
+
+Each seed evaluates the same nine labels and nine icons in all three paths. A miss means no predicted point or a point outside the requested control. The two visual paths use a simple template matcher calibrated on a different seeded layout, with known fixture row bands. Only the scorer looks up the evaluated target bounds. This is a controlled comparison of image resolutions. It does not measure model comprehension or generalization to other apps.
+
+- **Overview** uses the whole content area at up to 1024 pixels wide.
+- **Crop** uses the fixed play area at backing resolution. It shares the overview capture, so this does not model a second capture request.
+- **AX** reads the fixture buttons' AppKit accessibility labels and screen frames in process. External AX calls, timeouts and cross-process costs remain unmeasured.
+
+All timings are monotonic nanoseconds. `captureNS` includes discovery and the first screenshot. `preparationNS` includes metadata collection and preparing both masked images. Each path’s `elapsedNS` covers locating all 18 controls, excluding calibration and scoring. The AX path measures a separate metadata lookup. These are cold single-window samples. Avoid treating them as streaming or speech-to-action latency.
+
+### Privacy challenges
+
+The controlled app supplies window, tab and secure-focus evidence. A separate panel moves over two known controls. The probe requires nonblack pixels and a matching AX landmark before covering each control. It then checks that both outgoing images are black across the covered area and overlapping landmarks are absent. This protects the background that single-window capture can reveal behind an excluded panel. CI simulates the panel geometry offscreen.
+
+The probe switches to a private tab in the same window and focuses a secure field. Both must discard queued content and block new capture. It also exercises an uncertain snapshot, a generation change with unchanged geometry and a simulated negative-origin display. All challenges must pass before the report is emitted. This tests policy enforcement with synthetic evidence. Discovering arbitrary protected windows and browser tabs in other apps needs separate validation.
