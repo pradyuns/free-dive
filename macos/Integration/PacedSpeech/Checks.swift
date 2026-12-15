@@ -32,7 +32,7 @@ import FreeDiveMacCore
         try turn.append(startNs: 20_000_001, samples: pcm)
         try turn.release()
         var count = 0
-        for try await packet in turn.packets { precondition(packet == pcm); count += 1 }
+        for try await packet in turn.testPackets { precondition(packet == pcm); count += 1 }
         precondition(count == 2 && turn.released)
         turn.cancel()
         precondition(!turn.released)
