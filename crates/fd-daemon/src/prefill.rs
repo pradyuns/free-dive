@@ -691,27 +691,25 @@ pub fn print_report(events: &[BenchEvent]) {
         println!("== {task}");
         if task.starts_with("stt:") {
             print_stt(&evs);
-        } else {
-            print!("{}", bench::summarize(&evs));
-            let stale: Vec<&str> = evs
+            print_cache(&cache_report(&evs));
+            continue;
+        }
+        // The stale case is a different task, so it is never pooled with the paired cases.
+        for (stratum, stale) in [
+            ("paired cases", false),
+            ("stale stress case (frame moves at speech end)", true),
+        ] {
+            let part: Vec<BenchEvent> = evs
                 .iter()
-                .filter(|e| e.event == EventKind::PrefixStale {})
-                .map(|e| e.run_id.as_str())
+                .filter(|e| frame_moves(e.seed) == stale)
+                .cloned()
                 .collect();
-            if !stale.is_empty() {
-                let fresh: Vec<BenchEvent> = evs
-                    .iter()
-                    .filter(|e| !stale.contains(&e.run_id.as_str()))
-                    .cloned()
-                    .collect();
-                println!(
-                    "-- reusable prefix only ({} stale runs excluded)",
-                    stale.len()
-                );
-                print!("{}", bench::summarize(&fresh));
+            if !part.is_empty() {
+                println!("-- {stratum}");
+                print!("{}", bench::summarize(&part));
+                print_cache(&cache_report(&part));
             }
         }
-        print_cache(&cache_report(&evs));
     }
 }
 
@@ -833,6 +831,18 @@ impl Condition {
             Self::Prefill => "prefill",
         }
     }
+}
+
+/// Command case of a vision trial. A trace's `seed` is the trial, so reports can recover it.
+fn vision_case(seed: u64) -> &'static Case {
+    let commands: Vec<&Case> = CASES.iter().filter(|c| c.target.is_some()).collect();
+    commands[seed as usize % commands.len()]
+}
+
+/// In the name case the list moves before speech ends, in every condition, so a warmed
+/// frame is stale and the other arms face the same changed frame.
+fn frame_moves(seed: u64) -> bool {
+    vision_case(seed).name == "name"
 }
 
 fn session_id(salt: u64, condition: Condition, trial: u32) -> u64 {
@@ -958,12 +968,10 @@ async fn vision_trial(
     salt: u64,
     events: &mut Vec<BenchEvent>,
 ) -> Result<(), String> {
-    let commands: Vec<&Case> = CASES.iter().filter(|c| c.target.is_some()).collect();
-    let case = commands[trial as usize % commands.len()];
+    let case = vision_case(trial.into());
     let session = session_id(salt, condition, trial);
     let prefill = matches!(condition, Condition::Prefill);
-    // Prefill trials of the name case move the list before speech ends, so the warmed frame is stale.
-    let stale = prefill && case.name == "name";
+    let stale = frame_moves(trial.into());
     let (warm_max_tokens, complete_max_tokens) = match live.provider {
         Provider::Anthropic { .. } => (0, 1024),
         Provider::OpenRouter { .. } => (1, 1024),
@@ -1915,6 +1923,43 @@ event: message_delta",
             false_triggers, 10,
             "both recognizers transcribe every playback trial"
         );
+    }
+
+    #[test]
+    fn the_frame_moves_for_the_stale_case_whatever_the_condition() {
+        // `frame_moves` takes only the trial seed, so every arm of a trial sees the same frames.
+        let moved: Vec<u64> = (0..8).filter(|&seed| frame_moves(seed)).collect();
+        assert_eq!(moved, vec![2, 6]);
+        assert!((0..8).all(|seed| frame_moves(seed) == (vision_case(seed).name == "name")));
+    }
+
+    #[test]
+    fn committed_traces_split_into_paired_and_stale_strata() {
+        let vision = bench::parse_jsonl(include_str!(
+            "../fixtures/live/cha7-vision-haiku-nemotron.jsonl"
+        ))
+        .unwrap();
+        let part = |task: &str, stale: bool| -> Vec<BenchEvent> {
+            vision
+                .iter()
+                .filter(|e| e.task == task && frame_moves(e.seed) == stale)
+                .cloned()
+                .collect()
+        };
+        let runs = |events: &[BenchEvent]| cache_report(events).commands;
+        let prefill = "prefill:anthropic/claude-haiku-5-5";
+        let cold = "post_speech:anthropic/claude-haiku-5-5";
+        assert_eq!(
+            (runs(&part(prefill, false)), runs(&part(cold, false))),
+            (6, 6)
+        );
+        let paired = cache_report(&part(prefill, false));
+        assert_eq!(
+            (paired.attempted, paired.stale, paired.confirmed),
+            (6, 0, Some(6))
+        );
+        let stale = cache_report(&part(prefill, true));
+        assert_eq!((stale.attempted, stale.stale), (2, 2));
     }
 
     #[test]
