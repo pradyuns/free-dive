@@ -47,18 +47,20 @@ public struct PendingApproval {
         down = nil
         guard origin != .unverified, !held, event.timestamp > armedAt, event.timestamp <= now,
               !SyntheticEventTagging.isTagged(event, magicTag: tag) else { return .waiting }
-        // A release during the reading interval still clears a held Tab.
-        // A press during it must be released before another press can count.
+        // Clicks use presentation time. Each Tab down or up restarts the keyboard
+        // interval, even when the press itself cannot approve.
+        var quietSince = armedAt
         if event.type == .keyDown || event.type == .keyUp {
             guard event.getIntegerValueField(.keyboardEventKeycode) == 48,
                   event.timestamp > lastTabEvent else { return .waiting }
+            quietSince = lastTabEvent
             lastTabEvent = event.timestamp
             let wasHeld = tabHeld
             tabHeld = event.type == .keyDown
             guard tabHeld, !wasHeld else { return .waiting }
         }
         // Gate the event itself, even when a queued press arrives late.
-        guard event.timestamp - armedAt >= 300_000_000 else { return .waiting }
+        guard event.timestamp - quietSince >= 300_000_000 else { return .waiting }
         switch event.type {
         case .keyDown:
             guard ApprovalInput.isFreshTab(event, panelFocused: focused,
