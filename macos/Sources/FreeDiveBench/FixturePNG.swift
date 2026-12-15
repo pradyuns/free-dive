@@ -73,3 +73,24 @@ func checkPNG(_ image: CGImage, seed: UInt64, task: String, index: Int) throws {
         }
     }
 }
+
+// The session fixture is opaque. Exercise alpha separately after all timed pairs.
+func checkTranslucentPNG() throws {
+    guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+          let context = CGContext(data: nil, width: 1728, height: 1132, bitsPerComponent: 8,
+                                  bytesPerRow: 0, space: space,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { throw SessionError.invalid }
+    context.setBlendMode(.copy)
+    for (index, alpha) in [0, 64, 128, 255].enumerated() {
+        context.setFillColor(red: 1, green: 0, blue: 1, alpha: CGFloat(alpha) / 255)
+        context.fill(CGRect(x: index * 432, y: 0, width: 432, height: 1132))
+    }
+    guard let image = context.makeImage() else { throw SessionError.invalid }
+    let source = try rgba(image)
+    let base = try decoded(FixturePNG.appKit.encode(image))
+    let candidate = try decoded(FixturePNG.unfiltered.encode(image))
+    guard source[432 * 4 + 3] == 64, source[864 * 4 + 3] == 128,
+          base.colorSpace == candidate.colorSpace, try rgba(base) == source, try rgba(candidate) == source
+    else { throw SessionError.invalid }
+}

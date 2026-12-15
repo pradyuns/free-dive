@@ -40,6 +40,21 @@ def check_rejections(batch):
         raise ValueError("accepted malformed fixture evidence")
 
 
+def check_wire(bench, flag):
+    peer = Path(__file__).resolve().with_name("png_wire.py")
+    with tempfile.TemporaryDirectory() as tmp:
+        trace = Path(tmp) / "filters.jsonl"
+        host = subprocess.check_output([bench, "--session", flag, peer], text=True, timeout=60,
+                                       env={"FD_M0_PROVIDER": "mock", "PNG_WIRE_TRACE": str(trace)})
+        frames = list(map(json.loads, trace.read_text().splitlines()))
+    observed = [r for r in map(json.loads, host.splitlines()) if r["event"]["type"] == "observed"]
+    require(tuple(dict.fromkeys(r["task"] for r in observed)) == TASKS)
+    require([(run, frame) for run, frame, _ in frames] == [(r["run_id"], r["frame_id"]) for r in observed])
+    for row, (_, frame, types) in zip(observed, frames):
+        if (types == [0]) != (flag == "--mock-png"):
+            raise ValueError(f"{flag} {row['task']} frame {frame} unexpected PNG row filters {types}")
+
+
 def mock(bench, adapter, flag):
     with tempfile.TemporaryDirectory() as tmp:
         trace = Path(tmp) / "mock.jsonl"
@@ -83,6 +98,9 @@ def summarize(label, rows):
 
 
 def main(bench, adapter):
+    for flag in ("--adapter", "--mock-png"):
+        check_wire(bench, flag)
+    print("Wire filters distinguish both encoders on every frame")
     rows = []
     for seed in range(42, 50):
         raw = subprocess.check_output([bench, "--session", "--png-check", "--seed", str(seed)],
@@ -94,8 +112,11 @@ def main(bench, adapter):
         rows.extend(batch)
     require(mock(bench, adapter, "--adapter") == mock(bench, adapter, "--mock-png"))
     print("Both mock sessions matched across all six tasks")
-    summarize("first pair", rows[::30])
-    summarize("later", [r for i, r in enumerate(rows) if i % 30])
+    for label, group in (("first pair", rows[::30]), ("later", [r for i, r in enumerate(rows) if i % 30])):
+        summarize(label, group)
+        for first in (False, True):
+            summarize("  candidate first" if first else "  AppKit first",
+                      [r for r in group if r["candidate_first"] == first])
     for task in TASKS:
         summarize(task, [r for r in rows if r["task"] == task])
 

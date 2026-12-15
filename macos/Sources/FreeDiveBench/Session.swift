@@ -181,6 +181,7 @@ func runSession(seed: UInt64, options: SessionOptions) async throws {
             probe.window.prepareSession(task.1, boardTask: task.0 == "2048")
             try checkPNG(probe.sessionImage(), seed: seed, task: task.0, index: index)
         }
+        try checkTranslucentPNG()
         return
     }
     let adapter = try options.adapter.map { try Candidate(path: $0) }
