@@ -36,6 +36,7 @@ async fn main() {
 
     let driver = MockOsDriver::default();
     let mut memory = FourTierMemory::default();
+    let session = memory.begin_session();
     let vad_barge_in = AtomicBool::new(false);
 
     driver
@@ -50,7 +51,10 @@ async fn main() {
     let frame = driver
         .capture_frame(Some(LogicalPoint::new(420.0, 300.0)), &masks)
         .expect("capture frame");
-    memory.push_hot_frame(frame, true);
+    let policy_generation = frame.policy_generation;
+    memory
+        .push_hot_frame(session, frame, true)
+        .expect("store smoke frame");
 
     // Simulate Gmail Send confirmation gate halting injection before any HID click fires.
     *driver.next_hit_label.lock().unwrap() = Some("Send".into());
@@ -74,7 +78,10 @@ async fn main() {
 
     let tools = desktop_tool_declarations();
     info!(
-        hot_frames = memory.hot_frames().len(),
+        hot_frames = memory
+            .hot_frames(session, policy_generation)
+            .expect("read smoke frames")
+            .len(),
         registered_tools = tools.as_array().map(Vec::len).unwrap_or(0),
         "free-dive headless mock harness smoke check passed"
     );
