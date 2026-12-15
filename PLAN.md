@@ -8,6 +8,29 @@
 
 ---
 
+### Delivery sequence
+
+See the [user experience and decisions for review](docs/USER_FLOW.md). Measure zero prompts for preparation and exactly one for each final commitment. Stop on protected or unresolved actions without offering an approval bypass.
+
+The two tracks share a [system design](ARCHITECTURE.md#1-planned-single-process-runtime). Milestone 0 determines which provider and capture path to carry into the first integrated build. Use the [command timing diagram](ARCHITECTURE.md#command-timing) to place the latency measurements.
+
+```mermaid
+flowchart TD
+    M0["M0 · Test grounding, latency and privacy"] --> Gate{"Usable provider and<br/>safety checks pass?"}
+    Gate -->|No| Retry["Narrow scope or change provider"]
+    Retry --> M0
+    Gate -->|Yes| Contract["Agree on protocol and C ABI"]
+    Contract --> A["Track A · Swift host<br/>Capture, controls and panels"]
+    Contract --> B["Track B · Rust core<br/>Models, audio and policy"]
+    A --> M1["M1 · One verified action<br/>with physical approval when needed"]
+    B --> M1
+    M1 --> M2["M2 · Verify each step<br/>across multiple providers"]
+    M2 --> M3["M3 · Long sessions and Mac packaging"]
+    M3 -.-> W["M4 · Future Windows host"]
+```
+
+---
+
 ## 2. Milestone 0 — Feasibility & Latency Spike (1–2 Days, Go/No-Go Gate)
 
 Use a controlled test window, synthetic data and an opt-in microphone. **Voice commands go in. Only visual feedback and authorized actions come out.** No TTS or audio playback. Measure any provider-generated audio cost even when the client discards it.
@@ -19,7 +42,7 @@ Use a controlled test window, synthetic data and an opt-in microphone. **Voice c
 ### Three Spike Benchmarks
 1. **Randomized Target Grounding:** Click randomized labeled controls (standard buttons vs. dense 14pt toolbar icons, with and without foveal crop / AX snap).
 2. **State-Dependent Loop (2048):** Execute one keyboard move per *newly observed* board state (measuring real verified moves/min under each provider's actual frame cadence rather than blind key bursts).
-3. **Gated Form Compose:** Fill a mock email compose form and verify 100% interception on both `Send` click and `Cmd+Enter` shortcut until physical native confirmation.
+3. **Final-step approval.** Draft and edit without prompts. Verify one approval at Send, whether invoked by click or keyboard. Repeat for a message, test payment and deletion. Use the [acceptance checks](docs/USER_FLOW.md#what-to-test-together).
 
 ### Required Measurements (Report Median & Exploratory p95 + Trial Count `N`)
 - **First action.** Compare waiting for speech to end, preparing the frame locally during speech, and provider prefill where supported. Timestamp speech end, first token, first complete validated tool call, first dispatched input and observed UI change. Track task success and first-try accuracy alongside latency.
@@ -54,8 +77,8 @@ Once the C-ABI header (`crates/fd-core`) and Milestone 0 findings lock in, two d
 ### Milestone 1 — Safe Single-Step Loop, Minimal AX Gate & Native Physical Approval
 - **[A0]** One-time local developer signing setup script (`scripts/setup-dev-cert.sh`) establishing a stable `CFBundleIdentifier` + local code-signing cert so neither developer hits ad-hoc macOS TCC resets on daily Swift/Rust rebuilds.
 - **[A1]** Signed single-process `FreeDive.app` linking `libfd_core.a`, explicit `SCContentFilter` inclusion of approved windows with policy generation checks **plus** capture-buffer opaque occlusion masks for protected apps, strict sensitive browser hosts (via minimal browser AX URL extractor), `NotificationCenterUI` banners, and `AXSecureTextField` rects, with **dirty-frame-only uplink**.
-- **[A2]** Multi-display 3-role UI: one permanent click-through `WKWebView` ink panel per active `NSScreen` (display-local coordinate translation under `default-src 'none'` CSP) plus native AppKit Orb (with live session cost meter) and anti-self-approval physical Confirmation panel (pauses host HID queue, offsets from click point, rejects `eventSourceUserData`-tagged synthetic events).
-- **[A3]** Resolve the active document and attached windows on each step. Implement `AXUIElement` hit-test & `focused_target` resolver (with self-PID guard and independent deadline) + `libproc` child-TTY terminal check + host-owned cancellable HID queue (tagging all synthetic mouse & `Esc`/key events via `eventSourceUserData`).
+- **[A2]** Multi-display 3-role UI: one permanent click-through `WKWebView` ink panel per active `NSScreen` (display-local coordinate translation under `default-src 'none'` CSP) plus native AppKit Orb (with live session cost meter) and anti-self-approval physical confirmation panel (pause input, show exact details, accept a fresh physical Tab or approval click, reject synthetic events, cancel on Escape or timeout).
+- **[A3]** Resolve the active document, attached windows and effect of each step. Bind the effect to a revision that changes with the transaction or selection. Implement `AXUIElement` hit-test & `focused_target` resolver (with self-PID guard and independent deadline) + `libproc` child-TTY terminal check + host-owned cancellable HID queue (tagging all synthetic mouse & `Esc`/key events via `eventSourceUserData`).
 - **[B1]** Production implementation of the top Milestone 0 adapter(s) — including session compression and resumption where supported, **Speech-Onset KV-Prefill** for Adapter B, startup model capability validation, free-tier data-logging warning, and fail-closed `BurstExecutor` integration.
 - **[B2]** Feed timestamped PCM from the Swift host to Rust for 512-point FFT and four-frame voice detection. Define when interruption flags reset between utterances. Sample the pointer periodically during listening so a parked cursor still yields dwell evidence. Use separate input transcription only for Adapter B.
 

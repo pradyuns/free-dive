@@ -6,6 +6,14 @@ Open-source, model-agnostic voice + vision desktop assistant (macOS first, porta
 
 This repository is a scaffold. The Rust tests exercise action policy, approval and model tools against a mock driver. The Swift package includes a panel factory and coordinate checks. Live capture, pixel redaction, physical approval, input injection and model connections are planned. See [the architecture](ARCHITECTURE.md) and [the feasibility tests](PLAN.md).
 
+## System overview
+
+[Walk through a session](docs/USER_FLOW.md) · [Review the payment example](docs/USER_FLOW.md#payment-walkthrough) · [Decisions for review](docs/USER_FLOW.md#decisions-for-review)
+
+[![Planned system showing voice input, filtered desktop context, model adapters, visual feedback and locally authorized actions](docs/system.svg)](docs/system.svg)
+
+Follow the [mock demo](ARCHITECTURE.md#mock-demo), [capture checks](ARCHITECTURE.md#capture-decisions), [approval flow](ARCHITECTURE.md#approval-flow), [speech latency experiment](ARCHITECTURE.md#command-timing) or [implementation roadmap](PLAN.md#delivery-sequence).
+
 ## Workspace Layout
 
 ```text

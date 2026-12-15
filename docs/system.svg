@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 672" width="960" height="672" role="img" aria-labelledby="title desc">
+  <title id="title">Free Dive on macOS — planned system</title>
+  <desc id="desc">The Swift host supplies microphone input and redacted desktop context to Rust. A selected provider returns proposed tools. Validated ink appears on the overlay. Every desktop action passes local policy, with physical confirmation for sensitive actions. The next observation verifies the result.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #152f44 }
+      .label { font-size: 14px; font-weight: 700; letter-spacing: 1.5px }
+      .title { font-size: 21px; font-weight: 650 }
+      .body { font-size: 17px; fill: #3b5569 }
+      .sea { fill: #086b61 }
+      .plum { fill: #564393 }
+      .gold { fill: #884609 }
+      .light { fill: #f6fcff }
+      .muted { fill: #c5dce9 }
+      .wire { fill: none; stroke: #39586d; stroke-width: 2.2; stroke-linejoin: round; marker-end: url(#arrow) }
+      .remote { stroke: #6953ac; marker-end: url(#violet) }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#39586d"/></marker>
+    <marker id="violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#6953ac"/></marker>
+  </defs>
+
+  <rect width="960" height="672" rx="18" fill="#f6f9fc"/>
+  <text x="32" y="43" font-size="25" font-weight="700">Free Dive / macOS</text>
+  <text x="928" y="41" text-anchor="end" class="label" fill="#39586d">PLANNED SYSTEM</text>
+
+  <!-- The signed app is one process. The selected model can run elsewhere. -->
+  <rect x="26" y="68" width="592" height="575" rx="18" fill="#fff" stroke="#b9cbd7" stroke-width="1.5"/>
+  <text x="50" y="101" class="label">ON THE MAC  /  ONE SIGNED APP</text>
+  <text x="594" y="101" text-anchor="end" class="label sea">SWIFT HOST</text>
+  <g fill="#e6f6f1" stroke="#9bcfc3">
+    <rect x="66" y="124" width="248" height="101" rx="10"/>
+    <rect x="330" y="124" width="264" height="101" rx="10"/>
+  </g>
+  <g transform="translate(84 147)">
+    <text y="6" class="title sea">Desktop context</text>
+    <text y="34" class="body">Filter windows, mask</text>
+    <text y="56" class="body">pixels and check AX data</text>
+  </g>
+  <g transform="translate(348 147)">
+    <text y="6" class="title sea">Voice commands</text>
+    <text y="34" class="body">Opt-in microphone</text>
+    <text y="56" class="body">and pointer timing</text>
+  </g>
+  <path class="wire" d="M190 225V270"/>
+  <path class="wire" d="M462 225V270"/>
+  <text x="326" y="253" text-anchor="middle" class="body">C ABI</text>
+
+  <rect x="66" y="274" width="528" height="136" rx="12" fill="#17384f"/>
+  <text x="86" y="302" class="label muted">RUST CORE</text>
+  <text x="86" y="335" class="title light">Session and model adapters</text>
+  <text x="86" y="362" class="body muted">Bind speech to the pointer, select context</text>
+  <text x="86" y="386" class="body muted">and validate returned tool calls.</text>
+
+  <!-- The request and response arrows cross the provider boundary. -->
+  <rect x="733" y="124" width="202" height="286" rx="12" fill="#f0ecfc" stroke="#c4b8ed"/>
+  <text x="751" y="154" class="label plum">PROVIDER</text>
+  <text x="751" y="185" class="title plum">Choose one</text>
+  <text x="751" y="219" class="body" font-weight="650">A · Realtime</text>
+  <text x="751" y="243" class="body">Audio + images</text>
+  <path d="M751 262H917" stroke="#c4b8ed"/>
+  <text x="751" y="291" class="body" font-weight="650">B · Vision</text>
+  <text x="751" y="315" class="body">Text + images</text>
+  <text x="751" y="345" class="body">Local or hosted</text>
+  <text x="751" y="367" class="body">recognition first</text>
+  <path class="wire remote" d="M594 311H729"/>
+  <path class="wire remote" d="M733 382H598"/>
+  <g text-anchor="middle" class="body plum">
+    <text x="663" y="297">Context</text>
+    <text x="663" y="368">Tool calls</text>
+  </g>
+
+  <!-- Only the local gate may authorize desktop input. -->
+  <path class="wire" d="M190 410V454"/>
+  <path class="wire" d="M462 410V454"/>
+  <text x="202" y="440" class="body">Action</text>
+  <text x="474" y="440" class="body">Ink</text>
+  <rect x="66" y="458" width="248" height="81" rx="10" fill="#fff2da" stroke="#e3bb75"/>
+  <text x="84" y="489" class="title gold">Local action gate</text>
+  <text x="84" y="517" class="body">Ask only at commitment</text>
+  <path class="wire" d="M190 539V567"/>
+  <rect x="66" y="571" width="248" height="48" rx="10" fill="#e6f6f1" stroke="#9bcfc3"/>
+  <text x="190" y="602" class="title sea" text-anchor="middle">Authorized input</text>
+  <rect x="390" y="458" width="204" height="161" rx="10" fill="#e6f6f1" stroke="#9bcfc3"/>
+  <text x="408" y="489" class="title sea">Visual overlay</text>
+  <text x="408" y="517" class="body">Click-through text,</text>
+  <text x="408" y="540" class="body">drawings and lists</text>
+  <path d="M408 560H576" stroke="#9bcfc3"/>
+  <text x="408" y="591" class="body sea" font-weight="650">No voice playback</text>
+  <path class="wire" stroke-dasharray="5 5" d="M66 595H45V175H62"/>
+
+  <g transform="translate(652 478)">
+    <text class="label gold">FINAL COMMITMENT</text>
+    <text y="35" class="title">Physical approval</text>
+    <text y="65" class="body">Review the details. Press</text>
+    <text y="88" class="body">Tab or click to approve.</text>
+    <text y="111" class="body">Recheck before dispatch.</text>
+    <path d="M0 144H36" stroke="#39586d" stroke-width="2" stroke-dasharray="5 5"/>
+    <text x="46" y="150" class="body">Observe the result</text>
+  </g>
+</svg>

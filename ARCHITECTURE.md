@@ -8,28 +8,32 @@
 
 Development and release will use one signed Swift app linking the Rust core over a versioned C ABI. Today `fd-daemon` runs the mock driver only. The diagram shows the intended integration.
 
+[![Planned system showing the Swift host, Rust core, chosen provider and separate paths for visual feedback and authorized input](docs/system.svg)](docs/system.svg)
+
+The dashed line shows the next desktop observation. A completed input event alone does not establish that the application did what the user asked. AX refers to macOS Accessibility, which supplies evidence about focus, windows and controls.
+
+### Mock demo
+
+Run `cargo run -p fd-daemon` to trace this path today. The [smoke runner](crates/fd-daemon/src/main.rs) supplies the proposed click and a simulated Send button. It exits with the prompt pending. No model connection, screen permission or real email is involved.
+
 ```mermaid
-flowchart LR
-    subgraph APP["FreeDive.app — Signed Native macOS Host (Swift)"]
-        SCK["ScreenCaptureKit + Opaque Pixel Redactor"]
-        MIC["Opt-in CoreAudio Mic Capture"]
-        AX["AXUIElement Hit-Test, Focus Lookup & Menu Crawler"]
-        HID["Serial Cancellable HID Queue + Tagged CGEventTap Monitor"]
-        P1["Panel 1: Permanent Click-Through WKWebView (Strict CSP Ink Only)"]
-        P2["Panel 2: Native AppKit Top-Center Status Orb"]
-        P3["Panel 3: Native AppKit Physical Confirmation Panel"]
-    end
-
-    subgraph RUST["libfd_core.a — Portable Rust Core"]
-        PROTO["fd-protocol (Geometry, InkCommand vs. HostUiCommand, OsDriver)"]
-        SAFE["fd-safety (Fail-Closed Step Classifier, Domain/Bundle Rules, Input Ledger)"]
-        EXEC["fd-executor (Step-by-Step Authorizer)"]
-        MEM["fd-memory (Bounded Hot Ring, Warm Ledger, Redacted Keyframe Vault)"]
-        AUD["fd-audio (Spectral Features, VAD Persistence Gate & Contiguous Deictic Dwell Resolver)"]
-        MOD["fd-models (Adapter A: Omni-WS | Adapter B: Vision + Streaming STT)"]
-    end
-
-    APP <-->|"In-Process Versioned C-ABI (Dev & Release)"| RUST
+sequenceDiagram
+    participant D as fd-daemon
+    participant E as fd-executor
+    participant S as fd-safety
+    participant M as Mock driver
+    D->>M: Set the hit label to Send
+    D->>E: Propose one click
+    E->>M: Read the active window group
+    M-->>E: Process and root window
+    E->>S: Classify the click
+    S->>M: Resolve the control under the pointer
+    M-->>S: Send button in scope
+    S-->>E: Yellow, confirmation required
+    E->>M: Request a prompt with a host-only nonce
+    E-->>D: ConfirmationRequired
+    D->>M: Check the input log
+    M-->>D: Zero injected steps
 ```
 
 ### Current Scaffold vs. Planned Implementation
@@ -48,15 +52,53 @@ Start with an explicit list of allowed windows in `SCContentFilter`. Keep the ov
 
 Before capture, record the window inventory, protected bounds, active tab and field sensitivity with a `policy_generation`. Recheck before encoding and sending each overview or crop. Drop uncertain frames, queued uploads and speculative context if the generation, window set, geometry or sensitivity changes. Refresh the filter and masks before resuming. Apply the same policy to AX metadata. A tab switch or an editor opening a secret can leave the window ID unchanged.
 
+### Capture decisions
+
+The same checks apply to overview frames, detail crops and the accessibility metadata that accompanies them. The planned host repeats the final check for queued requests, including speculative prefill.
+
+```mermaid
+flowchart TD
+    A["Record window, tab and field state"] --> B{"Can the host determine<br/>what is safe to share?"}
+    B -->|Yes| C["Capture allowed windows only"]
+    C --> D["Mask protected regions<br/>and filter AX metadata"]
+    D --> E{"Policy still current<br/>before encoding?"}
+    E -->|Yes| F["Encode the redacted frame"]
+    F --> G{"Still current at upload?"}
+    G -->|Yes| H["Send approved context"]
+    B -->|No| X["Drop affected data and<br/>invalidate queued context"]
+    E -->|No| X
+    G -->|No| X
+    X --> Y["Refresh policy before retrying"]
+```
+
 These checks reduce risk. They cannot prove that no transient state occurred between observations. Exclude content whose sensitivity cannot be established and test with synthetic fixtures in Milestone 0.
 
 ## 3. Action authorization and ink
 
-- **Scope.** One serialized `BurstExecutor` serves a host session. Pin the process and root document for a burst. Refresh the host-provided set of attached menus, sheets and popovers before each step. A different document or process, failed lookup, missing element identity or secure field blocks that step. Check both drag endpoints before requiring confirmation for a cross-window drag. The live host must recheck identity at dispatch.
-- **Keyboard.** `TypeText` requires recognized text focus and rejects control characters and Unicode line/paragraph separators. `ShortcutKey` is a closed enum shared with the host. Only bare arrows can proceed without a shortcut prompt, subject to target policy.
-- **Confirmation.** Yellow stops the burst and blocks subsequent bursts. The executor stores the exact step, intent, window group and target evidence under a random single-use nonce visible only to the host. A matching host decision consumes it. Approval rechecks interrupts, scope, control identity and risk before dispatching just that step. Discard the remaining plan. The host must rotate element IDs when context changes and cancel on interruption, timeout or panel closure. Only verified local physical input may approve. Voice may cancel.
-- **Limits.** The classifier uses English keywords and separates intent from the target label. It can miss icon-only controls, translations and generic labels such as OK in a delete dialog. The fallback for ambiguous controls with sensitive intent is incomplete. Test contextual recognition before enabling real sensitive workflows. Direct `AXPress` remains planned and requires a typed step, live menu-path resolution and the same classifier and confirmation flow.
+- **Scope.** One serialized `BurstExecutor` serves a host session. Pin the process and root document for a burst. Refresh the host-provided set of attached menus, sheets and popovers before each step. A different document or process, failed lookup, missing element identity or secure field blocks that step. Check both drag endpoints. Crossing into an attached window alone does not require a prompt. The live host must recheck identity at dispatch.
+- **Keyboard.** `TypeText` requires recognized text focus and rejects control characters and Unicode line/paragraph separators. `ShortcutKey` is a closed enum shared with the host. Classify the live command binding. Tab navigation, formatting and editing run silently. Enter requires approval when it sends a message.
+- **Confirmation.** Only a final external or destructive commitment is yellow. Yellow stops the burst and blocks subsequent bursts. The executor stores the exact step, intent, window group and target evidence under a random single-use nonce visible only to the host. A matching host decision consumes it. Approval rechecks interrupts, scope, control identity and risk before dispatching just that step. Discard the remaining plan. The host must rotate element IDs when context changes and cancel on interruption, timeout or panel closure. Only a fresh physical Tab press in the active native panel or a click on its approval control may approve. Voice may cancel. Bind approval to the precise effect and its revision, including recipient, content, amount or selection.
+- **Limits.** The host must establish the effect of the exact step independently of the model. A label alone cannot establish whether a control opens a dialog or commits a change. The mock uses example bindings. A real resolver for app-specific commands, icons, translated controls and generic OK buttons is still planned. Unknown effects and private fields stop automation without an approval prompt. Direct `AXPress` remains planned and requires a typed step, live menu-path resolution and the same classifier and confirmation flow.
 - **Ink.** Only the trusted host can issue `HostUiCommand`. The model supplies bounded primitives with validated IDs. Global logical shape coordinates map through the SVG viewBox. Only the container moves into display-local coordinates. The renderer uses DOM constructors and text content under the page CSP.
+
+### Approval flow
+
+See the [user flow and payment example](docs/USER_FLOW.md). This is the [executor's](crates/fd-executor/src/lib.rs) decision for one proposed step. The tests simulate a trusted host response. Verifying physical input belongs to the planned native panel.
+
+```mermaid
+flowchart TD
+    A["Resolve this step and its target"] --> B{"Effect?"}
+    B -->|Private or unknown| Stop["Stop without dispatch"]
+    B -->|Reversible| Run["Check target and dispatch once"]
+    B -->|Final commitment| P["Pause new bursts<br/>Show exact details"]
+    P --> Q{"Host decision"}
+    Q -->|Cancel| Stop
+    Q -->|Physical Tab or click| R{"Same target<br/>and details?"}
+    R -->|No| Stop
+    R -->|Yes| Run
+```
+
+An interruption or failed dispatch check stops the step. A wrong nonce leaves the original request pending. A matching decision consumes the nonce, even if revalidation fails. If the host cannot dismiss its prompt, the executor refuses further bursts until session restart. Only a normal green step can continue the original burst.
 
 ## 4. Provider experiments
 
@@ -73,3 +115,38 @@ Verify endpoint capabilities at startup. Compare providers on the same tasks and
 At speech onset, prepare an approved frame and AX context while transcription runs. Compare local preparation alone, upload after speech ends and speculative prefix warming where supported. Only enable a paid warm-up with user opt-in. Reuse an unchanged prefix only if the model supports it and the minimum cacheable length is met. Discard speculative output and stale context. No action is authorized by prefill.
 
 This can shorten the first action. Later actions still need fresh observations. Report time to first token, complete validated call, dispatch and observed effect separately. Record cache hits, false triggers and total cost including discarded requests. Throughput alone cannot predict task completion time. See [Milestone 0](PLAN.md) for the benchmark.
+
+### Command timing
+
+This planned Adapter B experiment overlaps work with speech. The example assumes local transcription and a green action. Separately record any approval wait for sensitive actions. Compare against an identical run that starts context preparation after speech ends.
+
+```mermaid
+sequenceDiagram
+    participant H as Mac host
+    participant C as Rust core
+    participant P as Provider
+    H->>C: Speech starts
+    par Recognize the command
+        H->>C: Stream mic samples and pointer times
+        C->>C: Build partial transcript
+    and Prepare visual context
+        H->>C: Filtered frame and AX evidence
+        opt User opted in and provider supports prefill
+            C->>P: Warm eligible prefix
+        end
+    end
+    H->>C: Speech ends, start first-action timer
+    C->>C: Finalize transcript and check context
+    alt Verified prefix is still reusable
+        C->>P: Complete request using cached prefix
+    else Stale or unavailable
+        H->>C: Supply current approved context
+        C->>P: Send full request
+    end
+    P-->>C: First token
+    P-->>C: Complete proposed action
+    C->>C: Validate tool and authorize step
+    C->>H: Dispatch authorized input
+    H-->>C: Observe effect, stop first-action timer
+    Note over H,P: Time each later step from its own fresh observation
+```
