@@ -7,7 +7,7 @@ Sources: CHA-6 (PR #7, `docs/m0/CHA-6-results.md`) and CHA-7 (PR #5, `docs/m0/CH
 ## Test order for CHA-10
 
 1. **Claude Haiku 5.5 + speech-to-text.** Tied with Sonnet on accuracy in the vision-only runs (no misses for either), and the cheapest per response.
-2. **GPT Realtime 2.1** through OpenRouter. It heard speech and was 9 of 10 correct on its screen. It costs about 18–23× more per response than Haiku plus one transcription.
+2. **GPT Realtime 2.1** through OpenRouter. It heard speech and was 9 of 10 correct on its screen at 1 fps under the old rule (13 of 15 across both frame rates). It costs about 18–23× more per response than Haiku plus one transcription.
 3. **Claude Sonnet 5.5 + speech-to-text.** Fallback if Haiku misses on harder screens.
 4. **Nemotron 3.5 Super VL + speech-to-text,** only if clicks snap to accessibility elements. It is fastest in the vision-only runs, but missed 3 of 48 under the old rule.
 5. **Gemini 3.8 Live** through OpenRouter, only after its coordinate units and interruption path are settled.
@@ -39,7 +39,7 @@ Sources: CHA-6 (PR #7, `docs/m0/CHA-6-results.md`) and CHA-7 (PR #5, `docs/m0/CH
 | Claude Haiku 5.5 | Vision only, with the reference transcript, on the CHA-7 screens. Half the steps are the same later "Click Close" step. | 48/48 under the old position-only rule. 18/18 on a separate strict re-check with the fixed runner. |
 | Claude Sonnet 5.5 | Vision only, as above | 30/30 under the old rule |
 | Nemotron 3.5 Super VL | Vision only, as above. It always answers in a 0–1000 grid, so every click is converted. | 45/48 converted, under the old rule |
-| GPT Realtime 2.1 | Heard synthetic speech on the CHA-6 screen. Clicks are in logical points, with no conversion. | 9/10 under the old rule. Strict accuracy isn't established by the committed traces. |
+| GPT Realtime 2.1 | Heard synthetic speech on the CHA-6 screen. Clicks are in logical points, with no conversion. | 9/10 at 1 fps under the old rule (4/5 at 3 fps, 13/15 across both rates). Strict accuracy isn't established by the committed traces. |
 | Gemini 3.8 Live | Heard synthetic speech on the CHA-6 screen. Units are mixed: at 1 fps, 8 clicks came normalized (0–1000) and 2 in logical points; across both frame rates, 26 of 30 were normalized. | 2/10 as sent and 10/10 converted at 1 fps, under the old rule |
 
 ### Latency
