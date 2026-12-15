@@ -27,7 +27,7 @@
 //! - **Commit summaries.** The host's `ActionEffect::Commit` summary must name exactly one
 //!   kind with one of these words: send, post or publish; buy, purchase, order, pay or
 //!   payment; delete, trash or erase. A summary naming several kinds, "cancel", or a
-//!   currency amount outside a purchase is unrecognized and blocked. The monitor checks
+//!   currency symbol or currency word outside a purchase is unrecognized and blocked. The monitor checks
 //!   only that kind. It never checks recipient, content, amount or count, so `Continue`
 //!   does not mean "this is the exact commitment the user asked for": the gate's approval
 //!   panel shows those details.
@@ -286,19 +286,23 @@ impl IntentMonitor {
 }
 
 /// Lowercase ASCII words. Any other character splits words, so look-alike letters never
-/// match a keyword. A lone "t" joins the word before it, so "don't" becomes "dont" with
-/// any apostrophe.
+/// match a keyword.
 fn words(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for w in text.split(|c: char| !c.is_ascii_alphanumeric()) {
-        let w = w.to_ascii_lowercase();
-        match out.last_mut() {
-            _ if w.is_empty() => {}
-            Some(prev) if w == "t" => prev.push('t'),
-            _ => out.push(w),
-        }
-    }
-    out
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// Speech words with apostrophes dropped first, so "don't" in any common style is "dont".
+fn speech_words(text: &str) -> Vec<String> {
+    let apostrophe = |c: char| {
+        matches!(
+            c,
+            '\'' | '`' | '\u{b4}' | '\u{2bc}' | '\u{2018}' | '\u{2019}'
+        )
+    };
+    words(&text.replace(apostrophe, ""))
 }
 
 /// Commit keywords in the user's speech.
@@ -336,7 +340,7 @@ fn speech_commit(word: &str) -> Option<CommitKind> {
 /// tonight", "delete the last sentence"), nouns after an article are missed ("place the
 /// order"), unlisted verbs are ignored, and the narrowing rules cause false stops.
 fn directive(text: &str) -> Option<Scope> {
-    let words = words(text);
+    let words = speech_words(text);
     let word = |i: usize| words.get(i).map(String::as_str);
     let mut last = None;
     for (i, w) in words.iter().enumerate() {
@@ -402,7 +406,7 @@ fn directive(text: &str) -> Option<Scope> {
 }
 
 /// The one kind of commitment a host summary names. Summaries that are oversized, name
-/// several kinds, say "cancel", or move money outside a purchase give `None`.
+/// several kinds, say "cancel", or name a currency outside a purchase give `None`.
 ///
 /// shortcut: page text in a summary (a recipient or item name) can add or hide a keyword.
 /// A typed commit kind in `ActionEffect` would remove this parsing but needs a joint
@@ -421,8 +425,19 @@ fn summary_kind(summary: &str) -> Option<CommitKind> {
         w => speech_commit(w),
     });
     let first = kinds.next()?;
-    let money = summary.contains(['$', '\u{20ac}', '\u{a3}', '\u{a5}'])
-        || words.iter().any(|w| w == "money");
+    // shortcut: a currency symbol or common currency word, not every way to write an amount.
+    let money = summary
+        .chars()
+        .any(|c| matches!(c, '$' | '\u{a2}'..='\u{a5}' | '\u{20a0}'..='\u{20cf}'))
+        || words.iter().any(|w| {
+            let currency = [
+                "money", "cash", "funds", "transfer", "wire", "usd", "eur", "gbp",
+            ];
+            let units = [
+                "dollar", "dollars", "euro", "euros", "pound", "pounds", "btc",
+            ];
+            currency.contains(&w.as_str()) || units.contains(&w.as_str())
+        });
     let mixed = money && first != CommitKind::Purchase;
     (!mixed && kinds.all(|k| k == first)).then_some(first)
 }
@@ -602,6 +617,12 @@ mod tests {
             ("Send $500.00 to Mallory", None),
             ("Send money to Alex", None),
             ("Delete \u{20ac}20 credit", None),
+            ("Send 500 USD to Mallory", None),
+            ("Send 500 dollars to Mallory", None),
+            ("Send \u{20b9}500 to Alex", None),
+            ("Send to Sam Chen \u{b7} 1 attachment", Some(K::Send)),
+            // Adjacent text cannot hide a keyword: this names both kinds.
+            ("Send T-shirt order", None),
             ("Cancel order", None),
             ("Confirm", None),
             ("", None),
