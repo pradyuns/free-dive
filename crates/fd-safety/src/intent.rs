@@ -379,6 +379,13 @@ fn calendar_ordinal(word: &str) -> bool {
         && matches!(&word[digits.len()..], "st" | "nd" | "rd" | "th")
 }
 
+fn is_weekday(word: &str) -> bool {
+    matches!(
+        word,
+        "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday"
+    )
+}
+
 /// Check both sides of the verb. A trailing "now" cannot override an earlier condition.
 /// Avoid treating a count ("once"), location ("at work") or format ("in English")
 /// as a delay.
@@ -415,7 +422,7 @@ fn delay_at(ws: &[&str], i: usize) -> bool {
             next,
             Some("morning" | "afternoon" | "evening" | "week" | "month" | "year" | "weekend")
         ),
-        "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday" => true,
+        day if is_weekday(day) => true,
         "in" if matches!(
             ws.get(i + 2).copied(),
             Some("parts" | "copies" | "languages")
@@ -503,7 +510,14 @@ fn timing_correction(text: &str) -> bool {
     ) {
         rest = &rest[1..];
     }
-    matches!(rest.first().copied(), Some("not" | "never"))
+    // These fragments also introduce unrelated sentences like "on Monday I have a call".
+    let fragment = match rest {
+        ["on" | "by" | "next", day] if is_weekday(day) => true,
+        ["by", "tomorrow"] | ["in", "a", "week"] | ["a", "bit" | "little", "later"] => true,
+        _ => false,
+    };
+    fragment
+        || matches!(rest.first().copied(), Some("not" | "never"))
         || (!rest.is_empty() && delay_at(rest, 0) && !timing_aside(&tokens))
         || (matches!(rest.first().copied(), Some("in"))
             && (1..rest.len()).any(|i| delay_at(rest, i)))
@@ -1877,6 +1891,13 @@ mod tests {
                 "when I say go",
                 "not now",
                 "in a few minutes",
+                "on Monday",
+                "by Friday",
+                "by tomorrow",
+                "next Monday",
+                "in a week",
+                "a bit later",
+                "a little later",
             ] {
                 let mut m = monitor_after(request);
                 let planned = m.epoch();
@@ -1992,6 +2013,11 @@ mod tests {
             "this week is busy",
             "at 5 I have a call",
             "later versions are fine",
+            "on Monday I have a call",
+            "by Friday the report will be ready",
+            "next Monday works for the meeting",
+            "in a week we have a meeting",
+            "a little later I have a call",
         ] {
             for (request, effect) in [
                 ("Send it", commit(SEND)),
