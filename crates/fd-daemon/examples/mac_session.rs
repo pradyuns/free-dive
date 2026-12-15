@@ -1,10 +1,6 @@
 //! Mac fixture replay. Apply the stricter whole-command contract before CHA-4
 //! computes milestone distributions, without changing other providers' reports.
-#[allow(dead_code)]
-#[path = "../src/bench.rs"]
-mod bench;
-
-use bench::{ActionKind::*, BenchEvent, EventKind::*, FailureCode};
+use fd_daemon::bench::{self, ActionKind::*, BenchEvent, EventKind::*, FailureCode};
 use std::{collections::BTreeMap, io::Read, process::ExitCode};
 
 fn passed(rows: &[BenchEvent]) -> bool {
