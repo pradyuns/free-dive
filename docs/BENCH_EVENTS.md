@@ -33,6 +33,15 @@ Unknown fields are rejected, both at the top level and inside `event`.
 | `effect_observed` | | Expected change seen. Stops the step timer. |
 | `step_failed` | `reason` | Attempt ended. `reason` uses the `AbortReason` encoding, such as `"unexpected_window_change"`. |
 | `handoff` | | Person took over the step manually. |
+| `session_ready` | | Provider session configured. Here `t_ns` counts from the connection attempt, so it is the setup time. |
+| `recognized` | | Provider detected the end of speech. |
+| `tool_rejected` | `reason` | Complete tool call that was not dispatched. `reason` is `invalid`, `wrong_target`, `mille_hit` (misses in logical points but hits when read as thousandths of the screen), `superseded` (newer speech started while the response was open) or `before_correction` (call for a command the person then corrected). |
+| `response_cancelled` | | Provider cancelled a response, for example on barge-in. |
+| `usage` | `input_text_tokens`, `input_audio_tokens`, `input_image_tokens`, `cached_input_tokens`, `output_text_tokens`, `output_audio_tokens`, `micro_usd`, `audio_out_micro_usd` (all u64) | Provider-reported tokens for one response, priced in integer micro-USD. |
+| `session_cost` | `micro_usd`, `duration_ms` (u64) | Cumulative session cost reported by OpenRouter, sent after a response or at close. The last one is the session total. |
+| `audio_discarded` | `ms` (u64) | Response audio received and dropped unplayed. |
+
+The last seven types come from the realtime provider benchmark (`crates/fd-daemon/src/realtime.rs`). `bench::summarize` ignores them. `fd-daemon realtime summarize <file>` reads them for setup time, recognition, frame age and cost.
 
 ## What the report counts
 

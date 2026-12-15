@@ -52,6 +52,36 @@ pub enum EventKind {
         reason: AbortReason,
     },
     Handoff {},
+    /// Provider session configured. `t_ns` counts from the connection attempt.
+    SessionReady {},
+    /// Provider detected the end of speech.
+    Recognized {},
+    /// Complete tool call that was not dispatched.
+    ToolRejected {
+        reason: crate::realtime::RejectReason,
+    },
+    /// Provider cancelled a response, for example on barge-in.
+    ResponseCancelled {},
+    /// Provider-reported token usage for one response, priced in integer micro-USD.
+    Usage {
+        input_text_tokens: u64,
+        input_audio_tokens: u64,
+        input_image_tokens: u64,
+        cached_input_tokens: u64,
+        output_text_tokens: u64,
+        output_audio_tokens: u64,
+        micro_usd: u64,
+        audio_out_micro_usd: u64,
+    },
+    /// Cumulative session cost reported by OpenRouter; the last one is the session total.
+    SessionCost {
+        micro_usd: u64,
+        duration_ms: u64,
+    },
+    /// Response audio received and dropped unplayed, in milliseconds of 24 kHz PCM16.
+    AudioDiscarded {
+        ms: u64,
+    },
 }
 
 /// The `ActionStep` kind tag, so typed text and coordinates never reach the log.
