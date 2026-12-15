@@ -54,9 +54,8 @@ final class ReviewPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
     private var pending: PendingApproval?
-    private var heldTab = false
-    private var heldMouse = false
-    private var pressed: CGRect?
+    private let clock: () -> UInt64
+    private let tabDown: () -> Bool
     private var expiry: Task<Void, Never>?
     private var completion: ((ApprovalDecision) -> Void)?
     private let verify: (CGEvent) -> GestureOrigin
@@ -64,7 +63,11 @@ final class ReviewPanel: NSPanel {
     private let tag: Int64
 
     init?(effect: ReviewEffect, target: CGRect, visible: CGRect, tag: Int64,
-          currentRevision: @escaping () -> Int, verify: @escaping (CGEvent) -> GestureOrigin = { _ in .unverified }) {
+          currentRevision: @escaping () -> Int, verify: @escaping (CGEvent) -> GestureOrigin = { _ in .unverified },
+          clock: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+          tabDown: @escaping () -> Bool = { CGEventSource.keyState(.hidSystemState, key: 48) }) {
+        self.clock = clock
+        self.tabDown = tabDown
         let size = ApprovalCue.size
         guard let frame = ApprovalPlacement.frame(target: target, visible: visible, size: size) else { return nil }
         self.tag = tag
@@ -91,10 +94,10 @@ final class ReviewPanel: NSPanel {
             return
         }
         self.completion = completion
-        heldTab = CGEventSource.keyState(.hidSystemState, key: 48)
-        heldMouse = CGEventSource.buttonState(.hidSystemState, button: .left)
-        let now = DispatchTime.now().uptimeNanoseconds
-        pending = PendingApproval(revision: revision, armedAt: now, expires: now + 10_000_000_000)
+        displayIfNeeded()
+        let now = clock()
+        pending = PendingApproval(revision: revision, armedAt: now, expires: now + 10_000_000_000,
+                                  tabHeld: tabDown())
         expiry = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(10)) } catch { return }
             self?.cancelReview()
@@ -117,31 +120,30 @@ final class ReviewPanel: NSPanel {
         cancelReview()
     }
 
+    override func cancelOperation(_ sender: Any?) { cancelReview() }
+
     override func sendEvent(_ event: NSEvent) {
         guard pending != nil else { return super.sendEvent(event) }
-        if event.type == .keyDown && event.keyCode == 53 { return cancelReview() }
-        if event.type == .keyUp && event.keyCode == 48 { heldTab = false; return }
-        let mouse = [.leftMouseDown, .leftMouseUp, .leftMouseDragged].contains(event.type)
-        guard mouse || event.type == .keyDown else { return super.sendEvent(event) }
-        if !mouse && event.keyCode != 48 { return cancelReview() }
-        // Window coordinates are bottom-left AppKit points. A click must
-        // begin and end on the same control. Never approve an intervening drag.
-        let point = event.locationInWindow
-        if event.type == .leftMouseDown {
-            if ApprovalCue.cancel.contains(point) { return cancelReview() }
-            pressed = [ApprovalCue.action, ApprovalCue.hint].first { $0.contains(point) }
+        switch event.type {
+        case .keyDown:
+            guard event.keyCode == 48 else { return cancelReview() } // Includes Escape.
+        case .keyUp:
+            guard event.keyCode == 48 else { return super.sendEvent(event) }
+        case .leftMouseDown:
+            if ApprovalCue.cancel.contains(event.locationInWindow) { return cancelReview() }
+        case .leftMouseUp, .leftMouseDragged:
+            break
+        default:
+            return super.sendEvent(event)
         }
-        if event.type == .leftMouseDragged { pressed = nil }
-        let inside = mouse && pressed?.contains(point) == true
-        if event.type == .leftMouseUp { pressed = nil }
-        let held = mouse ? heldMouse : heldTab
-        if event.type == .leftMouseUp { heldMouse = false }
+        // Only a fresh down on the action can start a click. A button held
+        // before presentation has no such down, even if released elsewhere.
+        // Consume drags here so AppKit tracking cannot swallow the release.
         guard let cg = event.cgEvent else { return cancelReview() }
-        let result = pending?.receive(cg, now: DispatchTime.now().uptimeNanoseconds,
-                                      revision: currentRevision(), focused: isKeyWindow && event.window === self,
-                                      origin: verify(cg), held: held, inside: inside, tag: tag)
-        if let result, result == .approved || result == .simulated { return finish(result) }
-        if result == .cancelled { return cancelReview() }
-        if mouse && !inside { super.sendEvent(event) }
+        let result = pending?.receive(cg, now: clock(), revision: currentRevision(),
+                                      focused: isKeyWindow && event.window === self,
+                                      origin: verify(cg), held: false,
+                                      inside: ApprovalCue.action.contains(event.locationInWindow), tag: tag)
+        if let result, result != .waiting { finish(result) }
     }
 }

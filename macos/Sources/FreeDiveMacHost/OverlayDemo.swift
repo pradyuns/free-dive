@@ -148,10 +148,7 @@ final class OverlayDemo: NSObject, NSWindowDelegate {
 
     @objc private func requestReview() {
         guard let effect = draft.commit, let screen = window.screen else { return show(.paused) }
-        // Reserve a footer below the visible draft for native approval.
-        let slot = CGRect(x: draftArea.bounds.maxX - ApprovalCue.size.width, y: 0,
-                          width: ApprovalCue.size.width, height: 1)
-        let anchor = window.convertToScreen(draftArea.convert(slot, to: nil))
+        let anchor = window.convertToScreen(draftArea.convert(draftArea.bounds, to: nil))
         show(.approval)
         let expected = revision
         // Fixture events can only resolve to .simulated, never .approved.

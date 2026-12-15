@@ -11,8 +11,8 @@ The demo shows a sample window and temporary desktop overlays. It uses no microp
 ## Try the session
 
 1. Choose Email and try the simulated reply **Chandhan**. Both choices should remain. Choose **The first one** or click a contact. Selecting a recipient never sends anything. **Change** should invalidate the current review. Try **Neither of these** to pause.
-2. For a send, look for an amber Bloom and a Tab cue below the draft. Press a fresh Tab or click Send. Only a simulated result should appear. Repeat with a message, a long draft, payment and deletion. Scroll a long draft to read it in place. Draft-only should stop after choosing a recipient without asking for approval. Use **Restart** to repeat a scenario.
-3. Repeat with a held Tab, a modified Tab, a mouse release over the button after pressing elsewhere, Escape, loss of focus and a ten-second timeout. None should complete. Ordinary Tab navigation outside the panel must keep working.
+2. For a send, look for an amber Bloom and a Tab cue below the draft. The cue moves above the full draft if space below is tight. Wait at least 300 ms, then press a fresh Tab or click Send. Only a simulated result should appear. Repeat with a message, a long draft, payment and deletion. Scroll a long draft to read it in place. Draft-only should stop after choosing a recipient without asking for approval. Use **Restart** to repeat a scenario.
+3. Repeat with a held Tab, a modified Tab, a mouse release over the button after pressing elsewhere, Escape, loss of focus and a ten-second timeout. None should complete. The Tab hint is informational. A press during the first 300 ms cannot complete even if the release happens later. Release a held mouse button outside the panel, then try a fresh click. Even a small drag should discard the click and allow a fresh attempt. Ordinary Tab navigation outside the panel must keep working.
 4. Try **Take over**, **Private**, **Unverified** and **Stop**. No approval should survive. Stop hides the strip and removes ink. The sample window stays open for another run.
 5. Choose **Annotate** to test click-through ink. With two displays, move the sample window to a display left of or below the primary, then annotate again. Test the popover near both screen edges and disconnect the display during review. Check Reduce Motion with Bloom active.
 
@@ -24,7 +24,7 @@ swift run --package-path macos FreeDiveMacHost --overlay-check
 node --test ui/overlay/overlay.test.mjs
 ```
 
-The second command needs a Mac window server. It lays out native controls and runs the local renderer inside hidden WebKit panels. It checks each attached display, the CSP-loaded entry point, literal text, coordinate translation and clearing. No system input is posted. The developer modes load the checkout's ui/overlay directory. A signed release needs bundled resources.
+The second command needs a Mac window server. It lays out native controls, briefly makes a transparent review panel key for in-process fixture events, and runs the local renderer inside hidden WebKit panels. It checks each attached display, the CSP-loaded entry point, literal text, coordinate translation and clearing. No system input is posted. The developer modes load the checkout's ui/overlay directory. A signed release needs bundled resources.
 
 ## Before connecting the executor
 

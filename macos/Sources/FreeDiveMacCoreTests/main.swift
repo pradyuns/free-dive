@@ -72,41 +72,70 @@ for y in [-198, 610] {
 }
 precondition(ApprovalPlacement.frame(target: .zero, visible: screen, size: .zero) == nil)
 
-let request = PendingApproval(revision: 7, armedAt: 100, expires: 200)
-@MainActor func decision(_ event: CGEvent, now: UInt64 = 150, revision: Int = 7,
+let draft = CGRect(x: -1200, y: -180, width: 580, height: 260)
+let cue = CGSize(width: 270, height: 100)
+let above = ApprovalPlacement.frame(target: draft, visible: screen, size: cue)!
+precondition(above.minY == draft.maxY + 8 && above.maxX == draft.maxX)
+precondition(ApprovalPlacement.frame(target: draft, visible: draft.insetBy(dx: -10, dy: -80), size: cue) == nil)
+
+let request = PendingApproval(revision: 7, armedAt: 100, expires: 500_000_000)
+@MainActor func decision(_ event: CGEvent, now: UInt64 = 400_000_000, revision: Int = 7,
               origin: GestureOrigin = .physical, held: Bool = false, inside: Bool = true) -> ApprovalDecision {
     var pending = request
     return pending.receive(event, now: now, revision: revision, focused: true,
                            origin: origin, held: held, inside: inside, tag: tag)
 }
+tab.timestamp = 300_000_100
 precondition(decision(tab) == .waiting) // tagged
 let fresh = CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: true)!
 fresh.flags = []
-fresh.timestamp = 125
+fresh.timestamp = 1_000_100
+precondition(decision(fresh) == .waiting)
+fresh.timestamp = 300_000_099
+precondition(decision(fresh) == .waiting)
+fresh.timestamp = 300_000_100
+precondition(decision(fresh, now: 300_000_099) == .waiting)
 precondition(decision(fresh, held: true) == .waiting)
 precondition(decision(fresh, origin: .unverified) == .waiting)
 precondition(decision(fresh, revision: 8) == .cancelled)
-precondition(decision(fresh, now: 200) == .cancelled)
+precondition(decision(fresh, now: 500_000_000) == .cancelled)
 precondition(decision(fresh) == .approved)
 precondition(decision(fresh, origin: .fixture) == .simulated)
+// Only a trusted release can clear a Tab held across presentation.
+let release = CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: false)!
+release.timestamp = 1_000_100
+for origin in [GestureOrigin.unverified, .physical] {
+    var held = PendingApproval(revision: 7, armedAt: 100, expires: 500_000_000, tabHeld: true)
+    precondition(held.receive(release, now: 2_000_000, revision: 7, focused: true, origin: origin,
+                              held: false, inside: false, tag: tag) == .waiting)
+    let result = held.receive(fresh, now: 400_000_000, revision: 7, focused: true, origin: .physical,
+                              held: false, inside: false, tag: tag)
+    precondition(result == (origin == .physical ? .approved : .waiting))
+}
 var lostFocus = request
 for focused in [false, true] {
-    precondition(lostFocus.receive(fresh, now: 150, revision: 7, focused: focused, origin: .physical,
+    precondition(lostFocus.receive(fresh, now: 400_000_000, revision: 7, focused: focused, origin: .physical,
                                    held: false, inside: false, tag: tag) == .cancelled)
 }
 let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left)!
 let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: .zero, mouseButton: .left)!
-down.timestamp = 110
-up.timestamp = 120
+up.timestamp = 320_000_000
 down.flags = []
 up.flags = []
 down.setIntegerValueField(.mouseEventClickState, value: 1)
 up.setIntegerValueField(.mouseEventClickState, value: 1)
 precondition(decision(up) == .waiting)
+var earlyClick = request
+down.timestamp = 1_000_100
+for event in [down, up] {
+    precondition(earlyClick.receive(event, now: 400_000_000, revision: 7, focused: true,
+                                    origin: .physical, held: false, inside: true, tag: tag) == .waiting)
+}
+down.timestamp = 310_000_000
 for accepted in [true, false] {
     var pending = request
     @MainActor func input(_ event: CGEvent, inside: Bool = true) -> ApprovalDecision {
-        pending.receive(event, now: 140, revision: 7, focused: true,
+        pending.receive(event, now: 400_000_000, revision: 7, focused: true,
                         origin: .physical, held: false, inside: inside, tag: tag)
     }
     precondition(input(down) == .waiting)
@@ -115,10 +144,10 @@ for accepted in [true, false] {
 }
 for origin in [GestureOrigin.fixture, .physical, .unverified] {
     var pending = request
-    let first = pending.receive(down, now: 140, revision: 7, focused: true, origin: origin,
+    let first = pending.receive(down, now: 400_000_000, revision: 7, focused: true, origin: origin,
                                 held: false, inside: true, tag: tag)
     precondition(first == .waiting)
-    let result = pending.receive(up, now: 140, revision: 7, focused: true, origin: .fixture,
+    let result = pending.receive(up, now: 400_000_000, revision: 7, focused: true, origin: .fixture,
                                  held: false, inside: true, tag: tag)
     precondition(result == (origin == .fixture ? .simulated : .waiting))
 }
@@ -127,7 +156,7 @@ precondition(decision(fresh) == .waiting)
 SyntheticEventTagging.tag(down, magicTag: tag)
 var syntheticClick = request
 for event in [down, up] {
-    precondition(syntheticClick.receive(event, now: 140, revision: 7, focused: true, origin: .physical,
+    precondition(syntheticClick.receive(event, now: 400_000_000, revision: 7, focused: true, origin: .physical,
                                         held: false, inside: true, tag: tag) == .waiting)
 }
 print("All FreeDiveMacCore invariant checks passed.")
