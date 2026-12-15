@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/fd-protocol",
+    "crates/fd-core",
     "crates/fd-safety",
     "crates/fd-memory",
     "crates/fd-audio",
