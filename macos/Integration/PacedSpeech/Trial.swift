@@ -26,13 +26,18 @@ import FreeDiveMacCore
         for argument in CommandLine.arguments.dropFirst() {
             let fields = argument.split(separator: ":")
             guard fields.count == 2, let id = Int(fields[0]), id >= 0,
-                  ["release", "silence", "cancel"].contains(fields[1]) else { throw SpeechPackets.Failure.invalid }
+                  ["release", "silence", "cancel", "truncate", "task-cancel"].contains(fields[1]) else { throw SpeechPackets.Failure.invalid }
             let mode = fields[1]
             var bytes = try Data(contentsOf: URL(fileURLWithPath: "\(id).pcm"))
             guard !bytes.isEmpty, bytes.count.isMultiple(of: 2) else { throw SpeechPackets.Failure.invalid }
             let speechNs = UInt64(bytes.count) * 31_250
             bytes.append(Data(count: (640 - bytes.count % 640) % 640))
             bytes.append(Data(count: mode == "silence" ? 32_000 : 4_480))
+            let expectedSamples = bytes.count / 2
+            if mode == "truncate" {
+                // Simulate a dropped suffix, retaining only complete packets.
+                bytes = bytes.prefix((bytes.count / 1280) * 640)
+            }
             let turn = SpeechPackets()
             let recognition = Task {
                 try await turn.transcript(locale: Locale(identifier: "en-US"), hints: hints)
@@ -46,13 +51,26 @@ import FreeDiveMacCore
                 let samples = bytes[offset..<(offset + 640)].withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
                 try turn.append(startNs: stamp, samples: samples)
             }
+            if mode == "truncate" {
+                do {
+                    try turn.release(expectedSamples: expectedSamples)
+                    fatalError("accepted a truncated turn")
+                } catch SpeechPackets.Failure.invalid {}
+                if case .success = await recognition.result { fatalError("truncation returned text") }
+                continue
+            }
+            if mode == "task-cancel" {
+                recognition.cancel()
+                if case .success = await recognition.result { fatalError("cancelled task returned text") }
+                continue
+            }
             if mode == "cancel" {
                 turn.cancel()
                 if case .success = await recognition.result { fatalError("cancel returned a transcript") }
                 print("cancelled", id)
                 continue
             }
-            try turn.release()
+            try turn.release(expectedSamples: expectedSamples)
             let release = now()
             let text = try await recognition.value
             let ready = now()

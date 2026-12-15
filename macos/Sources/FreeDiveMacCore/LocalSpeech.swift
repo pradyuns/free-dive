@@ -8,6 +8,7 @@ package final class SpeechPackets: @unchecked Sendable {
     private enum State { case open, released, cancelled }
     private let lock = NSLock()
     private var state = State.open
+    private var failure: Failure?
     private var previous: UInt64?
     private var count = 0
     private var claimed = false
@@ -23,7 +24,8 @@ package final class SpeechPackets: @unchecked Sendable {
 
     fileprivate func claim() throws {
         try lock.withLock {
-            guard !claimed, state != .cancelled else { throw Failure.invalid }
+            if let failure { throw failure }
+            guard !claimed else { throw Failure.invalid }
             claimed = true
         }
     }
@@ -32,10 +34,13 @@ package final class SpeechPackets: @unchecked Sendable {
         try lock.withLock {
             guard state == .open, samples.count == 320, count < 1000,
                   startNs <= UInt64.max - 20_000_000 else { throw invalidate(.invalid) }
-            // ListeningDelivery already corrects stamp jitter. Allow clock drift
-            // (128 ppm) plus rounding, never a missing packet.
+            // ListeningDelivery slews by at most 8 ns per sample of the prior
+            // callback. Between packet starts we can cross its entire 4096
+            // samples plus up to 319 more, still under one sample period.
             if let previous {
-                guard startNs > previous, (19_997_439...20_002_561).contains(startNs - previous)
+                let tolerance: UInt64 = (4096 + 319) * 8
+                guard startNs > previous,
+                      ((20_000_000 - tolerance)...(20_000_000 + tolerance)).contains(startNs - previous)
                 else { throw invalidate(.invalid) }
             }
             guard case .enqueued = channel.continuation.yield(samples)
@@ -45,9 +50,11 @@ package final class SpeechPackets: @unchecked Sendable {
         }
     }
 
-    package func release() throws {
+    /// Count from the independent source timeline, including explicit final
+    /// packet padding. Never derive this from successfully delivered packets.
+    package func release(expectedSamples: Int) throws {
         try lock.withLock {
-            guard state == .open, count > 0 else { throw invalidate(.invalid) }
+            guard state == .open, count > 0, count * 320 == expectedSamples else { throw invalidate(.invalid) }
             state = .released
             channel.continuation.finish()
         }
@@ -59,6 +66,7 @@ package final class SpeechPackets: @unchecked Sendable {
 
     private func invalidate(_ failure: Failure) -> Failure {
         state = .cancelled
+        self.failure = self.failure ?? failure
         channel.continuation.finish(throwing: failure)
         return failure
     }
