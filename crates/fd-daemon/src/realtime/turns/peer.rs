@@ -54,6 +54,8 @@ pub(super) async fn serve(
     model: &Model,
     pcm: &[i16],
     persistent: bool,
+    manual: bool,
+    press: tokio::sync::mpsc::Sender<()>,
 ) -> Result<Value> {
     let mut connections = 0;
     let mut images = 0;
@@ -81,7 +83,11 @@ pub(super) async fn serve(
                 },
             )
             .await?;
-            expect(&mut ws, session_update(model)).await?;
+            let mut update = session_update(model);
+            if manual {
+                update["session"]["audio"]["input"]["turn_detection"] = Value::Null;
+            }
+            expect(&mut ws, update).await?;
             connections += 1;
             tokio::time::sleep(Duration::from_millis(SETUP_MS)).await;
             emit(&mut ws, json!({"type":"session.updated"})).await?;
@@ -92,7 +98,7 @@ pub(super) async fn serve(
         images += 1;
         let mut audio = pcm.to_vec();
         let n = pcm.len().div_ceil(CHUNK);
-        audio.resize((n + SILENCE) * CHUNK, 0);
+        audio.resize((n + if manual { 0 } else { SILENCE }) * CHUNK, 0);
         for (i, samples) in audio.chunks_exact(CHUNK).enumerate() {
             if i == n / 2 {
                 expect_image(ws, state).await?;
@@ -105,15 +111,32 @@ pub(super) async fn serve(
             )
             .await?;
             chunks += 1;
-            if i == 0 {
+            if i == 0 && !manual {
                 emit(ws, json!({"type":"input_audio_buffer.speech_started"})).await?;
             }
         }
         let id = format!("r{turn}");
-        emit(ws, json!({"type":"input_audio_buffer.speech_stopped"})).await?;
+        if manual {
+            expect(ws, json!({"type":"input_audio_buffer.commit"})).await?;
+            emit(
+                ws,
+                json!({"type":"input_audio_buffer.committed","item_id":format!("u{turn}")}),
+            )
+            .await?;
+            expect(ws, json!({"type":"response.create"})).await?;
+        } else {
+            emit(ws, json!({"type":"input_audio_buffer.speech_stopped"})).await?;
+        }
         emit(ws, json!({"type":"response.created","response":{"id":id}})).await?;
         if persistent && turn == 2 {
             // Same coordinates as the current button. Geometry alone cannot reject this.
+            if manual && !model.text_output {
+                emit(
+                    ws,
+                    json!({"type":"response.output_audio.delta","response_id":"r1","delta":"AAA="}),
+                )
+                .await?;
+            }
             emit(ws, call(1)).await?;
             emit(ws, done(1)).await?;
         }
@@ -125,12 +148,25 @@ pub(super) async fn serve(
         emit(ws, call(turn)).await?;
         let cancel = turn == 1;
         if cancel {
-            emit(ws, json!({"type":"input_audio_buffer.speech_started"})).await?;
+            if manual {
+                // The harness drives a local button press after sending arguments.
+                press.send(()).await?;
+                if !model.text_output {
+                    emit(ws, json!({"type":"response.output_audio.delta","response_id":id,"delta":"AAA="})).await?;
+                }
+            } else {
+                emit(ws, json!({"type":"input_audio_buffer.speech_started"})).await?;
+            }
+            if manual {
+                // Put completion on the wire without waiting for cancellation.
+                emit(ws, done(turn)).await?;
+            }
             expect(ws, json!({"type":"response.cancel","response_id":id})).await?;
             cancels += 1;
         }
-        // Completion races the cancellation even though the client already sent cancel.
-        emit(ws, done(turn)).await?;
+        if !manual || !cancel {
+            emit(ws, done(turn)).await?;
+        }
         expect(
             ws,
             json!({"type":"conversation.item.create","item":{"type":"function_call_output",
@@ -153,4 +189,47 @@ pub(super) async fn serve(
         json!({"connections":connections,"images":images,"pcm_chunks":chunks,
         "cancels":cancels,"verified":verified}),
     )
+}
+
+#[tokio::test]
+async fn early_release_clears_partial_audio_without_request_or_injection() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let model = &MODELS[0];
+    let pcm = [7; CHUNK * 4];
+    let client = async {
+        let mut session = Session::connect(&listener, model, Endpoint::Release(1)).await?;
+        let mut board = Board::default();
+        let (_press, mut resume) = tokio::sync::mpsc::channel(1);
+        let result = session
+            .command(&mut board, &pcm, Duration::from_millis(1), &mut resume)
+            .await;
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "release truncated speech"
+        );
+        assert!(board.driver.injected_steps.lock().unwrap().is_empty());
+        session.ws.close(None).await?;
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let peer = async {
+        let mut ws = tokio_tungstenite::accept_async(listener.accept().await?.0).await?;
+        let mut update = session_update(model);
+        update["session"]["audio"]["input"]["turn_detection"] = Value::Null;
+        expect(&mut ws, update).await?;
+        emit(&mut ws, json!({"type":"session.updated"})).await?;
+        expect_image(&mut ws, 0).await?;
+        expect(&mut ws, audio_append(&pcm[..CHUNK])).await?;
+        expect(&mut ws, json!({"type":"input_audio_buffer.clear"})).await?;
+        emit(&mut ws, json!({"type":"input_audio_buffer.cleared"})).await?;
+        assert!(matches!(
+            ws.next().await.transpose()?,
+            Some(Message::Close(_))
+        ));
+        Ok::<_, Box<dyn Error>>(())
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(client, peer)
+    })
+    .await??;
+    Ok(())
 }

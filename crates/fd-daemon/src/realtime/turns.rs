@@ -1,13 +1,18 @@
 //! `fd-daemon realtime turns` compares reconnecting and persistent WebSockets locally.
 //! Uses the benchmark's macOS say/afconvert speech cache. No account or device needed.
 //! Each JSON line describes one model configuration and connection strategy. Both
-//! send the same PCM, silence and PNGs. The second command is superseded after
-//! arguments arrive. Only the persistent peer also replays that retired response.
+//! send the same speech and PNGs. With --explicit-end each VAD run is paired
+//! with a simulated button release at the final PCM chunk. The manual protocol
+//! is a loopback hypothesis only. No live provider compatibility is implied.
+//! The harness supersedes command two after sending arguments. Only the
+//! persistent peer also replays that retired response.
 //!
 //! setup_us covers the handshake through session.updated (including a scripted 25 ms
-//! delay), null on reuse. speech_us spans initial image through last speech chunk.
-//! vad_us through observed_us are offsets from that chunk, ending at the send of
-//! the changed screen. elapsed_us excludes setup. total_us includes setup and
+//! delay), null on reuse. pre_speech_us spans initial image to first audio send,
+//! included in speech_us which ends at the last speech chunk. From that chunk,
+//! vad_us or commit_ack_us measures endpoint acknowledgment, verified_us marks
+//! verified mock injection, and observed_us marks the changed screen send.
+//! elapsed_us excludes setup. total_us includes setup and
 //! excludes close. Only report a run after the peer verifies the entire exchange.
 //! Local timing measures session reuse and the scripted VAD tail, not inference.
 use super::*;
@@ -27,6 +32,13 @@ const IMAGES: [&[u8]; 4] = [
 const BUTTONS: [&str; 4] = ["Save", "Share", "Export", "Archive"];
 const COMMANDS: usize = 4;
 const SILENCE: usize = SILENCE_DURATION_MS as usize / 20;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Endpoint {
+    Vad,
+    // Fixture button-up position, independent of silence within the speech.
+    Release(usize),
+}
 
 fn observation(state: usize) -> Value {
     image_item(&format!(
@@ -111,16 +123,27 @@ fn completed_call<'a>(
 
 struct Session {
     ws: Ws,
+    endpoint: Endpoint,
     retired: HashSet<String>,
     calls: HashSet<String>,
 }
 
 impl Session {
-    async fn connect(listener: &TcpListener, model: &Model) -> Result<Self> {
+    async fn connect(listener: &TcpListener, model: &Model, endpoint: Endpoint) -> Result<Self> {
         let request = model_request(&format!("ws://{}/", listener.local_addr()?), model)?;
-        let ws = open_session(request, model).await?;
+        let ws = match endpoint {
+            Endpoint::Vad => open_session(request, model).await?,
+            Endpoint::Release(_) => {
+                let (mut ws, _) = tokio_tungstenite::connect_async(request).await?;
+                let mut update = session_update(model);
+                update["session"]["audio"]["input"]["turn_detection"] = Value::Null;
+                send(&mut ws, &update).await?;
+                ws
+            }
+        };
         let mut session = Self {
             ws,
+            endpoint,
             retired: HashSet::new(),
             calls: HashSet::new(),
         };
@@ -153,7 +176,12 @@ impl Session {
         Ok(event)
     }
 
-    async fn stream_input(&mut self, state: usize, pcm: &[i16], pace: Duration) -> Result<Instant> {
+    async fn stream_input(
+        &mut self,
+        state: usize,
+        pcm: &[i16],
+        pace: Duration,
+    ) -> Result<(Instant, Instant)> {
         let image = observation(state);
         send(&mut self.ws, &image).await?;
 
@@ -162,10 +190,16 @@ impl Session {
         let mut speech_end = None;
         let mut started = false;
         let mut i = 0;
-        while i < n + SILENCE {
+        let end = match self.endpoint {
+            Endpoint::Vad => n + SILENCE,
+            Endpoint::Release(at) if at > 0 && at <= n => at,
+            Endpoint::Release(_) => return Err("invalid release position".into()),
+        };
+        let mut first_audio = None;
+        while i < end {
             tokio::select! {
                 event = self.next() => {
-                    if started || event?["type"] != "input_audio_buffer.speech_started" {
+                    if self.endpoint != Endpoint::Vad || started || event?["type"] != "input_audio_buffer.speech_started" {
                         return Err("unexpected event during input".into());
                     }
                     started = true;
@@ -179,23 +213,51 @@ impl Session {
                         let samples = &pcm[i * CHUNK..pcm.len().min((i + 1) * CHUNK)];
                         chunk[..samples.len()].copy_from_slice(samples);
                     }
+                    first_audio.get_or_insert_with(Instant::now);
                     send(&mut self.ws, &audio_append(&chunk)).await?;
                     i += 1;
                     if i == n { speech_end = Some(Instant::now()); }
                 }
             }
         }
-        if !started {
-            self.expect("input_audio_buffer.speech_started").await?;
+        match self.endpoint {
+            Endpoint::Vad => {
+                if !started {
+                    self.expect("input_audio_buffer.speech_started").await?;
+                }
+                self.expect("input_audio_buffer.speech_stopped").await?;
+            }
+            Endpoint::Release(_) if i < n => {
+                // Only an offline fixture knows that speech remains after release.
+                send(&mut self.ws, &json!({"type":"input_audio_buffer.clear"})).await?;
+                self.expect("input_audio_buffer.cleared").await?;
+                return Err("release truncated speech".into());
+            }
+            Endpoint::Release(_) => {
+                send(&mut self.ws, &json!({"type":"input_audio_buffer.commit"})).await?;
+                self.expect("input_audio_buffer.committed").await?;
+            }
         }
-        self.expect("input_audio_buffer.speech_stopped").await?;
-        speech_end.ok_or_else(|| "empty speech".into())
+        Ok((
+            first_audio.ok_or("empty speech")?,
+            speech_end.ok_or("empty speech")?,
+        ))
     }
 
-    async fn command(&mut self, board: &mut Board, pcm: &[i16], pace: Duration) -> Result<Stages> {
+    async fn command(
+        &mut self,
+        board: &mut Board,
+        pcm: &[i16],
+        pace: Duration,
+        resume: &mut tokio::sync::mpsc::Receiver<()>,
+    ) -> Result<Stages> {
         let start = Instant::now();
-        let speech_end = self.stream_input(board.state, pcm, pace).await?;
+        let (first_audio, speech_end) = self.stream_input(board.state, pcm, pace).await?;
         let recognized = Instant::now();
+        let manual = self.endpoint != Endpoint::Vad;
+        if manual {
+            send(&mut self.ws, &json!({"type":"response.create"})).await?;
+        }
         let created = self.expect("response.created").await?;
         let created_at = Instant::now();
         let id = created["response"]["id"]
@@ -210,17 +272,32 @@ impl Session {
         let mut first = None;
         let mut arguments = None;
         loop {
-            let event = self.next().await?;
+            // A new button press is local input, never a server VAD event in
+            // manual mode. Prefer it even when a completion is already readable.
+            let event = tokio::select! {
+                biased;
+                Some(()) = resume.recv(), if manual && !cancelled => None,
+                event = self.next() => {
+                    let event = event?;
+                    if !manual && !cancelled && event["type"] == "input_audio_buffer.speech_started" {
+                        None
+                    } else {
+                        Some(event)
+                    }
+                },
+            };
+            let Some(event) = event else {
+                cancelled = true;
+                send(
+                    &mut self.ws,
+                    &json!({"type":"response.cancel","response_id":id}),
+                )
+                .await?;
+                continue;
+            };
             match event["type"].as_str() {
-                Some("input_audio_buffer.speech_started") if !cancelled => {
-                    // Supersession is terminal even if completion wins the cancel race.
-                    cancelled = true;
-                    send(
-                        &mut self.ws,
-                        &json!({"type":"response.cancel","response_id":id}),
-                    )
-                    .await?;
-                }
+                // Never play provider audio. In-flight output can outlive a press.
+                Some("response.output_audio.delta") if event["response_id"] == id => {}
                 Some("response.output_item.added") if event["response_id"] == id => {
                     first.get_or_insert_with(Instant::now);
                 }
@@ -235,7 +312,9 @@ impl Session {
                     self.retired.insert(id.into());
                     let mut stages = Stages {
                         speech_us: us(speech_end - start),
-                        vad_us: us(recognized - speech_end),
+                        pre_speech_us: us(first_audio - start),
+                        vad_us: (!manual).then(|| us(recognized - speech_end)),
+                        commit_ack_us: manual.then(|| us(recognized - speech_end)),
                         created_us: us(created_at - speech_end),
                         first_output_us: first.map(|t| us(t - speech_end)),
                         arguments_us: arguments.map(|t| us(t - speech_end)),
@@ -277,7 +356,9 @@ fn us(d: Duration) -> u64 {
 #[derive(serde::Serialize)]
 struct Stages {
     speech_us: u64,
-    vad_us: u64,
+    pre_speech_us: u64,
+    vad_us: Option<u64>,
+    commit_ack_us: Option<u64>,
     created_us: u64,
     first_output_us: Option<u64>,
     arguments_us: Option<u64>,
@@ -288,11 +369,18 @@ struct Stages {
     elapsed_us: u64,
 }
 
-async fn compare(model: &Model, pcm: &[i16], persistent: bool, pace: Duration) -> Result<Value> {
+async fn compare(
+    model: &Model,
+    pcm: &[i16],
+    persistent: bool,
+    pace: Duration,
+    endpoint: Endpoint,
+) -> Result<Value> {
     if pcm.len() <= CHUNK {
         return Err("need at least two speech chunks".into());
     }
     let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let (press, mut resume) = tokio::sync::mpsc::channel(1);
     let client = async {
         let mut board = Board::default();
         let mut socket = None;
@@ -300,16 +388,17 @@ async fn compare(model: &Model, pcm: &[i16], persistent: bool, pace: Duration) -
         for command in 0..COMMANDS {
             let start = Instant::now();
             let setup = if socket.is_none() {
-                socket = Some(Session::connect(&listener, model).await?);
+                socket = Some(Session::connect(&listener, model, endpoint).await?);
                 Some(us(start.elapsed()))
             } else {
                 None
             };
             let session = socket.as_mut().unwrap();
-            let stages = session.command(&mut board, pcm, pace).await?;
+            let stages = session.command(&mut board, pcm, pace, &mut resume).await?;
             let total = us(start.elapsed());
             rows.push(json!({
                 "command": command + 1,
+                "position": if command == 0 {"first"} else {"later"},
                 "setup_us": setup,
                 "stages": stages,
                 "total_us": total,
@@ -323,28 +412,43 @@ async fn compare(model: &Model, pcm: &[i16], persistent: bool, pace: Duration) -
         }
         Ok::<_, Box<dyn Error>>(rows)
     };
-    let server = peer::serve(&listener, model, pcm, persistent);
+    let server = peer::serve(
+        &listener,
+        model,
+        pcm,
+        persistent,
+        endpoint != Endpoint::Vad,
+        press,
+    );
     let (rows, wire) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::try_join!(client, server)
     })
     .await??;
     Ok(
         json!({"model":model.slug,"mode":if persistent {"persistent"} else {"reconnect"},
-        "transport":"offline-loopback","scripted_setup_ms":peer::SETUP_MS,"wire":wire,"commands":rows}),
+        "transport":"offline-loopback",
+        "endpoint":if endpoint == Endpoint::Vad {"server_vad"} else {"explicit_release"},
+        "scripted_setup_ms":peer::SETUP_MS,"wire":wire,"commands":rows}),
     )
 }
 
 pub(super) async fn cli(args: &[String]) -> Result<()> {
-    if !args.is_empty() {
-        return Err("usage: fd-daemon realtime turns".into());
+    if !args.is_empty() && args != ["--explicit-end"] {
+        return Err("usage: fd-daemon realtime turns [--explicit-end]".into());
     }
     let pcm = command_audio(Path::new("target/realtime/audio"), "Click the blue button.")?;
+    let mut endpoints = vec![Endpoint::Vad];
+    if !args.is_empty() {
+        endpoints.push(Endpoint::Release(pcm.len().div_ceil(CHUNK)));
+    }
     for model in &MODELS {
         for persistent in [false, true] {
-            println!(
-                "{}",
-                compare(model, &pcm, persistent, Duration::from_millis(20)).await?
-            );
+            for &endpoint in &endpoints {
+                println!(
+                    "{}",
+                    compare(model, &pcm, persistent, Duration::from_millis(20), endpoint).await?
+                );
+            }
         }
     }
     Ok(())
@@ -359,9 +463,15 @@ mod tests {
         let pcm: Vec<_> = (-500..501).collect();
         for model in &MODELS {
             for persistent in [false, true] {
-                let run = compare(model, &pcm, persistent, Duration::from_millis(1))
-                    .await
-                    .unwrap();
+                let run = compare(
+                    model,
+                    &pcm,
+                    persistent,
+                    Duration::from_millis(1),
+                    Endpoint::Vad,
+                )
+                .await
+                .unwrap();
                 assert_eq!(
                     run["wire"],
                     json!({"connections":if persistent {1} else {4},
@@ -398,6 +508,45 @@ mod tests {
                             >= row["setup_us"].as_u64().unwrap_or(0)
                                 + stages["elapsed_us"].as_u64().unwrap()
                     );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn release_keeps_long_pause_and_resume_then_suppresses_racing_tool_and_audio() {
+        // More than 500 ms of silence inside a held command. The peer checks
+        // every sample after the pause before it accepts the single commit.
+        let mut pcm = vec![123; CHUNK];
+        pcm.resize(CHUNK * (SILENCE + 2), 0);
+        pcm.extend([456; CHUNK]);
+        let chunks = pcm.len() / CHUNK;
+        for persistent in [false, true] {
+            let run = compare(
+                &MODELS[1],
+                &pcm,
+                persistent,
+                Duration::from_millis(1),
+                Endpoint::Release(chunks),
+            )
+            .await
+            .unwrap();
+            assert_eq!(run["wire"]["pcm_chunks"], chunks * COMMANDS);
+            assert_eq!(run["wire"]["cancels"], 1);
+            assert_eq!(run["wire"]["verified"], 3);
+            for (i, state) in [1, 1, 2, 3].into_iter().enumerate() {
+                let row = &run["commands"][i];
+                assert_eq!(row["state"], state);
+                assert_eq!(row["setup_us"].is_null(), persistent && i > 0);
+                let stages = &row["stages"];
+                assert!(stages["vad_us"].is_null());
+                assert!(
+                    stages["commit_ack_us"].as_u64().unwrap()
+                        <= stages["created_us"].as_u64().unwrap()
+                );
+                assert!(stages["arguments_us"].is_number());
+                for key in ["dispatch_us", "verified_us", "observed_us"] {
+                    assert_eq!(stages[key].is_null(), i == 1);
                 }
             }
         }
