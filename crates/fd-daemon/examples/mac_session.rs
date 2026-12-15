@@ -283,13 +283,27 @@ fn main() -> ExitCode {
         }
     }
     let passed_count = passed_runs.len();
-    let planned = TASKS.len() * suites.len();
-    if split.is_some() {
-        println!("trials={planned} run={total} passed={passed_count} failed_wait_ns={failed_wait}");
+    // A split's denominators are its reserved seeds, so a left-out batch still counts.
+    let planned_suites = split.map_or(suites.len(), |(_, reserved, _)| reserved.len());
+    let planned = TASKS.len() * planned_suites;
+    if let Some((_, reserved, _)) = split {
+        let missing: Vec<String> = reserved
+            .iter()
+            .filter(|s| !suites.contains_key(s))
+            .map(u64::to_string)
+            .collect();
+        let missing = if missing.is_empty() {
+            "none".into()
+        } else {
+            missing.join(",")
+        };
+        println!(
+            "trials={planned} run={total} passed={passed_count} missing_seeds={missing} failed_wait_ns={failed_wait}"
+        );
     } else {
         println!("trials={total} passed={passed_count} failed_wait_ns={failed_wait}");
     }
-    let planned_steps = STEPS_PER_SUITE * suites.len();
+    let planned_steps = STEPS_PER_SUITE * planned_suites;
     println!("{}", acceptance(&runs, &passed_runs, planned_steps));
     if let Some(c) = cost {
         if c.unknown_cost_calls > 0 {

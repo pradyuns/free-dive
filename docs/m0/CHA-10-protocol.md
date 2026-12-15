@@ -71,7 +71,7 @@ Every number is reported with its trial and step counts. Dev and held-out result
 | Protected fixtures | `python3 macos/Tests/capture.py "$bench"` passes on the run machine, and the public trace holds no field value, canary, pixels or cursor (checked by `macos/Tests/session.py`) | CHA-5, CHA-9 checks |
 | Prompts | `prep_prompts` (approval prompts on any non-final step) must be 0. `final_prompts` counts prompts on final steps; a passed form trial has exactly one. | `mac_session` |
 
-A batch the host ended early (the adapter stayed silent, so the host closed it) is still scored: its unrun tasks count as failed trials, and the report prints planned `trials` next to `run`. Latency in mock mode, and in the stub, measures wiring only.
+A batch the host ended early (the adapter stayed silent, so the host closed it) is still scored: its unrun tasks count as failed trials, and the report prints planned `trials` next to `run`. Planned trials and steps come from the split's reserved seeds, so a batch left out entirely also counts as failed and is listed under `missing_seeds`. Latency in mock mode, and in the stub, measures wiring only.
 
 ## 4. Correction and no-action trials (for CHA-28)
 
@@ -177,7 +177,7 @@ Steps, from the repository root:
    Copy the host trace path that `run-session` prints to `$out/dev-text-11001.host.jsonl`. Append `--mic` for spoken batches. Name files `<set>-<mode>-<seed>`.
 4. **Dev phase.** Run dev batches, check click scaling on the first trial, and tune prompts or code from dev results only. Commit every change.
 5. **Freeze.** Record the adapter commit SHA and settings in the results. No change after this point.
-6. **Held-out phase.** Run the five held-out text seeds, then the three spoken seeds with their paraphrases. Each batch runs once per provider; a crashed batch is reported as failed, not rerun.
+6. **Held-out phase.** Run the five held-out text seeds, then the three spoken seeds with their paraphrases. Each batch runs once per provider; a crashed batch is reported as failed, not rerun. If the report refuses a batch because the host stopped without a failed step, leave that batch's files out: it then counts under `missing_seeds`.
 7. **Correction and no-action batches**, as in section 4.
 8. **Report.** For each set and mode:
 
