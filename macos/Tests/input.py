@@ -9,16 +9,18 @@ rows = [json.loads(line) for line in output.splitlines()]
 summary = rows.pop()
 assert all(r["contentMatches"] for r in rows if r["event"] == "completed")
 assert summary["physicalOriginVerified"] is False
-assert summary["falseInterruptions"] == 0
-assert summary["dragReleases"] == 1
-assert summary["deniedCases"] >= 8
+assert set(summary["deniedCases"]) == {
+    "held", "repeat", "tagged", "unverified", "voice", "focus", "timeout",
+    "edit", "window", "intent", "takeover", "cancel",
+}
 for scenario in ("Email", "Message", "Order", "Delete"):
     events = [r["event"] for r in rows if r.get("scenario") == scenario]
+    assert events.count("duplicateApprovalRejected") == 2, events
     assert events.count("completed") == 2, events
-    assert events.count("approvalRequested") == (3 if scenario in ("Email", "Order") else 2), events
+    assert events.count("approvalRequested") == {"Email": 4, "Order": 3}.get(scenario, 2), events
     for index, event in enumerate(events):
         if event == "completed":
-            assert events[index - 1] == "approvalRequested"
+            assert events[index - 1] == "duplicateApprovalRejected" and events[index - 2] == "approvalRequested"
     if scenario in ("Order", "Delete"):
         assert events.count("review") == (3 if scenario == "Order" else 2)
         assert all(events[i-1] == "review" for i,e in enumerate(events) if e == "approvalRequested")

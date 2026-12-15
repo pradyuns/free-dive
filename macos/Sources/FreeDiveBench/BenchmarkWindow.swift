@@ -63,6 +63,7 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
         render()
     }
 
+    func windowDidResignKey(_ notification: Notification) { inputSession?.invalidate() }
     func windowDidMove(_ notification: Notification) { emit("windowMoved") }
     func windowWillClose(_ notification: Notification) { NSApp.terminate(nil) }
 
@@ -329,6 +330,8 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
         } else if inputSession != nil {
             if inputSession?.arm(context, at: DispatchTime.now().uptimeNanoseconds, tabDown: false) == true {
                 emit("approvalRequested")
+            } else {
+                emit("duplicateApprovalRejected")
             }
             return
         } else {
@@ -642,6 +645,10 @@ extension BenchmarkWindow {
         fields.last!.stringValue = "CANARY"
         _ = syncFields()
         formButton!.performClick(nil)
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: self)
+        precondition(inputSession!.canDispatch && !simulatedTab())
+        formButton!.performClick(nil)
+        precondition(!inputSession!.canDispatch)
         let current = context
         _ = inputSession?.interrupt(.wait, context: current)
         precondition(!simulatedTab() && form.values.last == "CANARY")

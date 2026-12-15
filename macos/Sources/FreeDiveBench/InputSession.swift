@@ -21,6 +21,9 @@ struct InputSession {
 
     static let tag: Int64 = 0x4644_5052_4F42_4538
     static let lifetimeNS: UInt64 = 10_000_000_000
+    static let quietNS: UInt64 = 300_000_000
+    private static let motionWindowNS: UInt64 = 250_000_000
+    private var anchorAt: UInt64 = 0
     private(set) var mode = Mode.active
     private(set) var dragging = false
     private(set) var prompts = 0
@@ -32,6 +35,9 @@ struct InputSession {
 
     @discardableResult
     mutating func arm(_ context: Context, at time: UInt64, tabDown: Bool) -> Bool {
+        if let pending, time >= pending.armedAt, time - pending.armedAt >= Self.lifetimeNS {
+            invalidate()
+        }
         guard canDispatch, !dragging else { return false }
         prompts += 1
         pending = Request(context: context, armedAt: time, held: tabDown)
@@ -68,10 +74,15 @@ struct InputSession {
     }
 
     // Return true only when the caller owes a single mouse-up cleanup.
-    mutating func interrupt(_ signal: Signal, context: Context) -> Bool {
+    mutating func interrupt(_ signal: Signal, context: Context,
+                            at time: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Bool {
         guard mode != .cancelled, signal != .spokenYes else { return false }
         switch signal {
         case .takeover:
+            if mode == .yielded {
+                interruptedAt = max(interruptedAt, time)
+                return false
+            }
             guard mode == .active else { return false }
             mode = .yielded
         case .wait: mode = .paused
@@ -79,27 +90,32 @@ struct InputSession {
         case .spokenYes: return false
         }
         interrupted = context
-        interruptedAt = DispatchTime.now().uptimeNanoseconds
+        interruptedAt = time
         invalidate()
         anchor = nil
         defer { dragging = false }
         return dragging
     }
 
-    mutating func motion(_ point: CGPoint, pointing: Bool, context: Context) -> Bool {
+    mutating func motion(_ point: CGPoint, pointing: Bool, context: Context,
+                            at time: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Bool {
+        if mode == .yielded { return interrupt(.takeover, context: context, at: time) }
         guard mode == .active else { return false }
-        guard let origin = anchor, !pointing || dragging else {
+        let recent = time >= anchorAt && time - anchorAt < Self.motionWindowNS
+        guard let origin = anchor, dragging || (!pointing && recent) else {
+            anchorAt = time
             anchor = point
             return false
         }
         guard hypot(point.x - origin.x, point.y - origin.y) > 18 else { return false }
-        return interrupt(.takeover, context: context)
+        return interrupt(.takeover, context: context, at: time)
     }
 
-    mutating func resume(observation: Context?, capturedAt: UInt64, explicit: Bool, reversible: Bool) {
+    mutating func resume(observation: Context?, capturedAt: UInt64, explicit: Bool,
+                         reversible: Bool, now: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         guard let observation, observation == interrupted, reversible, capturedAt > interruptedAt,
-              capturedAt <= DispatchTime.now().uptimeNanoseconds,
-              mode == .yielded || (mode == .paused && explicit) else { return }
+              capturedAt <= now,
+              (mode == .yielded && capturedAt - interruptedAt >= Self.quietNS) || (mode == .paused && explicit) else { return }
         mode = .active
         interrupted = nil
     }

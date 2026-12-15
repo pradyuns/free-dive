@@ -33,7 +33,7 @@ flowchart TD
 
 | Interruption | What Free Dive should do |
 | --- | --- |
-| Yield | Give the user control on deliberate mouse or keyboard input. Release any active drag. Keep listening. Resume reversible work only after a fresh observation confirms the same target and intent. Otherwise wait for direction. |
+| Yield | Give the user control on deliberate mouse or keyboard input. Release any active drag. Keep listening. Each new input extends the yield. Only resume reversible work after input goes quiet and a subsequent observation confirms the same window, target, revision and intent. Otherwise wait for direction. |
 | Pause | On “wait,” keep the task and wait for explicit resumption. Recheck the screen before continuing. |
 | Cancel | On Escape or “stop,” discard pending actions. Never restart the cancelled task automatically. |
 

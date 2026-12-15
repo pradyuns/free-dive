@@ -29,24 +29,24 @@ Use the following commands separately for local event delivery. These require ex
 
 | Signal | Outcome |
 | --- | --- |
-| Jitter or intentional pointing outside a drag | Continue. The probe uses an experimental 18 pt displacement threshold and an explicit guidance flag. |
-| Deliberate movement, conflicting key, click or scroll during a drag | Yield, discard approval, stop subsequent waypoints and release once. Only reversible work with fresh matching window, target, revision and intent evidence can resume. |
+| Jitter or intentional pointing outside a drag | Continue. Outside a drag, the probe starts a new movement baseline every 250 ms and when the user points for guidance. Displacement over 18 pt within a sample window triggers yield. During a drag the original anchor stays fixed. |
+| Deliberate movement, conflicting key, click or scroll during a drag | Yield, discard approval, stop subsequent waypoints and release once. Each further input restarts a 300 ms quiet period. Only reversible work can resume, and the matching window, target, revision and intent must be observed after that period. |
 | Simulated “wait” | Pause with the draft intact. Resumption also needs an explicit request. |
 | Escape or simulated “stop” | Cancel. No automatic restart or approval reuse. |
 | Preparation and review | No prompt. Test email, message, order and deletion by button and keyboard. |
 | Final commitment | Stop for one prompt. Duplicate activation cannot queue a second prompt. A changed field, takeover, cancellation, lost focus or expiration invalidates the pending request. |
 
-The test reuses `ApprovalInput.acceptsTab`. The approval lifetime is 10 seconds for these checks. A held Tab requires a verified release and a fresh key down. Only the **offscreen test** supplies simulated positive physical evidence. The tap treats unknown input as a possible reason to stop and never as proof of approval. Without reliable provenance the host must decline automatic dispatch and let the operator complete the action manually.
+The test reuses `ApprovalInput.acceptsTab`. The timing thresholds are experimental. There is no quiet-period delay on uninterrupted work. Losing key-window focus clears the approval immediately. After 10 seconds, a Tab cannot approve the old request and the next activation can request a new one without a prior Tab. A held Tab requires a verified release and a fresh key down. Only the **offscreen test** supplies simulated positive physical evidence. The tap treats unknown input as a possible reason to stop and never as proof of approval. Without reliable provenance the host must decline automatic dispatch and let the operator complete the action manually.
 
 ## What the numbers cover
 
 `receiptToLastPostNS` starts at the tap callback for the event that triggers interruption and ends as the process-local mouse-up post returns. The probe separately verifies that the event arrives exactly once and no later tagged waypoint follows. This excludes hardware delivery, any movement before the threshold, visual response and scheduling in another application.
 
-Local debug run on macOS 26.4.1, with tagged events observed in all seven categories.
+Run `python3 macos/Tests/input_latency.py "$bench"` for ten scripted runs. The script reports the median and nearest-rank p95 (the maximum for ten samples) for each signal. Local debug run on macOS 26.4.1, with tagged events observed in all seven categories.
 
 | Input | N | Median | Exploratory p95 |
 | --- | ---: | ---: | ---: |
-| Scripted movement | 10 | 9.312 µs | 85.500 µs |
-| Scripted Escape | 10 | 8.313 µs | 10.125 µs |
+| Scripted movement | 10 | 14.229 µs | 20.333 µs |
+| Scripted Escape | 10 | 8.959 µs | 12.958 µs |
 
-The separate operator run measured 13.458 µs for movement and 49.125 µs for Escape, one sample each. The observer cannot independently authenticate hardware origin. The scripted checks saw zero interruptions on the three baseline, jitter and guidance samples. These small samples establish a local test path only. Global HID-to-session delivery, physical approval authentication, a production confirmation panel and speech recognition remain unverified.
+The earlier separate operator run measured 13.458 µs for movement and 49.125 µs for Escape, one sample each. The observer cannot independently authenticate hardware origin. Deterministic offscreen checks cover a minute of slow drift, a deliberate movement burst, continued input while yielded and mismatched observation evidence. These small samples establish a local test path only. Global HID-to-session delivery, physical approval authentication, a production confirmation panel and speech recognition remain unverified.

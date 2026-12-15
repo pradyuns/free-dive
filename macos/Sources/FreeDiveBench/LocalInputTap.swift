@@ -53,7 +53,11 @@ final class LocalInputTap {
             return
         }
         let scripted = SyntheticEventTagging.isTagged(event, magicTag: marker)
-        guard scripted != manual, session.dragging else { return }
+        guard scripted != manual, session.dragging || session.mode == .yielded else { return }
+        if session.mode == .yielded && (type == .keyUp || type == .leftMouseUp) {
+            _ = session.interrupt(.takeover, context: context)
+            return
+        }
         // Unknown input can stop the fixture, but it can never authorize an action.
         let cleanup: Bool
         switch type {
