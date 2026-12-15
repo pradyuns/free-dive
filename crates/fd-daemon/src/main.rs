@@ -2,6 +2,7 @@
 //! (Production macOS runtime links the Rust core into the signed `FreeDive.app` Swift host via C-ABI.)
 
 mod bench;
+mod realtime;
 
 use fd_driver_mock::MockOsDriver;
 use fd_executor::BurstExecutor;
@@ -18,6 +19,14 @@ use tracing::info;
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt().with_env_filter("info").init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("realtime") {
+        if let Err(e) = realtime::cli(args[1..].to_vec()).await {
+            eprintln!("realtime: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     let driver = MockOsDriver::default();
     let mut memory = FourTierMemory::default();
