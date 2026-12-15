@@ -26,7 +26,7 @@ Unknown fields are rejected, both at the top level and inside `event`.
 | `speech_end` | | Starts the timer for step 0. |
 | `observed` | | Fresh observation. The first one in a step starts the timer for steps after 0. |
 | `first_token` | | First model token for this step. |
-| `tool_validated` | `action` | Complete tool call passed validation. `action` is the `ActionStep` kind only, such as `click` or `type_text`. |
+| `tool_validated` | `action` | Complete tool call passed validation. `action` is one `ActionStep` kind: `move`, `click`, `drag`, `type_text`, `shortcut`, `scroll` or `wait`. Any other value is rejected. |
 | `approval_requested` | | Native approval prompt shown. |
 | `approval_resolved` | `approved` (bool) | Person answered the prompt. |
 | `dispatched` | | Authorized input sent to the host. |
@@ -40,8 +40,8 @@ Unknown fields are rejected, both at the top level and inside `event`.
 - Each milestone (`first_token`, `tool_validated`, `dispatched`, `effect_observed`) gets N, median and a nearest-rank p95. Treat p95 as exploratory at small N.
 - A latency is measured from the step's start to that milestone in the attempt that succeeded. Time spent on earlier failed attempts is included.
 - Time between `approval_requested` and `approval_resolved` is human wait. It is subtracted from every latency and reported as its own total.
-- Latency samples come only from steps that reach `effect_observed` without a `handoff`, in an attempt with no invalid dispatch.
-- An approval belongs to its attempt and is used up by one `dispatched`. A `dispatched` after a denied or unresolved approval is an **invalid dispatch**: it is counted, and that attempt never counts as a success or a latency sample. A retry is judged on its own approvals.
+- An attempt succeeds only if it has `effect_observed`, no `step_failed` and no invalid dispatch, in any order. Latency samples come only from a step's succeeded attempt, and only if the step has no `handoff`.
+- An approval belongs to its attempt and covers exactly one `dispatched`. A `dispatched` after a denied, unresolved or already-used approval is an **invalid dispatch**: it is counted, and that attempt never counts as a success or a latency sample. An attempt with no `approval_requested` may dispatch freely. Each attempt is judged on its own events, even if attempts interleave in time.
 - A first-try success has no retries. Retries are the highest `attempt` in each step, summed. Prompts count `approval_requested` events. Handoffs count steps that contain a `handoff`.
 
 ## Never logged
