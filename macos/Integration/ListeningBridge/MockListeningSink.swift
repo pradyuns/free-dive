@@ -26,7 +26,14 @@ public final class MockListeningSink: ListeningSink, @unchecked Sendable {
         switch sample {
         case let .pcm(time, samples):
             status = samples.withUnsafeBufferPointer {
-                fd_mock_pcm(current, generation, time, $0.baseAddress, $0.count)
+                #if BRIDGE_CHECKS
+                gate?.borrowed.signal()
+                if let gate {
+                    precondition(gate.resume.wait(timeout: .now() + 10) == .success, "PCM never released")
+                }
+                defer { gate?.returned.signal() }
+                #endif
+                return fd_mock_pcm(current, generation, time, $0.baseAddress, $0.count)
             }
         case let .pointer(time, point):
             status = fd_mock_pointer(current, generation, time, point.x, point.y)
@@ -55,6 +62,20 @@ public final class MockListeningSink: ListeningSink, @unchecked Sendable {
     }
 
     #if BRIDGE_CHECKS
+    struct SendGate: Sendable {
+        let borrowed = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let returned = DispatchSemaphore(value: 0)
+        let closeWaiting = DispatchSemaphore(value: 0)
+    }
+
+    // Installed before publication, for a single PCM call.
+    private var gate: SendGate?
+    convenience init(generation: UInt64, gate: SendGate) throws(ListeningFailure) {
+        try self.init(generation: generation)
+        self.gate = gate
+    }
+
     // Probe the still-open C session on the serial worker before close can cancel it.
     func verifyCoreCancellation() {
         worker.withLock {
@@ -65,13 +86,26 @@ public final class MockListeningSink: ListeningSink, @unchecked Sendable {
     #endif
 
     public func close() {
-        worker.withLock {
-            cancel()
-            let retired = state.withLock {
-                defer { handle = nil }
-                return handle
+        if !worker.try() {
+            #if BRIDGE_CHECKS
+            gate?.closeWaiting.signal()
+            #endif
+            worker.lock()
+        }
+        defer { worker.unlock() }
+        cancel()
+        let retired = state.withLock {
+            defer { handle = nil }
+            return handle
+        }
+        if let retired {
+            #if BRIDGE_CHECKS
+            // Fail before freeing a borrowed handle even if serialization regresses.
+            if let gate {
+                precondition(gate.returned.wait(timeout: .now()) == .success, "Close overtook PCM")
             }
-            if let retired { fd_mock_close(retired) }
+            #endif
+            fd_mock_close(retired)
         }
     }
 

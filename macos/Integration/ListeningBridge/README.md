@@ -28,8 +28,16 @@ propagation, races teardown, and blocks the worker to verify that stop
 and permission loss discard queued samples. Initial denial skips capture.
 Pre-session PCM fails the clock check. Missing callbacks at startup or after
 silent PCM trigger a discontinuity at 320 ms since enable or last arrival.
+A separate callback arrives 320 ms after the previous one with contiguous sample
+stamps and no intervening poll, so only the arrival watchdog can stop it.
 Before close, the check calls the C mock directly to verify cancellation
 independently of the Swift sink's local flag.
+
+With BRIDGE_CHECKS, a one-shot gate parks PCM after admission, just before
+entering Rust. Cancel must return while parked, close must encounter the
+held worker lock, and the resumed Rust call must report FD_CANCELLED.
+A check before freeing the handle fails if PCM has not returned. Timeouts
+bound stalled checks. The gate does not pause execution inside Rust.
 
 The mock validates packet length and timestamps but does not inspect PCM
 content or record coordinates. This check exercises no signed app, real
