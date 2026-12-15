@@ -34,20 +34,29 @@ private struct Templates {
     }
 }
 
+// Keep only play-area samples for this window. Never expose history to the matcher.
+private final class FrameHistory {
+    var seen = Set<Data>()
+}
+
 @MainActor
 private func readGlyphs(_ probe: CaptureProbe, round: Int, command: String,
+                        history: FrameHistory = FrameHistory(),
+                        imageSource: (CGImage) -> CGImage = { $0 },
                         compareWithOverview templates: Templates? = nil,
                         rendered: (UInt64, UInt64) -> Void = { _, _ in }) throws -> [Glyph] {
     try autoreleasepool {
         let frame = try measuredRender(probe, state: round, command: command)
+        let image = imageSource(frame.image)
+        try checkPixels(image, seen: &history.seen)
         guard let size = probe.window.contentView?.bounds.size,
-              let crop = ProbeImage.cropOnly(frame.image, content: size, mask: nil, crop: TargetTrial.playArea)
+              let crop = ProbeImage.cropOnly(image, content: size, mask: nil, crop: TargetTrial.playArea)
         else { throw ProbeFailure.bitmap }
         rendered(frame.start, frame.end)
         let glyphs = crop.glyphs()
         if let templates {
             let name = String(command.dropFirst("Click ".count))
-            guard let (_, reference) = ProbeImage.views(frame.image, content: size, mask: nil, crop: TargetTrial.playArea),
+            guard let (_, reference) = ProbeImage.views(image, content: size, mask: nil, crop: TargetTrial.playArea),
                   crop.region == reference.region, crop.width == reference.width, crop.height == reference.height,
                   crop.pixels == reference.pixels,
                   let expected = templates.point(name, in: reference.glyphs()),
@@ -70,8 +79,9 @@ private struct Control: Equatable {
 }
 
 @MainActor
-private func controls(_ window: BenchmarkWindow) -> [Control] {
+private func controls(_ window: BenchmarkWindow, beforeLayout: () -> Void = {}) -> [Control] {
     guard !window.isVisible, let view = window.contentView else { return [] }
+    beforeLayout()
     view.layoutSubtreeIfNeeded()
     return view.subviews.compactMap { item in
         guard let button = item as? NSButton, TargetTrial.playArea.intersects(button.frame) else { return nil }
@@ -85,6 +95,8 @@ private func controls(_ window: BenchmarkWindow) -> [Control] {
 private func attempt(_ probe: CaptureProbe, round: Int, command: String, arm: Arm,
                      templates: Templates, trace: SessionTrace, options: SessionOptions,
                      rendered: (UInt64, UInt64) -> Void = { _, _ in },
+                     history: FrameHistory = FrameHistory(),
+                     imageSource: (CGImage) -> CGImage = { $0 },
                      beforeDispatch: () -> Void = {}) async throws -> (Route?, Outcome) {
     let window = probe.window
     guard window.sessionState == round, window.instruction == command, command.hasPrefix("Click ")
@@ -106,8 +118,14 @@ private func attempt(_ probe: CaptureProbe, round: Int, command: String, arm: Ar
     } else {
         guard !axFirst || snapshot.contains(where: { $0.label.isEmpty }) else { return (nil, .abstained) }
         route = axFirst ? .fallback : .visual
-        let glyphs = try readGlyphs(probe, round: round, command: command,
+        let glyphs: [Glyph]
+        do {
+            glyphs = try readGlyphs(probe, round: round, command: command,
+                                    history: history, imageSource: imageSource,
                                     compareWithOverview: arm == .parity ? templates : nil, rendered: rendered)
+        } catch ProbeFailure.staleFrame {
+            return (route, .abstained)
+        }
         guard let prediction = templates.point(name, in: glyphs) else { return (route, .abstained) }
         point = prediction
     }
@@ -129,62 +147,132 @@ private func attempt(_ probe: CaptureProbe, round: Int, command: String, arm: Ar
 private func checkRouting(_ templates: Templates, options: SessionOptions) async throws {
     let trace = SessionTrace(seed: 42, task: "routing_controls")
     var count = 0
-    for route in [Route.ax, .fallback, .visual] {
-        let probe = CaptureProbe(seed: 42, live: false)
-        let window = probe.window
-        window.prepareSession(nil, boardTask: false)
-        let command = window.instruction
-        let name = String(command.dropFirst("Click ".count))
-        let buttons = controls(window)
-        guard let target = buttons.first(where: { $0.label == name })?.button,
-              let other = buttons.first(where: { $0.label != name && $0.button.image == nil })?.button
-        else { throw ProbeFailure.accessibility }
-        let label = route == .fallback ? "" : name
-        target.setAccessibilityLabel(label)
-
-        @MainActor func reject(round: Int = 0, mutation: (@MainActor () -> Void)? = nil) async throws {
-            var reached = false
-            let (path, result) = try await attempt(probe, round: round, command: command,
-                arm: route == .visual ? .visual : .hybrid, templates: templates, trace: trace, options: options, beforeDispatch: {
-                reached = true
-                mutation?()
-            })
-            guard result == .abstained, window.sessionState == 0,
-                  mutation == nil || (reached && path == route) else { throw ProbeFailure.staleFrame }
-            count += 1
-        }
-
-        try await reject(round: 1)
-        try await reject { target.isEnabled = false }
-        try await reject()
-        target.isEnabled = true
-        try await reject { target.isHidden = true }
-        try await reject()
-        target.isHidden = false
-        let frame = target.frame
-        try await reject { target.frame.origin.x += 1 }
-        target.frame = frame
-        try await reject { target.setAccessibilityLabel("Changed") }
-        try await reject()
-        target.setAccessibilityLabel(label)
-        let original = other.accessibilityLabel()
-        if route != .fallback {
-            other.setAccessibilityLabel(name)
-            try await reject()
-            other.setAccessibilityLabel(original)
-        }
-        if route != .ax {
-            let title = other.title
-            other.title = target.title
-            try await reject()
-            other.title = title
-            // Unique, valid vocabulary, but the predicted glyph has a conflicting label.
-            other.setAccessibilityLabel("")
-            target.setAccessibilityLabel(original)
-            try await reject()
+    for icon in [false, true] {
+        for route in [Route.ax, .fallback, .visual] {
+            count += try await checkRejections(templates, options: options, trace: trace, icon: icon, route: route)
         }
     }
     trace.emit("rejections_verified", ["count": count])
+}
+
+@MainActor
+private func checkRejections(_ templates: Templates, options: SessionOptions, trace: SessionTrace,
+                             icon: Bool, route: Route) async throws -> Int {
+    var count = 0
+    let probe = CaptureProbe(seed: 42, live: false)
+    let window = probe.window
+    window.prepareSession(nil, boardTask: false)
+    // Advance only the setup window via its visible AX name.
+    func advance() throws {
+        let requested = String(window.instruction.dropFirst("Click ".count))
+        guard let button = controls(window).first(where: { $0.label == requested })?.button
+        else { throw ProbeFailure.accessibility }
+        button.performClick(nil)
+    }
+    let history = FrameHistory()
+    var cached: CGImage?
+    if route != .ax {
+        _ = try readGlyphs(probe, round: 0, command: window.instruction, history: history,
+                           imageSource: { cached = $0; return $0 })
+        try advance()
+        if !icon { try advance() }
+    } else if icon {
+        try advance()
+    }
+    let state = window.sessionState
+    let command = window.instruction
+    let name = String(command.dropFirst("Click ".count))
+    let buttons = controls(window)
+    guard let target = buttons.first(where: { $0.label == name })?.button,
+          (target.image != nil) == icon,
+          let other = buttons.first(where: { $0.label != name && ($0.button.image != nil) == icon })?.button
+    else { throw ProbeFailure.accessibility }
+    if let cached {
+        for control in buttons { control.button.setAccessibilityLabel("") }
+        guard controls(window).allSatisfy({ $0.label.isEmpty }) else { throw ProbeFailure.accessibility }
+        var replayed = false
+        var predicted = false
+        let (path, result) = try await attempt(probe, round: state, command: command,
+            arm: route == .visual ? .visual : .hybrid, templates: templates, trace: trace, options: options,
+            history: history, imageSource: { _ in replayed = true; return cached },
+            beforeDispatch: { predicted = true })
+        guard replayed, !predicted, path == route, result == .abstained, window.sessionState == state
+        else { throw ProbeFailure.staleFrame }
+        count += 1
+        for control in buttons { control.button.setAccessibilityLabel(control.label) }
+    }
+    let label = route == .fallback ? "" : name
+    target.setAccessibilityLabel(label)
+
+    @MainActor func reject(round: Int? = nil, mutation: (@MainActor () -> Void)? = nil) async throws {
+        var reached = false
+        let (path, result) = try await attempt(probe, round: round ?? state, command: command,
+            arm: route == .visual ? .visual : .hybrid, templates: templates, trace: trace, options: options, beforeDispatch: {
+            reached = true
+            mutation?()
+        })
+        guard result == .abstained, window.sessionState == state,
+              mutation == nil || (reached && path == route) else { throw ProbeFailure.staleFrame }
+        count += 1
+    }
+
+    try await reject(round: state + 1)
+    try await reject { target.isEnabled = false }
+    try await reject()
+    target.isEnabled = true
+    try await reject { target.isHidden = true }
+    try await reject()
+    target.isHidden = false
+    let frame = target.frame
+    try await reject { target.frame.origin.x += 1 }
+    target.frame = frame
+    try await reject { target.setAccessibilityLabel("Changed") }
+    try await reject()
+    target.setAccessibilityLabel(label)
+    let original = other.accessibilityLabel()
+    if route != .fallback {
+        other.setAccessibilityLabel(name)
+        try await reject()
+        other.setAccessibilityLabel(original)
+    }
+    if route != .ax {
+        let title = other.title
+        let image = other.image
+        if icon { other.image = target.image } else { other.title = target.title }
+        try await reject()
+        if icon { other.image = image } else { other.title = title }
+        // Unique, valid vocabulary, but the predicted glyph has a conflicting label.
+        other.setAccessibilityLabel("")
+        target.setAccessibilityLabel(original)
+        try await reject()
+        if route == .visual {
+            // A full label swap also conflicts with the predicted point.
+            other.setAccessibilityLabel(name)
+            try await reject()
+        }
+    }
+    // Exercise known failure modes separately from the no-dispatch controls.
+    if route != .visual {
+        if route == .ax {
+            target.setAccessibilityLabel(original)
+            other.setAccessibilityLabel(name)
+        } else {
+            for control in buttons { control.button.setAccessibilityLabel("") }
+            if icon {
+                (target.image, other.image) = (other.image, target.image)
+            } else {
+                (target.title, other.title) = (other.title, target.title)
+            }
+        }
+        let kind = icon ? "icon" : "button"
+        let failure = SessionTrace(seed: 42, task: "swapped_\(route.rawValue)_\(kind)")
+        let (path, result) = try await attempt(probe, round: state, command: command, arm: .hybrid,
+            templates: templates, trace: failure, options: options)
+        guard path == route, result == .wrong, window.sessionState == state + 1
+        else { throw ProbeFailure.accessibility }
+        failure.emit("wrong")
+    }
+    return count
 }
 
 // Pair observations outside the locator. Never pass replay data to attempt().
@@ -200,10 +288,13 @@ private func batch(seed: UInt64, missing: Int, arm: Arm, templates: Templates,
     let window = probe.window
     window.prepareSession(nil, boardTask: false)
     let trace = SessionTrace(seed: seed, task: "\(arm.rawValue)_\(missing)")
-    let original = controls(window)
+    let history = FrameHistory()
     var layouts = [Layout]()
     let start = DispatchTime.now().uptimeNanoseconds
+    var layoutStart: UInt64 = 0
+    let original = controls(window) { layoutStart = DispatchTime.now().uptimeNanoseconds }
     for step in 0..<10 {
+        let commandStart = step == 0 ? start : DispatchTime.now().uptimeNanoseconds
         trace.step = step
         trace.frame = step + 1
         let clear = missing == 100 || (missing == 50 && (Int(seed) + step / 2 + step % 2).isMultiple(of: 2))
@@ -213,13 +304,14 @@ private func batch(seed: UInt64, missing: Int, arm: Arm, templates: Templates,
         else { throw ProbeFailure.accessibility }
         layouts.append(Layout(command: command, frames: original.map { $0.button.frame }))
         var fields: [String: Any] = ["clear": clear]
-        fields["start_ns"] = DispatchTime.now().uptimeNanoseconds
+        fields["start_ns"] = commandStart
+        if step == 0 { fields["layout_start_ns"] = layoutStart }
         let (route, outcome) = try await attempt(probe, round: step, command: command, arm: arm,
                                                 templates: templates, trace: trace, options: options,
                                                 rendered: { start, end in
             fields["render_start_ns"] = start
             fields["render_end_ns"] = end
-        })
+        }, history: history)
         let end = DispatchTime.now().uptimeNanoseconds
         fields["route"] = route?.rawValue ?? "none"
         trace.emit(outcome.rawValue, fields, at: end)

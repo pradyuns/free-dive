@@ -73,7 +73,7 @@ private func checkRejections(_ options: SessionOptions) async throws {
 
 // Inspect only the moving play field, never the instruction or hit counter.
 // Keep the sampled bytes in memory so even nonconsecutive replays fail.
-private func checkPixels(_ image: CGImage, seen: inout Set<Data>) throws {
+func checkPixels(_ image: CGImage, seen: inout Set<Data>) throws {
     let area = TargetTrial.playArea
     let width = Int(area.width) / 4, height = Int(area.height) / 4
     guard let space = image.colorSpace, space.model == .rgb,

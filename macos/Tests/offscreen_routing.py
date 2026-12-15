@@ -14,10 +14,19 @@ def require(ok):
 def summarize(rows):
     counts = Counter((row["task"], row["event"]["type"]) for row in rows)
     rows = iter(rows)
+    runs = set()
+    for kind in ("button", "icon"):
+        for route in ("ax", "fallback"):
+            dispatch, wrong = next(rows), next(rows)
+            require(dispatch["run_id"] == wrong["run_id"] and dispatch["run_id"] not in runs)
+            runs.add(dispatch["run_id"])
+            require(dispatch["task"] == wrong["task"] == f"swapped_{route}_{kind}")
+            require(dispatch["event"]["type"] == "dispatched" and wrong["event"]["type"] == "wrong")
     control = next(rows)
     require(control["task"] == "routing_controls" and
-            control["event"] == {"type": "rejections_verified", "count": 30})
-    runs = {control["run_id"]}
+            control["event"] == {"type": "rejections_verified", "count": 66})
+    require(control["run_id"] not in runs)
+    runs.add(control["run_id"])
     samples = defaultdict(list)
     walls = Counter()
     for seed in range(42, 72):
@@ -32,6 +41,7 @@ def summarize(rows):
                         require(run not in runs)
                         runs.add(run)
                         first = result["event"]["start_ns"]
+                        require(first <= result["event"]["layout_start_ns"] < dispatch["t_ns"])
                     for row in (dispatch, result):
                         require(row["run_id"] == run and row["task"] == key and row["seed"] == seed)
                         require(row["step"] == step and row["frame_id"] == step + 1 and row["attempt"] == 0)
@@ -50,12 +60,12 @@ def summarize(rows):
                     samples[key].append((step, route, (previous - start) / 1e6))
                 end = next(rows)
                 require(end["run_id"] == run and end["task"] == key and end["seed"] == seed)
-                require(end["event"]["type"] == "batch" and end["event"]["start_ns"] <= first)
+                require(end["event"]["type"] == "batch" and end["event"]["start_ns"] == first)
                 require(end["t_ns"] >= previous)
                 walls[key] += end["t_ns"] - end["event"]["start_ns"]
     require(next(rows, None) is None)
 
-    print("30 negative controls passed without dispatch")
+    print("66 rejections without dispatch, 4 deliberate swaps confirmed wrong clicks")
     for missing in (0, 50, 100):
         for arm in ("visual", "hybrid"):
             key = f"{arm}_{missing}"
@@ -74,6 +84,21 @@ def summarize(rows):
         print(f"  hybrid/visual rate={walls[f'visual_{missing}']/walls[f'hybrid_{missing}']:.3f}x")
 
 
+def check_timer_mutations(rows):
+    # Moving either timer past layout must invalidate an otherwise valid trace.
+    first = next(row for row in rows if row["event"]["type"] == "verified")
+    batch = next(row for row in rows if row["event"]["type"] == "batch")
+    late = first["event"]["layout_start_ns"] + 1
+    for targets in ((first,), (batch,), (first, batch)):
+        mutated = [dict(row, event=dict(row["event"], start_ns=late))
+                   if any(row is target for target in targets) else row for row in rows]
+        try:
+            summarize(mutated)
+        except ValueError:
+            continue
+        raise AssertionError("accepted timer starting after layout")
+
+
 if __name__ == "__main__":
     run = subprocess.run([sys.argv[1], "--offscreen-routing"], stdout=subprocess.PIPE, text=True)
     rows = [json.loads(line) for line in run.stdout.splitlines()]
@@ -81,3 +106,4 @@ if __name__ == "__main__":
         print("Incomplete run", Counter((row["task"], row["event"]["type"]) for row in rows), file=sys.stderr)
         run.check_returncode()
     summarize(rows)
+    check_timer_mutations(rows)
