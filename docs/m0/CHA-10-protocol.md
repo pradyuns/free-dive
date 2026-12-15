@@ -50,7 +50,8 @@ The fixture's answer key never enters a model input: no `--goals` output, no fix
 | Speech-to-text (spoken only) | `openai/whisper-large-v3-turbo@groq` through OpenRouter `/api/v1/audio/transcriptions`, `language: en`, 16-bit PCM WAV at the host's sample rate. Chosen over Deepgram Nova-3 because Deepgram merged background chatter into commands in CHA-7. |
 | Adapter deadline | 12 s from reading an observation, covering transcription and the vision call. The host's limit is 15 s. |
 | Image | The host's 2× PNG is sent unchanged. The model is told its pixel size, read from the PNG header, and clicks are scaled back by logical width ÷ PNG width. The PNG's aspect ratio must match the logical size. |
-| Spend cap | `FD_M0_BUDGET_MICRO_USD` per adapter process (one batch). Paid calls stop once known spend reaches it or any call has unknown cost. |
+| Action history | Each request lists the actions already sent for the current instruction in this `run_id`, with clicks in screenshot pixels like the model's own. CHA-9 sends the same `state_id` again only to retry an action that changed nothing, so when the next observation repeats the last action's `state_id`, that action is listed "with no visible effect". A new instruction or `run_id` clears the list. |
+| Spend cap | `FD_M0_BUDGET_MICRO_USD` per adapter process (one batch). Paid calls stop once known spend reaches it or any call has unknown cost. The unknown-cost stop is sticky for the batch: one call with cost recorded as null (an abandoned or timed-out call, or a reply whose usage omits cost) stops all further paid calls in that batch. Every later observation then fails as `safety_blocked` without a reply, so the host ends the batch and its remaining trials score as failed. This is a deliberate fail-safe pending a human decision. |
 
 Changing any setting after the held-out phase starts requires a new held-out set.
 

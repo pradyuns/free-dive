@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import FreeDiveMacCore
 
+checkListeningSession()
 try await checkCapturePolicy()
 
 let transform = MacCoordinateTransform(primaryDisplayHeight: 982.0)
@@ -103,8 +104,35 @@ precondition(decision(fresh, revision: 8) == .cancelled)
 precondition(decision(fresh, now: 500_000_000) == .cancelled)
 precondition(decision(fresh) == .approved)
 precondition(decision(fresh, origin: .fixture) == .simulated)
+// Form navigation must go quiet for 300 ms after the most recent Tab release.
+do {
+    var review = PendingApproval(revision: 7, armedAt: 0, expires: 3_000_000_000)
+    func sendTab(_ time: UInt64, down: Bool = true, repeatKey: Bool = false,
+                 flags: CGEventFlags = []) -> ApprovalDecision {
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: down)!
+        event.timestamp = time
+        event.flags = flags
+        event.setIntegerValueField(.keyboardEventAutorepeat, value: repeatKey ? 1 : 0)
+        return review.receive(event, now: 2_500_000_000, revision: 7, focused: true,
+                              origin: .physical, held: false, inside: false, tag: tag)
+    }
+    precondition(sendTab(150_000_000) == .waiting)
+    precondition(sendTab(230_000_000, down: false) == .waiting)
+    precondition(sendTab(400_000_000) == .waiting)
+    precondition(sendTab(480_000_000, down: false) == .waiting)
+    precondition(sendTab(779_999_999) == .waiting)
+    precondition(sendTab(780_000_000, down: false) == .waiting)
+    precondition(sendTab(1_080_000_000, repeatKey: true) == .waiting)
+    precondition(sendTab(780_000_000, down: false) == .waiting) // replay cannot clear the hold
+    precondition(sendTab(1_380_000_000) == .waiting)
+    precondition(sendTab(1_400_000_000, down: false) == .waiting)
+    precondition(sendTab(1_700_000_000, flags: .maskShift) == .waiting)
+    precondition(sendTab(1_750_000_000, down: false) == .waiting)
+    precondition(sendTab(2_050_000_000) == .approved)
+}
 // Only a trusted release can clear a Tab held across presentation.
 let release = CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: false)!
+fresh.timestamp = 301_000_100
 release.timestamp = 1_000_100
 for origin in [GestureOrigin.unverified, .physical] {
     var held = PendingApproval(revision: 7, armedAt: 100, expires: 500_000_000, tabHeld: true)
@@ -178,7 +206,7 @@ var firstStop: UInt64?
     }
     return t
 }
-@MainActor func fresh() -> SpeechEndpointer { firstStop = nil; return SpeechEndpointer(startNs: 0) }
+@MainActor func freshEndpointer() -> SpeechEndpointer { firstStop = nil; return SpeechEndpointer(startNs: 0) }
 let room: Float = 0.002, voice: Float = 0.05
 
 // Words with short gaps and an 800 ms pause stay one command; it ends 1 s after the last word.
@@ -205,14 +233,14 @@ precondition(e.speechEndNs == nil)
 e = SpeechEndpointer(startNs: 0)
 t = feed(&e, [(voice, 20), (room, 5), (voice, 10)])
 precondition(e.speechEndNs == t)
-e = fresh()
+e = freshEndpointer()
 t = feed(&e, [(voice, 75)])
 precondition(e.speechEndNs == 1_500 * ms)
 _ = feed(&e, [(room, 100)], from: t)
 precondition(firstStop == 2_500 * ms)
 
 // One stray quiet buffer cannot latch the floor low and turn room noise into speech (defect 1).
-e = fresh()
+e = freshEndpointer()
 t = feed(&e, [(0.00001, 1), (room, 50), (voice, 100)])
 precondition(e.speechEndNs == t)
 _ = feed(&e, [(room, 100)], from: t)
@@ -224,7 +252,7 @@ let noSpeech: [[(Float, Int)]] = [[(0.00001, 1), (room, 450)], [(0.00005, 1), (0
                                   [(0.0005, 50), (0.001, 25), (room, 25), (0.003, 25), (0.0038, 25),
                                    (0.005, 25), (0.008, 400)]]
 for levels in noSpeech {
-    e = fresh()
+    e = freshEndpointer()
     _ = feed(&e, levels)
     precondition(e.speechEndNs == nil && firstStop == 8_000 * ms)
 }
@@ -232,7 +260,7 @@ for levels in noSpeech {
 // A click or key tap before the speaker starts does not end the recording early (defect 3).
 let taps: [(Float, Int)] = [(room, 15), (0.03, 4), (room, 20), (0.03, 4), (room, 20), (0.03, 4), (room, 60)]
 for pre: [(Float, Int)] in [[(room, 50), (voice, 4), (room, 75)], [(room, 15), (0.03, 5), (room, 60)], taps] {
-    e = fresh()
+    e = freshEndpointer()
     t = feed(&e, pre + [(voice, 100)])
     precondition(firstStop == nil && e.speechEndNs == t)
 }
@@ -247,7 +275,7 @@ func syllables(peak: Float, trough: Float, seconds: Double) -> [(Float, Int)] {
 }
 for (peak, trough): (Float, Float) in [(0.03, 0.05), (0.03, 0.15), (0.05, 0.05), (0.06, 0.10)] {
     for lead in [0, 50] {
-        e = fresh()
+        e = freshEndpointer()
         t = feed(&e, [(room, lead)] + syllables(peak: peak, trough: trough, seconds: 5))
         precondition(firstStop == nil, "stopped mid-speech at peak \(peak), trough \(trough)")
         let end = e.speechEndNs!
