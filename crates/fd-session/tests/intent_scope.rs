@@ -410,12 +410,17 @@ fn takeover_retires_approval_even_if_the_panel_callback_wins_the_race() {
 }
 
 // Scripted model. Only a unique match supplies an address to the draft.
-fn choose_contact(host: &mut Host<'_>, request: &str, name: &str) -> &'static str {
+fn choose_contact(
+    host: &mut Host<'_>,
+    request: &str,
+    name: &str,
+    endpoints: [&'static str; 2],
+) -> &'static str {
     use fd_protocol::overlay::{InkColor, InkCommand};
 
     let contacts = [
-        ("Chandhan", "personal", "home@example.invalid"),
-        ("Chandhan", "work", "office@example.invalid"),
+        ("Chandhan", "personal", endpoints[0]),
+        ("Chandhan", "work", endpoints[1]),
     ];
     let mut candidates: Vec<_> = contacts.into_iter().filter(|c| c.0 == name).collect();
     let mut replies = [(2, "Chandhan"), (3, "the work one")].into_iter();
@@ -478,7 +483,12 @@ fn clarify_draft_then_send_only_to_the_approved_contact() {
     for change_recipient in [false, true] {
         with_host("Send", Recipient::Unresolved, |host| {
             assert_eq!(host.transcript(1, request), Heard::Applied);
-            let selected = choose_contact(host, request, name);
+            let selected = choose_contact(
+                host,
+                request,
+                name,
+                ["home@example.invalid", "office@example.invalid"],
+            );
             assert_eq!(
                 host.mock
                     .ink_commands
@@ -587,5 +597,104 @@ fn clarify_draft_then_send_only_to_the_approved_contact() {
             }
             assert_eq!(*host.mock.injected_steps.lock().unwrap(), expected);
         });
+    }
+}
+
+// Synthetic conversation selection replaces the mail composer's To/Tab sequence.
+// The host supplies the conversation identity and advances the revision on edits.
+#[test]
+fn chat_draft_and_approval_stay_bound_to_the_conversation_and_body() {
+    use fd_protocol::actions::{KeyModifier, ShortcutKey};
+    let request = "Draft a message to Chandhan: Lunch at noon?";
+    for (app, modifiers) in [("Messages", vec![]), ("Team Chat", vec![KeyModifier::Cmd])] {
+        for change in ["none", "thread", "app", "body"] {
+            with_host("Send message", Recipient::Unresolved, |host| {
+                assert_eq!(host.transcript(1, request), Heard::Applied);
+                let thread = choose_contact(host, request, "Chandhan", ["personal-17", "work-42"]);
+                assert_eq!(thread, "work-42");
+                let mut editor = host.mock.focused_target().unwrap();
+                editor.role = Some("AXTextArea".into());
+                editor.label = Some("Chat".into());
+                host.mock
+                    .hit_overrides
+                    .lock()
+                    .unwrap()
+                    .push((LogicalPoint::new(0., 0.), editor));
+                host.step = ActionStep::Shortcut {
+                    modifiers: modifiers.clone(),
+                    key: ShortcutKey::Enter,
+                };
+                assert!(matches!(
+                    host.mock
+                        .action_effect(&host.step, &[host.mock.focused_target().unwrap()])
+                        .unwrap(),
+                    ActionEffect::Commit { .. }
+                ));
+                let draft = ActionStep::TypeText {
+                    text: request.split_once(": ").unwrap().1.into(),
+                };
+                let turn = host
+                    .session
+                    .begin_task(request, TaskScope::DraftOnly)
+                    .unwrap();
+                let burst = ModelOutputEvent::ActionBurst(SpeculativeActionBurst {
+                    burst_id: "chat-draft".into(),
+                    steps: vec![draft, host.step.clone()],
+                });
+                assert!(matches!(
+                    host.session
+                        .on_model_event(turn, burst)
+                        .unwrap()
+                        .unwrap()
+                        .aborted,
+                    Some(AbortReason::SafetyBlocked { .. })
+                ));
+                let mut expected = vec![ActionStep::TypeText {
+                    text: "Lunch at noon?".into(),
+                }];
+                assert_eq!(*host.mock.injected_steps.lock().unwrap(), expected);
+                assert!(host.prompts().is_empty());
+
+                host.speech_onset();
+                assert_eq!(host.transcript(4, "Send it now"), Heard::Applied);
+                let summary = format!("Send via {app} to {thread}");
+                host.resolve_recipient(&summary, 1);
+                assert_eq!(
+                    host.propose("Send it now"),
+                    Some(AbortReason::ConfirmationRequired)
+                );
+                assert!(
+                    matches!(host.mock.host_ui_commands.lock().unwrap().as_slice(),
+                    [HostUiCommand::PresentNativeConfirmation { action_summary, .. }] if action_summary == &summary)
+                );
+                assert_eq!(*host.mock.injected_steps.lock().unwrap(), expected);
+                let token = host.prompts().pop().unwrap();
+                match change {
+                    "thread" => {
+                        host.resolve_recipient(&format!("Send via {app} to personal-17"), 1)
+                    }
+                    "app" => host.resolve_recipient("Send via Other Chat to work-42", 1),
+                    "body" => host.resolve_recipient(&summary, 2),
+                    "none" => (),
+                    _ => unreachable!(),
+                }
+                let result = host.session.resolve_confirmation(&token, true);
+                if change == "none" {
+                    result.unwrap();
+                    expected.push(host.step.clone());
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(SessionError::Aborted(AbortReason::SafetyBlocked { .. }))
+                    ));
+                }
+                assert_eq!(
+                    host.session.resolve_confirmation(&token, true),
+                    Err(SessionError::Stale)
+                );
+                assert_eq!(host.prompts().len(), 1);
+                assert_eq!(*host.mock.injected_steps.lock().unwrap(), expected);
+            });
+        }
     }
 }
