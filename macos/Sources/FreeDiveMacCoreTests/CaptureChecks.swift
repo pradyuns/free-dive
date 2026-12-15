@@ -6,6 +6,7 @@ import ImageIO
 // Only synthetic images and typed, value-free AX evidence enter this test.
 @MainActor
 func checkCapturePolicy() async throws {
+    try await checkOverviewMaskEdges()
     try await checkOverviewSizing()
     let window = CaptureWindow(id: 12, pid: getpid() + 1)
     let frame = CGRect(x: -880, y: -130, width: 640, height: 400)
@@ -266,6 +267,11 @@ func checkCapturePolicy() async throws {
 }
 
 private func checkMask(_ jpeg: Data, width: Int, height: Int, x: Int, y: Int) throws {
+    let pixels = grayscalePixels(jpeg, width: width, height: height)
+    precondition(pixels[y * width + x] < 4 && pixels[(height - 2) * width + x] > 250)
+}
+
+private func grayscalePixels(_ jpeg: Data, width: Int, height: Int) -> [UInt8] {
     let source = CGImageSourceCreateWithData(jpeg as CFData, nil)!
     let image = CGImageSourceCreateImageAtIndex(source, 0, nil)!
     precondition(image.width == width && image.height == height)
@@ -273,7 +279,46 @@ private func checkMask(_ jpeg: Data, width: Int, height: Int, x: Int, y: Int) th
                         space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
     ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
     let pixels = ctx.data!.assumingMemoryBound(to: UInt8.self)
-    precondition(pixels[y * width + x] < 4 && pixels[(height - 2) * width + x] > 250)
+    return withExtendedLifetime(ctx) { Array(UnsafeBufferPointer(start: pixels, count: width * height)) }
+}
+
+@MainActor
+private func checkOverviewMaskEdges() async throws {
+    // Both sizing modes halve this 2x image. Insetting by one native pixel
+    // leaves each edge column half white before the overview mask is painted.
+    let window = CaptureWindow(id: 14, pid: getpid() + 1)
+    let frame = CGRect(x: 0, y: 0, width: 1024, height: 128)
+    let ctx = CGContext(data: nil, width: 2048, height: 256, bitsPerComponent: 8, bytesPerRow: 0,
+                        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+    ctx.setFillColor(gray: 1, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 0, width: 2048, height: 256))
+    let white = ctx.makeImage()!
+    let aligned = CGRect(x: 64, y: 32, width: 32, height: 64)
+
+    for sizing in [OverviewSizing.logicalPoints, .compact] {
+        @MainActor func middleRow(mask: CGRect) async throws -> [UInt8] {
+            let scope = CaptureScope(window: window, generation: 1, tab: 42, frame: frame, scale: 2,
+                                     masks: [mask], elements: [], sensitivity: .safe)
+            let gate = WindowCaptureGate(selected: window, overviewSizing: sizing)
+            gate.observe(scope, sequence: 1)
+            let ticket = gate.begin()!
+            gate.observe(scope, sequence: 2)
+            try await gate.stage(white, ticket: ticket, crop: nil, speechOnset: false)
+            gate.observe(scope, sequence: 3)
+            let pixels = grayscalePixels(gate.take(.upload)!.overview, width: 1024, height: 128)
+            return Array(pixels[(64 * 1024)..<(65 * 1024)])
+        }
+
+        let full = try await middleRow(mask: aligned)
+        let inset = try await middleRow(mask: aligned.insetBy(dx: 0.5, dy: 0))
+        // Both masks round out to columns 64...95. Allow for JPEG variation.
+        for (edge, outside) in [(64, 63), (95, 96)] {
+            precondition(full[edge] < 32 && abs(Int(inset[edge]) - Int(full[edge])) < 32,
+                         "\(sizing) failed to repaint masked column \(edge) after resizing")
+            precondition(full[outside] > 192 && inset[outside] > 192,
+                         "\(sizing) obscured public column \(outside)")
+        }
+    }
 }
 
 @MainActor
