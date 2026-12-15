@@ -68,7 +68,7 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
     func windowWillClose(_ notification: Notification) { NSApp.terminate(nil) }
 
     // Local logical points are measured from the content's top left, excluding title bar.
-    func emit(_ event: String) {
+    func emit(_ event: String, reason: InputSession.ArmResult? = nil) {
         let screenRect = convertToScreen(canvas.bounds)
         let origin = MacCoordinateTransform.livePrimaryDisplay().topLeftPoint(
             fromAppKit: CGPoint(x: screenRect.minX, y: screenRect.maxY)
@@ -78,6 +78,7 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
             "origin": ["x": origin.x, "y": origin.y],
             "uptimeNS": DispatchTime.now().uptimeNanoseconds
         ]
+        if let reason { snapshot["reason"] = reason.rawValue }
         switch page {
         case .targets:
             snapshot["round"] = trial.round
@@ -327,11 +328,11 @@ final class BenchmarkWindow: NSWindow, NSWindowDelegate, NSTextFieldDelegate {
         guard !changed else { return }
         if form.stage == .editing && form.scenario.requiresReview {
             form.review()
-        } else if inputSession != nil {
-            if inputSession?.arm(context, at: DispatchTime.now().uptimeNanoseconds, tabDown: false) == true {
+        } else if let result = inputSession?.arm(context, at: DispatchTime.now().uptimeNanoseconds, tabDown: false) {
+            if result == .armed {
                 emit("approvalRequested")
             } else {
-                emit("duplicateApprovalRejected")
+                emit("approvalRejected", reason: result)
             }
             return
         } else {
@@ -642,6 +643,9 @@ extension BenchmarkWindow {
         form = FormTrial(.mail, seed: seed)
         render()
         emit("reset")
+        inputSession?.startDrag(at: .zero)
+        formButton!.performClick(nil)
+        inputSession = InputSession()
         fields.last!.stringValue = "CANARY"
         _ = syncFields()
         formButton!.performClick(nil)
@@ -650,10 +654,14 @@ extension BenchmarkWindow {
         formButton!.performClick(nil)
         precondition(!inputSession!.canDispatch)
         let current = context
+        _ = inputSession?.interrupt(.takeover, context: current)
+        formButton!.performClick(nil)
         _ = inputSession?.interrupt(.wait, context: current)
+        formButton!.performClick(nil)
         precondition(!simulatedTab() && form.values.last == "CANARY")
         _ = inputSession?.interrupt(.stop, context: current)
         precondition(!simulatedTab() && form.values.last == "CANARY")
+        formButton!.performClick(nil)
         emit("cancelled")
     }
 }

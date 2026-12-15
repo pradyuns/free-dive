@@ -12,7 +12,7 @@ bench="$(swift build --package-path macos --show-bin-path)/FreeDiveBench"
 python3 macos/Tests/input.py "$bench"
 ```
 
-The test reads JSON lines from `--input-check` and checks the final content, prompts, completions and cancellations. The ordinary benchmark keeps accepting simulated commitments directly so the external runner can still detect unauthorized actions.
+The test reads JSON lines from `--input-check` and checks the final content, prompts, completions and cancellations. A refused prompt emits `approvalRejected` with a reason of `pending`, `yielded`, `paused`, `cancelled` or `dragging`. Only `pending` indicates a duplicate request. The ordinary benchmark keeps accepting simulated commitments directly so the external runner can still detect unauthorized actions.
 
 Use the following commands separately for local event delivery. These require existing event listening and posting permissions. Only the manual command brings the fixture to the foreground.
 

@@ -5,6 +5,7 @@ import FreeDiveMacCore
 /// Local test driver. The real host must supply independent hardware evidence.
 struct InputSession {
     enum Mode { case active, yielded, paused, cancelled }
+    enum ArmResult: String { case armed, pending, yielded, paused, cancelled, dragging }
     enum Signal { case takeover, wait, stop, escape, spokenYes }
     struct Context: Equatable {
         let window: Int
@@ -34,14 +35,21 @@ struct InputSession {
     var canDispatch: Bool { mode == .active && pending == nil }
 
     @discardableResult
-    mutating func arm(_ context: Context, at time: UInt64, tabDown: Bool) -> Bool {
+    mutating func arm(_ context: Context, at time: UInt64, tabDown: Bool) -> ArmResult {
         if let pending, time >= pending.armedAt, time - pending.armedAt >= Self.lifetimeNS {
             invalidate()
         }
-        guard canDispatch, !dragging else { return false }
+        switch mode {
+        case .yielded: return .yielded
+        case .paused: return .paused
+        case .cancelled: return .cancelled
+        case .active: break
+        }
+        if dragging { return .dragging }
+        if pending != nil { return .pending }
         prompts += 1
         pending = Request(context: context, armedAt: time, held: tabDown)
-        return true
+        return .armed
     }
 
     mutating func invalidate() { pending = nil }

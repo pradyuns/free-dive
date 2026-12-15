@@ -59,9 +59,9 @@ private func checkInput(_ window: BenchmarkWindow) {
     }
 
     var expired = InputSession()
-    precondition(expired.arm(original, at: 100, tabDown: false))
-    precondition(!expired.arm(original, at: 99 + InputSession.lifetimeNS, tabDown: false))
-    precondition(expired.arm(original, at: 100 + InputSession.lifetimeNS, tabDown: false))
+    precondition(expired.arm(original, at: 100, tabDown: false) == .armed)
+    precondition(expired.arm(original, at: 99 + InputSession.lifetimeNS, tabDown: false) == .pending)
+    precondition(expired.arm(original, at: 100 + InputSession.lifetimeNS, tabDown: false) == .armed)
     precondition(!expired.tab(tab, context: original, focused: true, verified: true,
                               now: 101 + InputSession.lifetimeNS))
 

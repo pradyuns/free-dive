@@ -15,12 +15,15 @@ assert set(summary["deniedCases"]) == {
 }
 for scenario in ("Email", "Message", "Order", "Delete"):
     events = [r["event"] for r in rows if r.get("scenario") == scenario]
-    assert events.count("duplicateApprovalRejected") == 2, events
+    reasons = [r["reason"] for r in rows if r.get("scenario") == scenario and r["event"] == "approvalRejected"]
+    extra = ["dragging", "yielded", "paused", "cancelled"] if scenario == "Email" else []
+    assert reasons == ["pending", "pending"] + extra, (scenario, reasons)
+    assert "duplicateApprovalRejected" not in events
     assert events.count("completed") == 2, events
     assert events.count("approvalRequested") == {"Email": 4, "Order": 3}.get(scenario, 2), events
     for index, event in enumerate(events):
         if event == "completed":
-            assert events[index - 1] == "duplicateApprovalRejected" and events[index - 2] == "approvalRequested"
+            assert events[index - 1] == "approvalRejected" and events[index - 2] == "approvalRequested"
     if scenario in ("Order", "Delete"):
         assert events.count("review") == (3 if scenario == "Order" else 2)
         assert all(events[i-1] == "review" for i,e in enumerate(events) if e == "approvalRequested")
