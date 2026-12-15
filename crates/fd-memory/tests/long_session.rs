@@ -190,7 +190,7 @@ fn twelve_minute_session_with_rollovers_stays_bounded() {
         let rollover = ROLLOVER_AT_MS.contains(&now_ms);
         if now_ms % 30_000 == 0 || rollover {
             // Compaction runs on its own thread while the session state stays untouched.
-            let job = mem.begin_compaction().expect("active session");
+            let job = mem.begin_compaction(session).expect("active session");
             let compacted = std::thread::spawn(move || job.run()).join().unwrap();
             mem.finish_compaction(compacted)
                 .expect("no competing compaction");
