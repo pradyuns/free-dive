@@ -45,16 +45,20 @@ public struct PendingApproval {
         }
         let press = down
         down = nil
-        guard origin != .unverified, !held, event.timestamp > armedAt, event.timestamp <= now,
+        guard event.timestamp > armedAt, event.timestamp <= now,
               !SyntheticEventTagging.isTagged(event, magicTag: tag) else { return .waiting }
-        // Clicks use presentation time. Each Tab down or up restarts the keyboard
-        // interval, even when the press itself cannot approve.
+        // Unverified or held Tab activity can delay approval, but cannot change
+        // trusted key state. Clicks still use presentation time.
+        let isTab = (event.type == .keyDown || event.type == .keyUp)
+            && event.getIntegerValueField(.keyboardEventKeycode) == 48
         var quietSince = armedAt
-        if event.type == .keyDown || event.type == .keyUp {
-            guard event.getIntegerValueField(.keyboardEventKeycode) == 48,
-                  event.timestamp > lastTabEvent else { return .waiting }
+        if isTab {
+            guard event.timestamp > lastTabEvent else { return .waiting }
             quietSince = lastTabEvent
             lastTabEvent = event.timestamp
+        }
+        guard origin != .unverified, !held else { return .waiting }
+        if isTab {
             let wasHeld = tabHeld
             tabHeld = event.type == .keyDown
             guard tabHeld, !wasHeld else { return .waiting }
