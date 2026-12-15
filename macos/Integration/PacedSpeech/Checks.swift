@@ -43,6 +43,28 @@ import FreeDiveMacCore
         precondition(count == 2 && turn.released)
         turn.cancel()
         precondition(!turn.released)
+        // Offline replay can queue a full snapshot. The streaming producer still
+        // fails closed on the 33rd unconsumed packet.
+        let frames = (0..<33).map { [Int16](repeating: Int16($0), count: 320) }
+        let snapshot = try SpeechPackets(snapshot: frames)
+        var replayed: [[Int16]] = []
+        for try await frame in snapshot.testPackets { replayed.append(frame) }
+        precondition(snapshot.released && replayed == frames)
+        let streaming = SpeechPackets()
+        for index in 0..<32 {
+            try streaming.append(startNs: UInt64(index) * 20_000_000, samples: frames[index])
+        }
+        do {
+            try streaming.append(startNs: 640_000_000, samples: frames[32])
+            preconditionFailure("Streaming overflow accepted")
+        } catch SpeechPackets.Failure.overflow {}
+        for invalid in [[], [[Int16](repeating: 0, count: 319)], Array(repeating: frames[0], count: 1001)] {
+            do {
+                _ = try SpeechPackets(snapshot: invalid)
+                preconditionFailure("Invalid snapshot accepted")
+            } catch SpeechPackets.Failure.invalid {}
+        }
+        print("Speech packet replay and streaming bounds passed")
         print("Speech packet checks passed")
     }
 }

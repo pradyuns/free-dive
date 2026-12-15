@@ -49,7 +49,7 @@ private func listen(_ mode: Mode, next: () -> [Int16]) async throws -> Observati
         observation.cutNs = stamp
         if let voiced = detector.speechEndNs {
             guard stamp < SpeechEndpointer.maxNs else { throw Failure("capture cap") }
-            try packets.release()
+            try packets.release(expectedSamples: Int(stamp / 62_500))
             let text = try await recognition.value
             observation.final = Final(text: text, start: start, speechEnd: start + voiced,
                                       received: now(), maxLateMs: ms(observation.worst))

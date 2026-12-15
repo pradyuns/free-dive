@@ -25,7 +25,7 @@ package final class SpeechPackets: @unchecked Sendable {
         for (index, samples) in snapshot.enumerated() {
             try append(startNs: UInt64(index) * 20_000_000, samples: samples)
         }
-        try release()
+        try release(expectedSamples: snapshot.count * 320)
     }
 
     #if SPEECH_PACKET_CHECKS
