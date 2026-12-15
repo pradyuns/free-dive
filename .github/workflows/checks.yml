@@ -21,6 +21,7 @@ jobs:
         with:
           node-version: 22
       - run: node --test ui/overlay/overlay.test.mjs
+      - run: python3 -B tools/cha33/test_score.py
   swift:
     runs-on: macos-latest
     steps:
