@@ -1,161 +1,283 @@
 import Foundation
 import FreeDiveMacCore
 
-@MainActor
-private final class Inputs: ListeningInputs {
-    var permissions: Set<ListeningPermission> = [.microphone, .screen, .accessibility]
-    var tick: (() -> Void)?
-    var changed: (() -> Void)?
-    var audio: AudioReceiver?
-    var time: UInt64 = 2_000_000
-    var point: CGPoint? = CGPoint(x: -12, y: 90)
-    var stops = 0
-    var fail = false
+private final class Box<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+    init(_ value: Value) { self.value = value }
+    func update<T>(_ body: (inout Value) throws -> T) rethrows -> T { try lock.withLock { try body(&value) } }
+    var current: Value { update { $0 } }
+}
 
-    func observePermissions(_ callback: @escaping () -> Void) { changed = callback }
-    func pointer() -> CGPoint? { point }
-    func startMicrophone(_ receive: @escaping AudioReceiver) throws {
-        audio = receive
-        if fail {
-            receive(2_000_000, Array(repeating: 7, count: 320))
+private final class Inputs: ListeningInputs {
+    struct State {
+        var permissions: Set<ListeningPermission> = [.microphone, .screen, .accessibility]
+        var tick: (@Sendable () -> Void)?
+        var changed: (@Sendable () -> Void)?
+        var audio: AudioReceiver?
+        var time: UInt64 = 24_000_000
+        var point: CGPoint? = CGPoint(x: -12, y: 90)
+        var stops = 0
+        var owner: UUID?
+        var readDelay: UInt64 = 0
+        var resetClock = false
+        var fail = false
+    }
+    let state = Box(State())
+    var permissions: Set<ListeningPermission> { state.current.permissions }
+    func observePermissions(_ id: UUID, _ callback: @escaping @Sendable () -> Void) {
+        state.update { $0.owner = id; $0.changed = callback }
+    }
+    func pointer() -> CGPoint? {
+        state.update {
+            if $0.resetClock { $0.time = 24_000_000 } else { $0.time += $0.readDelay }
+            return $0.point
+        }
+    }
+    func startMicrophone(_ id: UUID, _ receive: @escaping AudioReceiver) throws {
+        try state.update {
+            guard $0.owner == id else { throw CancellationError() }
+            $0.audio = receive
+        }
+        if state.current.fail {
+            receive(0, Array(repeating: 7, count: 320))
             throw CancellationError()
         }
     }
-    func stop() {
-        stops += 1
-        changed = nil
-        audio = nil
+    func stop(_ id: UUID) {
+        state.update {
+            guard $0.owner == id else { return }
+            $0.stops += 1
+            $0.owner = nil
+            $0.changed = nil
+            $0.audio = nil
+        }
     }
 }
 
-private final class Recorder: ListeningSink, @unchecked Sendable {
-    // Only read after the serial worker drains.
-    var samples: [ListeningSample] = []
-    var cancelled = 0
-    var closed = 0
-    var onSend: (@Sendable () -> Void)?
-    func send(_ sample: ListeningSample) {
-        samples.append(sample)
-        onSend?()
+private final class Recorder: ListeningSink {
+    struct State {
+        var samples: [ListeningSample] = []
+        var cancelled = 0
+        var closed = 0
+        var approval = true
+        var attempts = 0
     }
-    func cancel() { cancelled += 1 }
-    func close() { closed += 1 }
+    let state = Box(State())
+    let beforeCommit: @Sendable () -> Void
+    let failure: ListeningFailure?
+    init(failure: ListeningFailure? = nil, beforeCommit: @escaping @Sendable () -> Void = {}) {
+        self.failure = failure
+        self.beforeCommit = beforeCommit
+    }
+    func send(_ sample: ListeningSample) throws(ListeningFailure) {
+        state.update { $0.attempts += 1 }
+        beforeCommit()
+        if let failure { throw failure }
+        let accepted = state.update {
+            guard $0.cancelled == 0 else { return false }
+            $0.samples.append(sample)
+            return true
+        }
+        if !accepted { throw .cancelled }
+    }
+    func cancel() { state.update { $0.cancelled += 1; $0.approval = false } }
+    func close() { state.update { $0.closed += 1 } }
 }
 
 @MainActor
 func checkListeningSession() {
     let worker = DispatchQueue(label: "test.delivery")
-    func make(_ input: Inputs, _ sink: Recorder, voice: Bool = true) -> ListeningSession {
+    func make(_ input: Inputs, _ sink: Recorder, voice: Bool = true, identity: Bool = false) -> ListeningSession {
         ListeningSession(app: "Fixture", provider: "Offline", voice: voice,
                          inputs: input, sink: sink, worker: worker,
-                         clock: ListeningClock(ticks: { input.time }, nanoseconds: { $0 == .max ? .max : $0 / 2 }),
+                         clock: ListeningClock(ticks: { input.state.current.time },
+                                               nanoseconds: { identity ? $0 : $0 / 3 * 125 + $0 % 3 * 125 / 3 }),
                          schedule: { tick in
-                             input.tick = tick
-                             return { input.tick = nil }
+                             input.state.update { $0.tick = tick }
+                             return { input.state.update { $0.tick = nil } }
                          })
     }
-
+    func ticks(_ ns: UInt64) -> UInt64 { ns * 3 / 125 }
+    let frame = Array(repeating: Int16(1), count: 320)
     for voice in [false, true] {
         let input = Inputs(), sink = Recorder()
-        input.permissions.remove(.microphone)
+        input.state.update { _ = $0.permissions.remove(.microphone) }
         let session = make(input, sink, voice: voice)
         precondition(session.app == "Fixture" && session.provider == "Offline")
         precondition(session.required.contains(.microphone) == voice)
-        precondition(session.start() == !voice)
-        precondition(input.audio == nil && (input.tick == nil) == voice)
+        precondition(session.start() == !voice && input.state.current.audio == nil)
         session.stop()
         worker.sync {}
-        precondition(sink.samples.isEmpty && sink.closed == 1)
+        precondition(sink.state.current.closed == 1)
     }
+
+    let shared = Inputs()
+    var first: ListeningSession? = make(shared, Recorder())
+    precondition(first!.start())
+    let old = shared.state.current
+    first = nil
+    let second = make(shared, Recorder())
+    precondition(second.start())
+    old.audio!(0, frame)
+    old.changed!()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    precondition(second.running && shared.state.current.audio != nil && shared.state.current.changed != nil)
+    second.stop()
 
     for revoke in [false, true] {
         let input = Inputs(), sink = Recorder()
         let session = make(input, sink)
         worker.suspend()
         precondition(session.start())
-        let late = input.audio!, tick = input.tick!
+        let late = input.state.current.audio!, tick = input.state.current.tick!
         tick()
-        late(1_000_000, Array(repeating: 1, count: 320))
+        late(0, frame)
         if revoke {
-            input.permissions.remove(.microphone)
-            input.changed!()
-        } else {
-            session.stop()
-        }
-        precondition(input.tick == nil && input.audio == nil && input.changed == nil)
-        late(41_000_000, Array(repeating: 2, count: 320))
+            input.state.update { _ = $0.permissions.remove(.microphone) }
+            input.state.current.changed!()
+        } else { session.stop() }
+        precondition(input.state.current.tick == nil && input.state.current.audio == nil)
+        late(ticks(20_000_000), frame)
         tick()
         session.stop()
-        precondition(!session.start() && input.stops == 1 && sink.cancelled == 1)
+        precondition(!session.start() && input.state.current.stops == 1 && sink.state.current.cancelled == 1)
         worker.resume()
         worker.sync {}
-        precondition(sink.samples.isEmpty && sink.closed == 1)
+        precondition(sink.state.current.samples.isEmpty && sink.state.current.closed == 1)
     }
 
     let input = Inputs(), sink = Recorder()
     let session = make(input, sink)
     precondition(session.start())
-    input.tick!()
-    input.tick!()
-    input.time -= 1
-    input.tick!()
-    input.time = 62_000_000
-    input.tick!()
-    input.time += 2
-    input.point = CGPoint(x: CGFloat.nan, y: 0)
-    input.tick!()
-    let send = input.audio!
-    send(2_000_000, Array(repeating: 1, count: 160))
-    send(22_000_000, Array(repeating: 2, count: 320))
-    send(2_000_000, Array(repeating: 9, count: 320))
-    send(82_000_000, Array(repeating: 3, count: 640))
-    send(UInt64.max, [1, 2])
+    let tick = input.state.current.tick!
+    input.state.update { $0.point = nil }
+    tick()
+    input.state.update { $0.point = CGPoint(x: CGFloat.nan, y: 0) }
+    tick()
+    input.state.update {
+        $0.point = CGPoint(x: -12, y: 90)
+        $0.time = 240_000_000
+        $0.resetClock = true
+    }
+    tick()
     worker.sync {}
-    precondition(sink.samples == [
-        .pointer(1_000_000, CGPoint(x: -12, y: 90)),
-        .pointer(31_000_000, CGPoint(x: -12, y: 90)),
-        .pcm(1_000_000, Array(repeating: 1, count: 160) + Array(repeating: 2, count: 160)),
-        .pcm(41_000_000, Array(repeating: 3, count: 320)),
-        .pcm(61_000_000, Array(repeating: 3, count: 320))
+    precondition(sink.state.current.samples.isEmpty)
+    input.state.update { $0.resetClock = false; $0.readDelay = 480_000 }
+    tick()
+    worker.sync {}
+    input.state.update { $0.time = 24_000_000; $0.readDelay = 0 }
+    tick()
+    worker.suspend()
+    for _ in 1...30 {
+        input.state.update { $0.time += 480_000 }
+        tick()
+    }
+    worker.resume()
+    worker.sync {}
+    precondition(sink.state.current.samples == [
+        .pointer(1_000_000_000, CGPoint(x: -12, y: 90)),
+        .pointer(1_600_000_000, CGPoint(x: -12, y: 90))
     ])
-    session.stop()
+    input.state.update { _ = $0.permissions.remove(.screen) }
+    tick()
+    precondition(!session.running && input.state.current.audio == nil)
 
-    // Stop while the first packet is in flight. Neither the rest of that
-    // callback nor later jobs can enter the sink. Close waits for send.
-    let blocked = Inputs(), slow = Recorder()
+    for (count, jitter) in [(160, 1), (64, 300_000)] {
+        let source = Inputs(), record = Recorder()
+        let live = make(source, record, identity: true)
+        precondition(live.start())
+        let audio = source.state.current.audio!
+        for n in 0..<10 {
+            let ns = 1_000_000 + n * count * 62_500 + (n.isMultiple(of: 2) ? jitter : -jitter)
+            source.state.update { $0.time = UInt64(ns) }
+            audio(UInt64(ns), Array(repeating: 1, count: count))
+        }
+        worker.sync {}
+        let anchor = UInt64(1_000_000 + jitter)
+        let expected = (0..<(count / 32)).map { ListeningSample.pcm(anchor + UInt64($0) * 20_000_000, frame) }
+        precondition(record.state.current.samples == expected && live.running)
+        live.stop()
+    }
+
+    let splice = Inputs(), joined = Recorder()
+    let overlap = make(splice, joined)
+    precondition(overlap.start())
+    splice.state.current.audio!(0, Array(frame.prefix(160)))
+    let tail = Array(repeating: Int16(2), count: 160)
+    splice.state.current.audio!(ticks(8_000_000), Array(frame.prefix(32)) + tail)
+    worker.sync {}
+    precondition(joined.state.current.samples == [.pcm(0, Array(frame.prefix(160)) + tail)])
+    overlap.stop()
+
+    // Loss must revoke an armed decision even with the serial worker stalled.
+    for (time, count, reason) in [(50_000_000, 320, ListeningFailure.discontinuity),
+                                  (10_000_000, 320, .discontinuity), (0, 320, .discontinuity),
+                                  (30_000_000, 4097, .overflow), (30_000_000, 0, .discontinuity),
+                                  (3_000_000_000, 320, .clock), (30_000_000, 320, .overflow)] {
+        let source = Inputs(), record = Recorder()
+        let live = make(source, record)
+        precondition(live.start())
+        worker.suspend()
+        let audio = source.state.current.audio!
+        audio(ticks(10_000_000), frame)
+        audio(ticks(UInt64(time)), Array(repeating: 1, count: count))
+        if live.running {
+            for n in 2...16 { audio(ticks(10_000_000 + UInt64(n) * 20_000_000), frame) }
+        }
+        precondition(live.failure == reason && !record.state.current.approval)
+        precondition(source.state.current.audio == nil)
+        worker.resume()
+        worker.sync {}
+        precondition(record.state.current.samples.isEmpty && record.state.current.closed == 1)
+    }
+
+    for error in [ListeningFailure.busy, .stale, .invalid, .denied, .cancelled, .internalError] {
+        let source = Inputs(), record = Recorder(failure: error)
+        let live = make(source, record)
+        precondition(live.start())
+        source.state.current.audio!(0, frame + frame)
+        worker.sync {}
+        worker.sync {}
+        precondition(live.failure == error && !live.running && source.state.current.audio == nil)
+        precondition(record.state.current.attempts == 1 && record.state.current.closed == 1)
+    }
+
     let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
-    slow.onSend = {
+    let blocked = Inputs(), slow = Recorder {
         entered.signal()
         precondition(resume.wait(timeout: .now() + 5) == .success)
     }
     let live = make(blocked, slow)
     precondition(live.start())
-    blocked.audio!(1_000_000, Array(repeating: 1, count: 640))
+    blocked.state.current.audio!(0, frame + frame)
     precondition(entered.wait(timeout: .now() + 5) == .success)
-    blocked.tick!()
+    blocked.state.current.tick!()
     live.stop()
-    precondition(slow.cancelled == 1 && slow.closed == 0)
+    precondition(slow.state.current.cancelled == 1 && slow.state.current.closed == 0)
+    precondition(blocked.state.current.audio == nil)
     resume.signal()
     worker.sync {}
-    precondition(slow.samples.count == 1 && slow.closed == 1)
-
-    let burst = Inputs(), bounded = Recorder()
-    let limited = make(burst, bounded)
-    precondition(limited.start())
-    worker.suspend()
-    for index in 0..<32 {
-        burst.audio!(UInt64(index + 1) * 40_000_000, Array(repeating: 0, count: 320))
-    }
-    worker.resume()
-    worker.sync {}
-    precondition(bounded.samples.count == 16)
-    burst.permissions.remove(.screen)
-    burst.tick!()
-    precondition(!limited.running && burst.audio == nil)
+    precondition(slow.state.current.samples.isEmpty && slow.state.current.closed == 1)
 
     let broken = Inputs(), other = Recorder()
-    broken.fail = true
+    broken.state.update { $0.fail = true }
     precondition(!make(broken, other).start())
     worker.sync {}
-    precondition(broken.stops == 1 && broken.audio == nil && other.closed == 1 && other.samples.isEmpty)
+    precondition(broken.state.current.stops == 1 && other.state.current.closed == 1 && other.state.current.samples.isEmpty)
+
+    // Exercise the real timer with a stationary fake pointer while main waits.
+    let polls = DispatchSemaphore(value: 0)
+    let timerSink = Recorder { polls.signal() }
+    let timerInputs = Inputs()
+    let timer = ListeningSession(app: "Fixture", provider: "Offline", inputs: timerInputs, sink: timerSink)
+    precondition(timer.start() && timerInputs.state.current.audio == nil)
+    for _ in 0..<6 { precondition(polls.wait(timeout: .now() + 1) == .success) }
+    timer.stop()
+    let times = timerSink.state.current.samples.compactMap { sample -> UInt64? in
+        if case .pointer(let time, _) = sample { return time }
+        return nil
+    }
+    precondition(times.count >= 5)
+    print("Synthetic pointer maximum gap (ns)", zip(times.dropFirst(), times).map(-).max()!)
 }

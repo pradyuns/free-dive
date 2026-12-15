@@ -3,47 +3,60 @@ import Foundation
 
 public enum ListeningPermission: Sendable { case microphone, screen, accessibility }
 
-/// Use the same conversion for the first sample's Core Audio host time and pointer polls.
-package struct ListeningClock {
-    let ticks: @MainActor () -> UInt64
+package struct ListeningClock: Sendable {
+    let ticks: @Sendable () -> UInt64
     let nanoseconds: @Sendable (UInt64) -> UInt64
+    var now: UInt64 { nanoseconds(ticks()) }
 
-    package init(ticks: @escaping @MainActor () -> UInt64,
+    package init(ticks: @escaping @Sendable () -> UInt64,
                  nanoseconds: @escaping @Sendable (UInt64) -> UInt64) {
         self.ticks = ticks
         self.nanoseconds = nanoseconds
     }
 }
 
-/// Feed owned mono 16 kHz samples from a capture worker, outside the render callback.
-/// Supply the first sample's Core Audio host ticks and preserve the sample grid.
+/// Owned mono 16 kHz samples and first-sample host ticks, outside the render callback.
 public typealias AudioReceiver = @Sendable (UInt64, [Int16]) -> Void
 
-@MainActor
+/// Thread-safe snapshots and registration-scoped cleanup. Publish revocation
+/// immediately, including while main is busy. Never install callbacks for a
+/// stopped registration, even when stop races startup.
 public protocol ListeningInputs: AnyObject, Sendable {
     var permissions: Set<ListeningPermission> { get }
-    func observePermissions(_ callback: @escaping () -> Void)
+    @MainActor func observePermissions(_ id: UUID, _ callback: @escaping @Sendable () -> Void)
     /// Global top-left logical points. Return nil for synthetic or uncertain origin.
     func pointer() -> CGPoint?
-    func startMicrophone(_ receive: @escaping AudioReceiver) throws
-    /// Unregister all callbacks, including after partial startup.
-    func stop()
+    @MainActor func startMicrophone(_ id: UUID, _ receive: @escaping AudioReceiver) throws
+    /// Nonblocking, safe from inside a callback and after partial startup.
+    func stop(_ id: UUID)
 }
 
-/// Single use. Explicit restart requires fresh inputs and a new core handle.
+private final class PollTimer: @unchecked Sendable {
+    // Dispatch sources support concurrent cancellation after activation.
+    let source = DispatchSource.makeTimerSource(queue: DispatchQueue(
+        label: "FreeDive.pointer", qos: .userInteractive))
+
+    init(_ tick: @escaping @Sendable () -> Void) {
+        source.schedule(deadline: .now(), repeating: .milliseconds(20), leeway: .milliseconds(1))
+        source.setEventHandler(handler: tick)
+        source.activate()
+    }
+}
+
+/// Single use. Explicit restart requires a new core handle.
 @MainActor
 public final class ListeningSession {
     public let app: String
     public let provider: String
     public let required: Set<ListeningPermission>
-    public private(set) var running = false
-    private var ended = false
+    public var running: Bool { delivery.active }
+    public var failure: ListeningFailure? { delivery.failure }
+    private var started = false
     private let inputs: any ListeningInputs
     private let delivery: ListeningDelivery
     private let clock: ListeningClock
-    package typealias CancelTimer = @MainActor @Sendable () -> Void
-    private let schedule: (@escaping @MainActor () -> Void) -> CancelTimer
-    private var cancelTimer: CancelTimer?
+    package typealias CancelTimer = @Sendable () -> Void
+    private let schedule: (@escaping @Sendable () -> Void) -> CancelTimer
 
     public convenience init(app: String, provider: String, voice: Bool = false,
                             inputs: any ListeningInputs, sink: any ListeningSink) {
@@ -51,76 +64,57 @@ public final class ListeningSession {
                   worker: DispatchQueue(label: "FreeDive.listening"),
                   clock: ListeningClock(ticks: { AudioGetCurrentHostTime() },
                                         nanoseconds: { AudioConvertHostTimeToNanos($0) })) { tick in
-            let timer = DispatchSource.makeTimerSource(queue: .main)
-            timer.schedule(deadline: .now(), repeating: .milliseconds(20))
-            timer.setEventHandler { MainActor.assumeIsolated { tick() } }
-            timer.activate()
-            return { timer.cancel() }
+            let timer = PollTimer(tick)
+            return { timer.source.cancel() }
         }
     }
 
     package init(app: String, provider: String, voice: Bool,
                  inputs: any ListeningInputs, sink: any ListeningSink,
                  worker: DispatchQueue, clock: ListeningClock,
-                 schedule: @escaping (@escaping @MainActor () -> Void) -> CancelTimer) {
+                 schedule: @escaping (@escaping @Sendable () -> Void) -> CancelTimer) {
         self.app = app
         self.provider = provider
         required = voice ? [.screen, .accessibility, .microphone] : [.screen, .accessibility]
         self.inputs = inputs
-        delivery = ListeningDelivery(worker: worker, sink: sink)
+        delivery = ListeningDelivery(worker: worker, sink: sink, inputs: inputs, required: required)
         self.clock = clock
         self.schedule = schedule
     }
 
     public func start() -> Bool {
-        guard !ended, !running else { return false }
-        guard !app.isEmpty, !provider.isEmpty, allowed else { stop(); return false }
-        inputs.observePermissions { [weak self] in
-            guard let self, !self.allowed else { return }
-            self.stop()
+        guard !started, !delivery.stopped else { return false }
+        started = true
+        guard !app.isEmpty, !provider.isEmpty, delivery.checkPermissions() else {
+            stop()
+            return false
         }
-        guard !ended, allowed else { stop(); return false }
+        inputs.observePermissions(delivery.id) { [weak delivery] in
+            _ = delivery?.checkPermissions()
+        }
+        guard delivery.checkPermissions() else { return false }
         if required.contains(.microphone) {
             do {
-                try inputs.startMicrophone { [weak delivery, convert = clock.nanoseconds] time, samples in
-                    delivery?.enqueue(.pcm(convert(time), samples))
+                try inputs.startMicrophone(delivery.id) { [weak delivery, clock] time, samples in
+                    guard let delivery, delivery.active, delivery.checkPermissions() else { return }
+                    delivery.audio(clock.nanoseconds(time), samples, now: clock.now)
                 }
             } catch {
-                stop()
+                delivery.stop(.capture)
                 return false
             }
         }
-        guard !ended, allowed else { stop(); return false }
-        running = true
-        delivery.enable()
-        cancelTimer = schedule { [weak self] in self?.poll() }
-        return true
-    }
-
-    private var allowed: Bool { required.isSubset(of: inputs.permissions) }
-
-    private func poll() {
-        guard running else { return }
-        guard allowed else { stop(); return }
-        if let point = inputs.pointer() { delivery.enqueue(.pointer(clock.nanoseconds(clock.ticks()), point)) }
-    }
-
-    public func stop() {
-        guard !ended else { return }
-        ended = true
-        running = false
-        delivery.stop()
-        cancelTimer?()
-        cancelTimer = nil
-        inputs.stop()
-    }
-
-    deinit {
-        guard !ended else { return }
-        delivery.stop()
-        Task { @MainActor [cancelTimer, inputs] in
-            cancelTimer?()
-            inputs.stop()
+        guard delivery.checkPermissions(), delivery.enable() else { return false }
+        let cancel = schedule { [weak delivery, inputs, clock] in
+            guard let delivery, delivery.active, delivery.checkPermissions() else { return }
+            let time = clock.now
+            guard let point = inputs.pointer(), delivery.checkPermissions() else { return }
+            delivery.pointer(time, point, now: clock.now)
         }
+        delivery.install(cancel)
+        return running
     }
+
+    public func stop() { delivery.stop() }
+    deinit { delivery.stop() }
 }
