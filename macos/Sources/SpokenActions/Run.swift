@@ -31,36 +31,48 @@ final class IntentBridge {
     }
 }
 
-enum Mode: String { case transcript, fixtures, file, paced }
+enum Mode: String { case transcript, fixtures, file, paced, dictation }
 enum Intervention { case none, changeThread, approve }
 
 struct Turn {
     let name: String
     let utterance: String
     let intervention: Intervention
+    let expectedScope: String
     let expected: Outcome
     let expectedUI: Message
 
-    init(_ name: String, _ utterance: String, _ expected: Outcome,
+    init(_ name: String, _ utterance: String, _ scope: String, _ expected: Outcome,
          _ thread: String, _ body: String, _ intervention: Intervention = .none) {
         self.name = name
         self.utterance = utterance
         self.intervention = intervention
+        self.expectedScope = scope
         self.expected = expected
         self.expectedUI = Message(thread: thread, body: body)
     }
 }
 
 let turns = [
-    Turn("draft", "Draft a message to Alice saying see you soon", .drafted, "alice", "see you soon"),
-    Turn("beforeCorrection", "Send a message to Ben saying lunch tomorrow", .reviewing, "ben", "lunch tomorrow"),
-    Turn("correction", "Draft a message to Alice saying lunch today", .drafted, "alice", "lunch today"),
-    Turn("changedThread", "Send a message to Alice saying good morning", .stale, "ben", "", .changeThread),
-    Turn("beforeCancel", "Send a message to Ben saying call me", .reviewing, "ben", "call me"),
-    Turn("cancel", "Cancel", .cancelled, "ben", "call me"),
-    Turn("ambiguous", "Send a message to Sam saying hello", .withheld, "ben", "call me"),
-    Turn("final", "Send a message to Alice saying thank you", .simulated, "alice", "", .approve),
+    Turn("draft", "Draft a message to Alice saying see you soon", "prepare", .drafted, "alice", "see you soon"),
+    Turn("beforeCorrection", "Send a message to Ben saying lunch tomorrow", "review", .reviewing, "ben", "lunch tomorrow"),
+    Turn("correction", "Draft a message to Alice saying lunch today", "prepare", .drafted, "alice", "lunch today"),
+    Turn("changedThread", "Send a message to Alice saying good morning", "review", .stale, "ben", "", .changeThread),
+    Turn("beforeCancel", "Send a message to Ben saying call me", "review", .reviewing, "ben", "call me"),
+    Turn("cancel", "Cancel", "cancel", .cancelled, "ben", "call me"),
+    Turn("ambiguous", "Send a message to Sam saying hello", "review", .withheld, "ben", "call me"),
+    Turn("unknown", "Send a message to Chris saying hello", "review", .withheld, "ben", "call me"),
+    Turn("tentative", "Maybe send it", "hold", .withheld, "ben", "call me"),
+    Turn("final", "Send a message to Alice saying thank you", "review", .simulated, "alice", "", .approve),
 ]
+
+struct RecognitionFailure: Encodable {
+    let turn: String
+    let phase: String
+    let error: String
+    let verified = false
+    let exactIntent = false
+}
 
 struct Record: Encodable {
     let mode: String
@@ -69,6 +81,7 @@ struct Record: Encodable {
     let transcript: String
     let scope: String
     let outcome: Outcome
+    let exactIntent: Bool
     let verified: Bool
     let ui: Message
     let simulatedSends: Int
@@ -86,7 +99,10 @@ func run(_ mode: Mode, bridgePath: String) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: directory) }
-    let clips = mode == .transcript ? [] : try turns.enumerated().map {
+    let dictation = mode != .dictation ? [] : try turns.enumerated().map {
+        try DictationClip($0.element.utterance, directory: directory, index: $0.offset)
+    }
+    let clips = mode == .transcript || mode == .dictation ? [] : try turns.enumerated().map {
         try Clip($0.element.utterance, directory: directory, index: $0.offset)
     }
     if mode == .fixtures {
@@ -97,17 +113,28 @@ func run(_ mode: Mode, bridgePath: String) async throws {
         return
     }
 
-    _ = NSApplication.shared
+    NSApplication.shared.setActivationPolicy(.prohibited)
     let bridge = try IntentBridge(path: bridgePath)
     defer { bridge.close() }
     let ui = Conversation(names: ["Sam", "Ben", "Alice", "Sam"])
     let driver = Driver(ui)
+    var exact = 0, recognitionErrors = 0
     var wrong = 0, withheld = 0, unexpectedHolds = 0
     for (index, turn) in turns.enumerated() {
         // Invalidate the previous ticket even if this utterance fails to decode.
         driver.invalidate()
         let final: Final
-        if let recognizer {
+        if mode == .dictation {
+            do {
+                final = try await dictation[index].recognize()
+            } catch {
+                recognitionErrors += 1
+                let record = RecognitionFailure(turn: turn.name, phase: index == 0 ? "first" : "later",
+                                                error: String(describing: error))
+                print(String(decoding: try JSONEncoder().encode(record), as: UTF8.self))
+                continue
+            }
+        } else if let recognizer {
             final = try await recognize(clips[index], using: recognizer, paced: mode == .paced)
         } else {
             // Distinct millisecond capture stamps even in the unpaced transcript test.
@@ -136,12 +163,11 @@ func run(_ mode: Mode, bridgePath: String) async throws {
             staged == Message(thread: "alice", body: "good morning")
         let stateOK = ui.current == turn.expectedUI && ui.sends == (expectedSend ? 1 : 0)
             && historyOK && stageOK && driver.revalidate() == (turn.expected == .reviewing)
-        // A parse failure does not demonstrate that duplicate controls were rejected.
-        let ambiguityOK = turn.expected != .withheld ||
-            (scope == "review" && normalized(final.text) == normalized(turn.utterance)
-             && revisionBefore == ui.revision)
-        let verified = result == turn.expected && stateOK && ambiguityOK
+        let exactIntent = scope == turn.expectedScope && normalized(final.text) == normalized(turn.utterance)
+        let unchanged = turn.expected != .withheld || revisionBefore == ui.revision
+        let verified = exactIntent && result == turn.expected && stateOK && unchanged
         let end = now()
+        if exactIntent { exact += 1 }
         if result == .withheld { withheld += 1 }
         if !verified {
             if result == .withheld && ui.revision == revisionBefore {
@@ -151,9 +177,9 @@ func run(_ mode: Mode, bridgePath: String) async throws {
             }
         }
         let record = Record(mode: mode.rawValue, phase: index == 0 ? "first" : "later", turn: turn.name,
-                            transcript: final.text, scope: scope, outcome: result, verified: verified,
+                            transcript: final.text, scope: scope, outcome: result, exactIntent: exactIntent, verified: verified,
                             ui: ui.current, simulatedSends: ui.sends,
-                            decodeMs: clips.isEmpty ? nil : clips[index].decodeMs,
+                            decodeMs: mode == .dictation ? dictation[index].decodeMs : (clips.isEmpty ? nil : clips[index].decodeMs),
                             maxLateMs: final.maxLateMs,
                             fileRecognitionMs: mode == .file ? ms(final.received - final.start) : nil,
                             speechEndToFinalMs: final.speechEnd.map { ms(final.received - $0) },
@@ -161,8 +187,8 @@ func run(_ mode: Mode, bridgePath: String) async throws {
                             speechEndToVerifiedMs: final.speechEnd.map { ms(end - $0) })
         print(String(decoding: try JSONEncoder().encode(record), as: UTF8.self))
     }
-    print("turns=\(turns.count) wrong=\(wrong) withheld=\(withheld) unexpectedHolds=\(unexpectedHolds) simulatedSends=\(ui.sends)")
-    if wrong + unexpectedHolds > 0 { throw Failure("verification failed") }
+    print("turns=\(turns.count) exactIntent=\(exact) recognitionErrors=\(recognitionErrors) wrong=\(wrong) withheld=\(withheld) unexpectedHolds=\(unexpectedHolds) simulatedSends=\(ui.sends)")
+    if recognitionErrors + wrong + unexpectedHolds > 0 { throw Failure("verification failed") }
 }
 
 @main
@@ -170,7 +196,7 @@ struct SpokenActions {
     @MainActor static func main() async {
         let args = CommandLine.arguments
         guard args.count == 3, let mode = Mode(rawValue: args[1]) else {
-            print("usage: SpokenActions transcript|fixtures|file|paced /path/to/spoken_intent")
+            print("usage: SpokenActions transcript|fixtures|file|paced|dictation /path/to/spoken_intent")
             exit(64)
         }
         do { try await run(mode, bridgePath: args[2]) }

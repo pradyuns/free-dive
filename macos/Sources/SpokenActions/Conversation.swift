@@ -130,14 +130,7 @@ final class Driver {
         try await Task.sleep(for: .milliseconds(310))
         guard revalidate(), var ticket = pending else { return .stale }
         invalidate()
-        // Only a value for PendingApproval. Never post, tap or read input.
-        guard let tab = CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: true)
-        else { return .withheld }
-        tab.flags = []
-        let now = DispatchTime.now().uptimeNanoseconds
-        tab.timestamp = now
-        guard ticket.gate.receive(tab, now: now, revision: ui.revision, focused: true,
-                                  origin: .fixture, held: false, inside: false, tag: 0x43484120) == .simulated,
+        guard ticket.gate.simulate(now: now(), revision: ui.revision) == .simulated,
               let send = ui.resolve("send", as: NSButton.self),
               send.sendAction(send.action, to: send.target) else { return .withheld }
         return .simulated

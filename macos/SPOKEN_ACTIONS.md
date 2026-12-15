@@ -5,6 +5,7 @@ locked Cargo dependencies already cached. The speech fixtures use the locally
 installed Samantha voice. Each command runs independently.
 
 ```sh
+macos/run-spoken-actions dictation
 macos/run-spoken-actions transcript
 macos/run-spoken-actions fixtures
 macos/run-spoken-actions file
@@ -12,6 +13,10 @@ macos/run-spoken-actions paced
 cargo test --locked --offline -p fd-safety --all-targets
 ```
 
+- `dictation` requires macOS 26+, Swift 6.2+ with the macOS 26 SDK and the
+  installed en-US dictation model. It uses SpeechPackets with SpeechAnalyzer
+  and DictationTranscriber. No hints, downloads, microphone or permission
+  requests. Only the synthetic audio goes to the transcriber.
 - `transcript` injects the synthetic final utterances. It exercises the downstream
   path without synthesis or Speech permission.
 - `fixtures` creates temporary AIFFs with `say -o`, decodes them with AVAudioFile,
@@ -23,7 +28,7 @@ cargo test --locked --offline -p fd-safety --all-targets
   chunks at absolute uptime deadlines, then ends audio at EOF. No microphone
   or playback device is involved.
 
-Both recognition modes require existing Speech authorization and available
+The legacy `file` and `paced` modes require existing Speech authorization and available
 en-US on-device support. They set `requiresOnDeviceRecognition` and fail on a
 missing prerequisite or recognition error. They never request permission or
 substitute the reference transcript. There are no contextual strings or
@@ -39,12 +44,13 @@ limits the experiment to controlled commands. Speech can open review only.
 The driver looks up unique enabled controls by name in an unattached AppKit
 view tree. It invokes target-actions and reads back the conversation header,
 editor, history, send count and review state. The test oracle stays outside
-recognition and routing. Eight turns cover a draft, replacing a pending send
+recognition and routing. Ten turns cover a draft, replacing a pending send
 with a corrected draft, changing threads during review, cancelling another
-review while keeping the draft, duplicate Sam buttons and a final simulated
-approval. The final turn passes an unposted fixture Tab value to PendingApproval
-after 310 ms. Only a simulated decision can append to local history. There is
-no window activation, desktop capture, input posting or messaging backend.
+review while keeping the draft, duplicate Sam buttons, an absent
+recipient, tentative speech and a final simulated approval. The last turn
+waits 310 ms, revalidates the staged state and consumes a fixture decision
+from PendingApproval. It checks time and revision without exercising gesture
+handling. No input events, window activation, capture or messaging backend.
 
 ## Reading the output
 
@@ -52,11 +58,21 @@ Action runs emit one JSON record per turn and a summary. A mismatch exits
 nonzero. Inspect `verified` before treating any time as successful. `wrong`
 counts mismatches other than unexpected no-op holds. `withheld` counts explicit
 holds including the expected duplicate-name refusal. Cancellation and stale
-review have their own outcomes. A recognition error aborts the run.
+review have their own outcomes. `exactIntent` requires both normalized word
+equality and the expected Rust scope. Verification also requires the expected
+outcome and UI readback. Dictation errors invalidate pending approval, count
+as failures and skip dispatch. Subsequent checks retain the actual UI state,
+so one failure may affect later checks. Legacy speech errors abort the run.
 
 - `phase` distinguishes the first request from subsequent ones within a process.
   The first can include Rust child startup. No deliberate warmup is performed.
-- `decodeMs` measures local AIFF reading, PCM preparation and endpoint analysis.
+- `dictation` uses mono 16 kHz Int16 WAVs. As in PacedSpeech, prepend 200 ms
+  silence, trim after the last sample with magnitude above 330, pad to a
+  20 ms packet boundary and add 140 ms silence. Deliver 320 samples per
+  absolute uptime deadline. Both speech-end metrics start at the scheduled
+  end of the last above-threshold sample and include padding, tail, explicit
+  release and finalization. This is a known synthetic endpoint.
+- `decodeMs` measures local file reading, PCM preparation and endpoint analysis.
   Synthesis is outside timing. Only `file` emits `fileRecognitionMs`.
 - `paced` reports `speechEndToFinalMs` and `speechEndToVerifiedMs` from the
   scheduled end of the last voiced chunk. These include the AIFF's remaining
@@ -67,12 +83,23 @@ review have their own outcomes. A recognition error aborts the run.
 
 ## Local smoke evidence
 
-On the development Mac, both recognition commands exited 1 with
-`SFSpeechRecognizer.authorizationStatus = notDetermined (0). No permission requested.`
-**No Apple Speech accuracy or speech-end latency was measured.**
+The legacy modes previously returned `notDetermined` and remain gated.
+The transcript control verified all ten turns. The Rust bridge test passed
+offline. The following timings are for dictation only, on macOS 26.4.1 with
+an arm64 debug build. First means first in process, with no guarantee of
+cold OS caches. Synthesis and decoding precede the measurement.
 
-The transcript run returned `turns=8 wrong=0 withheld=1 unexpectedHolds=0 simulatedSends=1`.
-One debug run measured 329.23 ms for the first transcript, 0.06–0.30 ms for
-the next six and 332.85 ms including simulated approval. The independent
-fixture run found voiced endpoints in all eight AIFFs, 0.99–7.79 ms local
-decode and 9.09 ms worst scheduling delay. These are single-run smoke results.
+Two process runs verified 20/20 outcomes with exact normalized words and
+Rust scope, zero recognition errors, zero wrong actions and zero unexpected
+holds. Each run withheld all three negative commands, rejected the changed
+thread and recorded one simulated send. Speech end to verified outcome in ms:
+
+| Run | First draft | Next eight median (range) | Final including 310 ms wait | Worst packet lateness |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 190.6 | 172.7 (157.2–188.3) | 503.7 | 19.4 |
+| 2 | 170.9 | 174.2 (163.7–176.5) | 500.1 | 12.2 |
+
+The second run measured 176.5 ms for the corrected draft and 172.8 ms for
+cancel. These are repeated fixtures with one voice and a constrained grammar.
+They do not measure live endpoint detection, noisy speech, human approval
+time, physical gesture validation or delivery to another application.

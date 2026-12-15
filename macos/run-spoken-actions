@@ -2,8 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 case "${1:-}" in
-    transcript|fixtures|paced|file) ;;
-    *) echo "usage: macos/run-spoken-actions transcript|fixtures|paced|file" >&2; exit 64 ;;
+    transcript|fixtures|paced|file|dictation) ;;
+    *) echo "usage: macos/run-spoken-actions transcript|fixtures|paced|file|dictation" >&2; exit 64 ;;
 esac
 
 build=(swift build --package-path macos)
