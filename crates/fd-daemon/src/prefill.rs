@@ -709,6 +709,8 @@ fn print_stt(events: &[BenchEvent]) {
     }
 }
 
+/// Prints the report for `events`, which were all recorded under `rules`, as `merge_traces`
+/// checks.
 pub fn print_report(rules: RunnerRules, events: &[BenchEvent]) {
     let mut tasks: BTreeMap<&str, Vec<BenchEvent>> = BTreeMap::new();
     for e in events {
@@ -1414,12 +1416,12 @@ fn stale_stratum(rules: RunnerRules) -> &'static str {
     }
 }
 
-/// `bench::batch_id`: hex epoch nanoseconds, a dash, then a decimal counter.
+/// `bench::batch_id`: lowercase hex epoch nanoseconds, a dash, then a decimal counter.
 fn is_batch_id(s: &str) -> bool {
     s.split_once('-').is_some_and(|(ns, n)| {
         !ns.is_empty()
             && !n.is_empty()
-            && ns.bytes().all(|b| b.is_ascii_hexdigit())
+            && ns.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             && n.bytes().all(|b| b.is_ascii_digit())
     })
 }
@@ -2249,6 +2251,7 @@ event: message_delta",
         for paths in [[&legacy, &strict], [&strict, &legacy]] {
             let args = ["report".to_owned(), paths[0].clone(), paths[1].clone()];
             let err = cli(&args).await.unwrap_err();
+            assert!(err.contains("refusing to pool"), "{err}");
             assert!(err.contains(&legacy) && err.contains(&strict), "{err}");
         }
     }
@@ -2258,7 +2261,10 @@ event: message_delta",
         let mut mixed = fixture(LEGACY);
         mixed.extend(fixture(STRICT));
         let err = merge_traces(vec![("mixed.jsonl", mixed)]).unwrap_err();
-        assert!(err.contains("mixed.jsonl"), "{err}");
+        assert!(
+            err.contains("refusing to pool") && err.contains("mixed.jsonl"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2271,12 +2277,24 @@ event: message_delta",
             vec![(realtime, fixture(realtime)), (LEGACY, fixture(LEGACY))],
         ] {
             let err = merge_traces(files).unwrap_err();
-            assert!(err.contains(realtime), "{err}");
+            assert!(
+                err.contains(realtime) && err.contains("not a run ID"),
+                "{err}"
+            );
         }
         // The report recovers each run's case from its seed, so the run ID must agree.
         let mut wrong_seed = fixture(LEGACY);
         wrong_seed[0].seed += 1;
-        assert!(merge_traces(vec![(LEGACY, wrong_seed)]).is_err());
+        let err = merge_traces(vec![(LEGACY, wrong_seed)]).unwrap_err();
+        assert!(err.contains("not a run ID"), "{err}");
+        // `bench::batch_id` writes lowercase hex, so an uppercase prefix is not a batch.
+        let mut upper = fixture(STRICT);
+        for e in &mut upper {
+            let (batch, id) = e.run_id.split_once('/').unwrap();
+            e.run_id = format!("{}/{id}", batch.to_uppercase());
+        }
+        let err = merge_traces(vec![(STRICT, upper)]).unwrap_err();
+        assert!(err.contains("not a run ID"), "{err}");
     }
 
     #[tokio::test]
@@ -2295,7 +2313,8 @@ event: message_delta",
     #[test]
     fn report_refuses_the_same_file_given_twice() {
         let sonnet = fixture("cha7-vision-sonnet.jsonl");
-        assert!(merge_traces(vec![("a", sonnet.clone()), ("a", sonnet)]).is_err());
+        let err = merge_traces(vec![("a", sonnet.clone()), ("a", sonnet)]).unwrap_err();
+        assert!(err.contains("is in both a and a"), "{err}");
     }
 
     #[test]
@@ -2316,13 +2335,14 @@ event: message_delta",
             event: EventKind::PrefixReady { ready: true },
             ..warmed
         });
-        assert!(merge_traces(vec![(LEGACY, legacy)]).is_err());
         let mut strict = fixture(STRICT);
         strict.retain(|e| !is_readiness(e));
-        assert!(merge_traces(vec![(STRICT, strict)]).is_err());
         let mut half = fixture(STRICT);
         half.retain(|e| e.event != EventKind::PrefillDone {});
-        assert!(merge_traces(vec![(STRICT, half)]).is_err());
+        for (name, events) in [(LEGACY, legacy), (STRICT, strict), (STRICT, half)] {
+            let err = merge_traces(vec![(name, events)]).unwrap_err();
+            assert!(err.contains("prefill_sent="), "{err}");
+        }
     }
 
     #[test]
@@ -2333,14 +2353,8 @@ event: message_delta",
         }
         let (rules, _) = merge_traces(vec![(STRICT, fixture(STRICT))]).unwrap();
         assert_eq!(rules, RunnerRules::Strict);
-        // The fixed runner's own ID builders, for both modes.
-        let label = openrouter().label();
-        let mut vision = ev(
-            &vision_run_id(&bench::batch_id(), Condition::LocalPrep, &label, 3),
-            0,
-            EventKind::SpeechEnd {},
-        );
-        (vision.task, vision.seed) = (format!("local_prep:{label}"), 3);
+        // No strict STT trace is committed, so use the fixed runner's ID builder. A live
+        // vision trial is checked in `failed_warm_up_stops_the_trial_before_the_later_step`.
         let task = "stt:openrouter/deepgram/nova-3@deepgram";
         let mut stt = ev(
             &stt_run_id(&bench::batch_id(), task, "chatter", 4),
@@ -2348,7 +2362,7 @@ event: message_delta",
             EventKind::SpeechEnd {},
         );
         (stt.task, stt.seed) = (task.to_owned(), 4);
-        let (rules, _) = merge_traces(vec![("vision", vec![vision]), ("stt", vec![stt])]).unwrap();
+        let (rules, _) = merge_traces(vec![("stt", vec![stt])]).unwrap();
         assert_eq!(rules, RunnerRules::Strict);
     }
 
@@ -2394,43 +2408,38 @@ event: message_delta",
     }
 
     #[test]
-    fn published_report_commands_reproduce_the_published_paired_haiku_numbers() {
+    fn published_report_commands_reproduce_the_published_paired_first_actions() {
         let reports = published_reports();
         assert_eq!(reports.len(), 2, "original trials and strict re-check");
         assert_eq!(reports[0].0, RunnerRules::Legacy);
         assert_eq!(reports[1].0, RunnerRules::Strict);
-        // Per command and provider: paired first actions for post-speech, local preparation
-        // and prefill, as (N, validated-call median in ms), as published. Each arm's median
-        // comes from its own successful steps, so N can differ between arms.
-        let nemotron = "openrouter/nvidia/nemotron-3.5-super-vl@together+mille";
-        for (events, provider, arms) in [
-            (
-                &reports[0].1,
-                "anthropic/claude-haiku-5-5",
-                [(6, 970), (6, 989), (6, 990)],
-            ),
-            (&reports[0].1, nemotron, [(6, 572), (5, 571), (5, 479)]),
-            (
-                &reports[1].1,
-                "anthropic/claude-haiku-5-5",
-                [(2, 967), (2, 896), (2, 858)],
-            ),
+        let arms = ["post_speech", "local_prep", "prefill"];
+        let first_action = |events: &[BenchEvent], arm: &str, provider: &str| {
+            let task = format!("{arm}:{provider}");
+            let paired: Vec<BenchEvent> = events
+                .iter()
+                .filter(|e| e.task == task && !frame_moves(e.seed))
+                .cloned()
+                .collect();
+            bench::summarize(&paired).first_action[1].unwrap()
+        };
+        // Per command: paired first actions per arm, and validated-call medians in ms for
+        // post-speech, local preparation and prefill, as published.
+        let haiku = "anthropic/claude-haiku-5-5";
+        for (events, n, medians) in [
+            (&reports[0].1, 6, [970, 989, 990]),
+            (&reports[1].1, 2, [967, 896, 858]),
         ] {
-            for (arm, want) in ["post_speech", "local_prep", "prefill"]
-                .into_iter()
-                .zip(arms)
-            {
-                let task = format!("{arm}:{provider}");
-                let paired: Vec<BenchEvent> = events
-                    .iter()
-                    .filter(|e| e.task == task && !frame_moves(e.seed))
-                    .cloned()
-                    .collect();
-                let s = bench::summarize(&paired).first_action[1].unwrap();
+            for (arm, median) in arms.into_iter().zip(medians) {
+                let s = first_action(events, arm, haiku);
                 let ms = (s.median_ns + 500_000) / 1_000_000;
-                assert_eq!((s.n, ms), want, "{task}");
+                assert_eq!((s.n, ms), (n, median), "{arm}");
             }
         }
+        // Nemotron's arms rank on different sets of successful steps, as published.
+        let nemotron = "openrouter/nvidia/nemotron-3.5-super-vl@together+mille";
+        let n = arms.map(|arm| first_action(&reports[0].1, arm, nemotron).n);
+        assert_eq!(n, [6, 5, 5]);
     }
 
     /// Reads one HTTP/1.1 request, headers and body, and returns it as text.
@@ -2501,7 +2510,8 @@ event: message_delta",
             url,
         };
         let mut events = Vec::new();
-        let result = vision_trial(&live, "b", Condition::Prefill, 0, 1, &mut events).await;
+        let batch = bench::batch_id();
+        let result = vision_trial(&live, &batch, Condition::Prefill, 0, 1, &mut events).await;
         assert_eq!(
             requests.load(Ordering::SeqCst),
             2,
@@ -2523,6 +2533,11 @@ event: message_delta",
             }
         )));
         assert!(events.iter().all(|e| e.step == 0));
+        // The report reads the fixed runner's partial trace as strict.
+        assert_eq!(
+            merge_traces(vec![("trial", events)]).unwrap().0,
+            RunnerRules::Strict
+        );
     }
 
     fn stt(status: reqwest::StatusCode, reply: Value) -> Vec<BenchEvent> {

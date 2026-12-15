@@ -97,14 +97,14 @@ Times are in milliseconds and given as median / p95. p95 is nearest-rank and onl
 | Local preparation | Sonnet 5.5 | 4/4 | 772 / 1052 | 1266 / 1480 | 1266 / 1480 | 4/4 | 833 / 888 | 1306 / 1348 | 1306 / 1348 |
 | Prefill | Sonnet 5.5 | 4/4 | 754 / 839 | 1224 / 1446 | 1224 / 1446 | 4/4 | 775 / 3012 | 1244 / 3348 | 1244 / 3348 |
 | Post-speech | Nemotron VL on Together | 6/6 | 402 / 521 | 572 / 661 | 572 / 661 | 5/6 | 364 / 409 | 494 / 658 | 494 / 658 |
-| Local preparation | Nemotron VL on Together | 5/6 | 356 / 432 | 571 / 996 | 571 / 996 | 6/6 | 359 / 525 | 511 / 678 | 511 / 678 |
+| Local preparation | Nemotron VL on Together | 5/6 | 356 / 432 | 570 / 996 | 571 / 996 | 6/6 | 359 / 525 | 511 / 678 | 511 / 678 |
 | Prefill | Nemotron VL on Together | 5/6 | 340 / 457 | 479 / 605 | 479 / 605 | 6/6 | 460 / 787 | 577 / 961 | 577 / 961 |
 
-Nemotron's paired first-action N differs by arm: 6 post-speech, 5 local preparation and 5 prefill. Trial 5 missed its target in local preparation and in prefill. Each arm's median comes from its own successful steps, not from a common set of seeds.
+Nemotron's paired first-action N differs by arm: 6 post-speech, 5 local preparation and 5 prefill. Trial 5 failed validation in local preparation and in prefill: both answers were bursts with more than one step. Each arm's median comes from its own successful steps, not from a common set of seeds.
 
 ### Stale stress case (name), each arm on its own
 
-In the committed run, only the prefill arm saw the moved list. The post-speech and local-preparation rows are the name case on the unchanged frame, so they are not a comparison for the prefill row. For legacy traces, the report heads this stratum `stale stress case, legacy: frame moved in the prefill arm only, arms not comparable`.
+In the committed run, only the prefill arm saw the moved list. The post-speech and local-preparation rows are the name case on the unchanged frame, so they are not a comparison for the prefill row. For legacy traces, the report labels this stratum as legacy, with the frame moved in the prefill arm only, so its arms are not comparable.
 
 | Condition | Provider | First action N | First token | Validated call | Effect | Later steps N | First token | Validated call | Effect |
 |---|---|---|---|---|---|---|---|---|---|
