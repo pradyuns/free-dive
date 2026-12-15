@@ -95,27 +95,31 @@ final class Driver {
 
     func invalidate() { pending = nil }
 
-    func apply(_ transcript: String, scope: String) -> Outcome {
-        invalidate()
-        let command = normalized(transcript)
-        if scope == "cancel" && command == "cancel" { return .cancelled }
+    static func parse(_ transcript: String, scope: String) -> Message? {
         let prefix: String
         switch scope {
         case "prepare": prefix = "draft a message to "
         case "review": prefix = "send a message to "
-        default: return .withheld
+        default: return nil
         }
         // Normalize the command, never the payload. Repeated separators
         // or an empty body need clarification before touching the editor.
         guard let separator = transcript.range(of: " saying ", options: .caseInsensitive)
-        else { return .withheld }
+        else { return nil }
         let address = normalized(String(transcript[..<separator.lowerBound]))
         let body = String(transcript[separator.upperBound...])
         guard address.hasPrefix(prefix),
               !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !normalized(body).split(separator: " ").contains("saying")
-        else { return .withheld }
-        let message = Message(thread: String(address.dropFirst(prefix.count)), body: body)
+        else { return nil }
+        return Message(thread: String(address.dropFirst(prefix.count)), body: body)
+    }
+
+    func apply(_ transcript: String, scope: String) -> Outcome {
+        invalidate()
+        let command = normalized(transcript)
+        if scope == "cancel" && command == "cancel" { return .cancelled }
+        guard let message = Self.parse(transcript, scope: scope) else { return .withheld }
         guard ui.stage(message) else { return .withheld }
         guard scope == "review" else { return .drafted }
         let now = DispatchTime.now().uptimeNanoseconds
