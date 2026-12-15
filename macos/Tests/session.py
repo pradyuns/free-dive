@@ -186,7 +186,7 @@ for line in sys.stdin:
     frame = json.loads(line)
     print(json.dumps(dict(token=frame["token"], action="arrow", direction="left")), flush=True)
 if stuck:
-    (root / "eof").write_text(str(time.monotonic()))
+    (root / "eof").write_text(str(time.clock_gettime(time.CLOCK_MONOTONIC)))
     time.sleep(35)
 time.sleep(0.1)
 (root / "complete").write_text(frame["run_id"])
@@ -196,7 +196,10 @@ time.sleep(0.1)
                                       text=True, timeout=60)
         if stuck:
             # Bound teardown alone, independent of fixture rendering on slow CI.
-            elapsed = time.monotonic() - float((adapter.parent / "eof").read_text())
+            # On macOS Python 3.9, time.monotonic() has a process-specific origin.
+            # Read CLOCK_MONOTONIC directly in both processes to share an origin.
+            finished = time.clock_gettime(time.CLOCK_MONOTONIC)
+            elapsed = finished - float((adapter.parent / "eof").read_text())
             assert 0 <= elapsed < 5, elapsed
         events = [json.loads(line) for line in raw.splitlines()]
         assert events[-1]["task"] == "deletion"
