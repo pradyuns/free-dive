@@ -13,6 +13,7 @@ let package = Package(
     targets: [
         .target(name: "FreeDiveMacCore"),
         .executableTarget(name: "FreeDiveBench", dependencies: ["FreeDiveMacCore"]),
+        .executableTarget(name: "SpokenActions", dependencies: ["FreeDiveMacCore"]),
         .executableTarget(name: "FreeDiveSetupDemo"),
         .executableTarget(
             name: "FreeDiveMacHost",
