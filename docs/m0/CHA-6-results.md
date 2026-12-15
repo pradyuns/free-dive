@@ -19,6 +19,8 @@ None of the committed figures changed: re-summarizing the four traces gives iden
 
 Reproduce with `OPENROUTER_API_KEY=… cargo run -p fd-daemon -- realtime --trials 2 --frame-ms 1000` (and `--trials 1 --frame-ms 333`). Each run prints a batch ID, prefixes every `run_id` with it, and writes `<model>-<batch>.jsonl`. Re-summarize the committed traces offline with `cargo run -p fd-daemon -- realtime summarize crates/fd-daemon/fixtures/live/<file>.jsonl`.
 
+For a separate experiment on a stateful connection, add `--suppress-identical`. The default sends every frame. The experiment sends the first image and every change, skipping at most two consecutive identical ticks before refreshing. At 333 ms per tick that is a nominal 999 ms between static images. Audio continues every 20 ms. Only successful image sends count toward frame age and frame totals. Batch IDs, run IDs and output filenames include `suppress-identical-refresh3-<interval>ms` for this mode. The fixture is static and cannot establish dynamic desktop accuracy or a latency improvement.
+
 ## Endpoint and settings actually used
 
 | | `openai/gpt-realtime-2.1` | `google/gemini-3.8-live` |
