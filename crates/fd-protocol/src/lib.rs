@@ -7,3 +7,4 @@ pub mod geometry;
 pub mod models;
 pub mod overlay;
 pub mod safety;
+pub mod window;
