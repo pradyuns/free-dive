@@ -31,7 +31,7 @@ final class IntentBridge {
     }
 }
 
-enum Mode: String { case transcript, fixtures, file, paced, dictation }
+enum Mode: String { case transcript, fixtures, file, paced, dictation, endpoint1000, endpoint500 }
 enum Intervention { case none, changeThread, approve }
 
 struct Turn {
@@ -99,6 +99,9 @@ func run(_ mode: Mode, bridgePath: String) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: directory) }
+    if mode == .endpoint1000 || mode == .endpoint500 {
+        return try await compareEndpoints(mode, directory: directory, bridgePath: bridgePath)
+    }
     let dictation = mode != .dictation ? [] : try turns.enumerated().map {
         try DictationClip($0.element.utterance, directory: directory, index: $0.offset)
     }
@@ -196,7 +199,7 @@ struct SpokenActions {
     @MainActor static func main() async {
         let args = CommandLine.arguments
         guard args.count == 3, let mode = Mode(rawValue: args[1]) else {
-            print("usage: SpokenActions transcript|fixtures|file|paced|dictation /path/to/spoken_intent")
+            print("usage: SpokenActions transcript|fixtures|file|paced|dictation|endpoint1000|endpoint500 /path/to/spoken_intent")
             exit(64)
         }
         do { try await run(mode, bridgePath: args[2]) }

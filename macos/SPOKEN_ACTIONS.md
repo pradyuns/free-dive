@@ -103,3 +103,91 @@ The second run measured 176.5 ms for the corrected draft and 172.8 ms for
 cancel. These are repeated fixtures with one voice and a constrained grammar.
 They do not measure live endpoint detection, noisy speech, human approval
 time, physical gesture validation or delivery to another application.
+
+## Hands-free endpoint comparison
+
+Run these independently with the same prerequisites as `dictation`. Each starts
+a fresh process, runs the full suite and exits nonzero on **any** failure. Run
+both even if the first fails. Expect failures from the shorter setting.
+
+```sh
+macos/run-spoken-actions endpoint1000
+macos/run-spoken-actions endpoint500
+```
+
+The listener receives one 320-sample packet every 20 ms at absolute deadlines.
+It sends the packet to SpeechPackets, computes RMS on those same samples, then
+queries the production SpeechEndpointer on the packet clock. `endpoint500`
+adds a stop after 500 ms since the detector's last voiced packet. Both retain
+the original onset, adaptive floor, 8 s no-speech timeout and 20 s limit.
+No-speech cancels recognition. A hard cap after onset fails closed. Neither
+listener gets a length, EOF indication, hints, source words or reference
+timing. Silence or seeded room noise continues indefinitely on demand.
+
+Fixtures use Samantha at 16 kHz. Trim each fragment to the first and last
+samples exceeding 330 in magnitude, prepend 200 ms silence once and splice
+fragments with 200 through 900 ms of zeros in 100 ms steps. At each gap test
+both a split draft and a complete send request followed by a body correction
+(even hundreds) or negation (odd hundreds). Unchanged controls include a draft
+and send request. Other cases cover duplicate Sam contacts, spoken cancellation
+mid-request, a manual editor change at packet 30, and deterministic uniform
+noise from −128 to 127 PCM units under speech and alone.
+
+Each case has a fresh unattached conversation. Only finalized segments reach
+the Rust bridge, shared message parser and unique AppKit control lookup.
+The result is a **read-only proposal**. A changed revision or ambiguous target
+withholds it. There is no staging, approval ticket or send in these modes.
+This measures proposal verification, excluding dispatch and human approval.
+A correction should withhold the original proposal. The harness does not try
+to rewrite the message from the correction.
+
+Score the first endpoint against the full fixture. `falseEnd` means the cut
+precedes the last reference speech sample, even if finalization takes long
+enough for the missing suffix to have been spoken. A later recovery cannot
+erase the failure. `lostIntent` counts failures of normalized words or scope,
+including recognition errors. Verification also checks the proposed recipient
+and body, or required absence of a proposal, and unchanged UI apart from the
+injected edit. `failedProposals` counts proposals on unverified turns.
+`holds` counts all absent proposals, including noise, errors
+and cancellation. `unexpectedHolds` counts missing requested proposals.
+These counts overlap.
+
+Match `turn` and `voiceSHA256` across runs to check that the reference PCM
+before noise injection is identical. The digest is taken after scoring.
+`stopMs` is elapsed packet time. Latencies start at the scheduled end of the
+last above-threshold sample before adding noise. Final latency may be negative
+on a false end. Only verified speech has `speechEndToVerifiedMs`. Noise alone
+has no speech reference. Compare first requests separately and use the same
+verified later cases for both medians to avoid rewarding dropped turns.
+
+### Local result on macOS 26.4.1, arm64 debug
+
+**Keep the original timeout.** The 500 ms experiment lost nine intents.
+Five split drafts at 500–900 ms stopped after “Draft a message to Alice”.
+Four complete prefixes at 600–900 ms proposed reviewing “lunch tomorrow”
+without hearing “actually lunch today” or “do not send it”. All nine produced
+recognizer finals. No application action or approval occurred.
+
+| Silence | Verified | False ends | Lost intent | Holds | Unexpected holds | Failed proposals | Recognition errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 ms | 23/23 | 0 | 0 | 12 | 0 | 0 | 0 |
+| 500 ms | 14/23 | 9 | 9 | 13 | 5 | 4 | 0 |
+
+The detected end of a voiced packet can differ from the last above-threshold
+sample. The 500 ms negation survived while the 500 ms split draft failed.
+Both policies cancelled the noise-only case at 8 s.
+
+The table pairs the 500 ms run with a subsequent baseline run. All 23
+reference digests matched. An earlier baseline also verified 23/23.
+Times in ms start at reference speech end. Later medians use only the 12
+later speech fixtures verified by both. The first request is process-first
+with no guarantee of cold OS caches.
+
+| Silence | First final | First verified | Later final | Later verified (range) | Worst packet lateness |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1,000 ms | 1,035.0 | 1,035.5 | 1,025.8 | 1,026.1 (970.5–1,039.0) | 24.2 |
+| 500 ms | 529.2 | 529.8 | 522.2 | 522.5 (469.1–537.8) | 32.5 |
+
+This small synthetic suite uses one voice, spliced pauses and low-level
+stationary noise. It cannot establish safe live behavior or characterize
+other voices, room conditions or overlapping speakers.

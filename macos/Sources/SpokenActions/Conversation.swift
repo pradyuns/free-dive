@@ -95,20 +95,24 @@ final class Driver {
 
     func invalidate() { pending = nil }
 
-    func apply(_ transcript: String, scope: String) -> Outcome {
-        invalidate()
-        let command = normalized(transcript)
-        if scope == "cancel" && command == "cancel" { return .cancelled }
+    static func parse(_ command: String, scope: String) -> Message? {
         let prefix: String
         switch scope {
         case "prepare": prefix = "draft a message to "
         case "review": prefix = "send a message to "
-        default: return .withheld
+        default: return nil
         }
-        guard command.hasPrefix(prefix) else { return .withheld }
+        guard command.hasPrefix(prefix) else { return nil }
         let parts = command.dropFirst(prefix.count).components(separatedBy: " saying ")
-        guard parts.count == 2, !parts.contains("") else { return .withheld }
-        let message = Message(thread: parts[0], body: parts[1])
+        guard parts.count == 2, !parts.contains("") else { return nil }
+        return Message(thread: parts[0], body: parts[1])
+    }
+
+    func apply(_ transcript: String, scope: String) -> Outcome {
+        invalidate()
+        let command = normalized(transcript)
+        if scope == "cancel" && command == "cancel" { return .cancelled }
+        guard let message = Self.parse(command, scope: scope) else { return .withheld }
         guard ui.stage(message) else { return .withheld }
         guard scope == "review" else { return .drafted }
         let now = DispatchTime.now().uptimeNanoseconds
