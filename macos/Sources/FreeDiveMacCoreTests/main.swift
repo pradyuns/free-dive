@@ -103,8 +103,35 @@ precondition(decision(fresh, revision: 8) == .cancelled)
 precondition(decision(fresh, now: 500_000_000) == .cancelled)
 precondition(decision(fresh) == .approved)
 precondition(decision(fresh, origin: .fixture) == .simulated)
+// Form navigation must go quiet for 300 ms after the most recent Tab release.
+do {
+    var review = PendingApproval(revision: 7, armedAt: 0, expires: 3_000_000_000)
+    func sendTab(_ time: UInt64, down: Bool = true, repeatKey: Bool = false,
+                 flags: CGEventFlags = []) -> ApprovalDecision {
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: down)!
+        event.timestamp = time
+        event.flags = flags
+        event.setIntegerValueField(.keyboardEventAutorepeat, value: repeatKey ? 1 : 0)
+        return review.receive(event, now: 2_500_000_000, revision: 7, focused: true,
+                              origin: .physical, held: false, inside: false, tag: tag)
+    }
+    precondition(sendTab(150_000_000) == .waiting)
+    precondition(sendTab(230_000_000, down: false) == .waiting)
+    precondition(sendTab(400_000_000) == .waiting)
+    precondition(sendTab(480_000_000, down: false) == .waiting)
+    precondition(sendTab(779_999_999) == .waiting)
+    precondition(sendTab(780_000_000, down: false) == .waiting)
+    precondition(sendTab(1_080_000_000, repeatKey: true) == .waiting)
+    precondition(sendTab(780_000_000, down: false) == .waiting) // replay cannot clear the hold
+    precondition(sendTab(1_380_000_000) == .waiting)
+    precondition(sendTab(1_400_000_000, down: false) == .waiting)
+    precondition(sendTab(1_700_000_000, flags: .maskShift) == .waiting)
+    precondition(sendTab(1_750_000_000, down: false) == .waiting)
+    precondition(sendTab(2_050_000_000) == .approved)
+}
 // Only a trusted release can clear a Tab held across presentation.
 let release = CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: false)!
+fresh.timestamp = 301_000_100
 release.timestamp = 1_000_100
 for origin in [GestureOrigin.unverified, .physical] {
     var held = PendingApproval(revision: 7, armedAt: 100, expires: 500_000_000, tabHeld: true)
