@@ -2,10 +2,11 @@
 //! - Adapter A (`OmniWsConfig`): Gemini Live API, OpenAI Realtime API.
 //! - Adapter B (`VisionSttConfig`): Claude, Grok, Fireworks/Together/Baseten/vLLM/SGLang.
 
+use fd_protocol::actions::ActionStep;
 use fd_protocol::driver::CaptureFramePacket;
 use fd_protocol::geometry::{LogicalRect, NormalizedPoint};
 use fd_protocol::models::{ModelAdapterKind, ModelOutputEvent};
-use fd_protocol::overlay::{ChecklistItem, InkColor, InkCommand};
+use fd_protocol::overlay::{ChecklistItem, InkColor, InkCommand, VectorShape};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -46,6 +47,20 @@ pub trait ModelSession: Send + Sync {
     fn drain_events(&mut self) -> Vec<ModelOutputEvent>;
 }
 
+// Tool parameters are embedded in larger schemas, so avoid document-relative refs.
+fn item_schema<T: schemars::JsonSchema>() -> schemars::Schema {
+    let mut settings = schemars::generate::SchemaSettings::default();
+    settings.inline_subschemas = true;
+    settings.into_generator().subschema_for::<T>()
+}
+
+fn valid_id(id: &str, max: usize) -> bool {
+    (1..=max).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
 /// Canonical tool declarations aligned 1:1 with `InkCommand`, `SpeculativeActionBurst`, and `RecallKeyframe`.
 /// Raw `<svg>` or HTML markup is structurally excluded; `HostUiCommand` is never exposed to models.
 pub fn desktop_tool_declarations() -> Value {
@@ -56,7 +71,7 @@ pub fn desktop_tool_declarations() -> Value {
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string", "maxLength": 64 },
+                    "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
                     "text": { "type": "string", "maxLength": 240 },
                     "x_mille": { "type": "integer", "minimum": 0, "maximum": 1000 },
                     "y_mille": { "type": "integer", "minimum": 0, "maximum": 1000 },
@@ -69,16 +84,16 @@ pub fn desktop_tool_declarations() -> Value {
         },
         {
             "name": "draw_vector",
-            "description": "Draw bounded geometric vector primitives (line, arrow, rect, circle, polyline, label) on the desktop ink canvas. Raw SVG/HTML is rejected.",
+            "description": "Draw bounded geometric vector primitives (line, arrow, rect, circle, polyline, label) on the desktop ink canvas. Container is in capture thousandths. Shape coordinates are global logical points inside the container.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string", "maxLength": 64 },
+                    "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
                     "x_mille": { "type": "integer", "minimum": 0, "maximum": 1000 },
                     "y_mille": { "type": "integer", "minimum": 0, "maximum": 1000 },
                     "width_mille": { "type": "integer", "minimum": 1, "maximum": 1000 },
                     "height_mille": { "type": "integer", "minimum": 1, "maximum": 1000 },
-                    "shapes": { "type": "array", "minItems": 1, "maxItems": 64 },
+                    "shapes": { "type": "array", "minItems": 1, "maxItems": 64, "items": item_schema::<VectorShape>() },
                     "ttl_ms": { "type": "integer", "minimum": 250, "maximum": 60000 }
                 },
                 "required": ["id", "x_mille", "y_mille", "width_mille", "height_mille", "shapes"]
@@ -90,7 +105,7 @@ pub fn desktop_tool_declarations() -> Value {
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string", "maxLength": 64 },
+                    "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
                     "title": { "type": "string", "maxLength": 120 },
                     "x_mille": { "type": "integer", "minimum": 0, "maximum": 1000 },
                     "y_mille": { "type": "integer", "minimum": 0, "maximum": 1000 },
@@ -101,7 +116,7 @@ pub fn desktop_tool_declarations() -> Value {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "id": { "type": "string", "maxLength": 32 },
+                                "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,32}$" },
                                 "label": { "type": "string", "maxLength": 140 },
                                 "checked": { "type": "boolean" }
                             },
@@ -118,8 +133,8 @@ pub fn desktop_tool_declarations() -> Value {
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "checklist_id": { "type": "string" },
-                    "item_id": { "type": "string" },
+                    "checklist_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+                    "item_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,32}$" },
                     "checked": { "type": "boolean" }
                 },
                 "required": ["checklist_id", "item_id", "checked"]
@@ -131,7 +146,7 @@ pub fn desktop_tool_declarations() -> Value {
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string" },
+                    "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
                     "entries": {
                         "type": "array",
                         "minItems": 1,
@@ -155,7 +170,7 @@ pub fn desktop_tool_declarations() -> Value {
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "target_id": { "type": "string" }
+                    "target_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" }
                 }
             }
         },
@@ -166,7 +181,7 @@ pub fn desktop_tool_declarations() -> Value {
                 "type": "object",
                 "properties": {
                     "burst_id": { "type": "string" },
-                    "steps": { "type": "array", "minItems": 1, "maxItems": 8 }
+                    "steps": { "type": "array", "minItems": 1, "maxItems": 8, "items": item_schema::<ActionStep>() }
                 },
                 "required": ["burst_id", "steps"]
             }
@@ -186,6 +201,79 @@ pub fn desktop_tool_declarations() -> Value {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DrawVectorArgs {
+    id: String,
+    x_mille: u16,
+    y_mille: u16,
+    width_mille: u16,
+    height_mille: u16,
+    shapes: Vec<VectorShape>,
+    ttl_ms: Option<u64>,
+}
+
+fn valid_shape(shape: &VectorShape, bounds: LogicalRect) -> bool {
+    let inside = |p: &fd_protocol::geometry::LogicalPoint| {
+        p.x >= bounds.x
+            && p.x <= bounds.x + bounds.width
+            && p.y >= bounds.y
+            && p.y <= bounds.y + bounds.height
+    };
+    let stroke = |w: &f32| (1.0..=12.).contains(w);
+    match shape {
+        VectorShape::Line {
+            from,
+            to,
+            stroke_width,
+            ..
+        }
+        | VectorShape::Arrow {
+            from,
+            to,
+            stroke_width,
+            ..
+        } => inside(from) && inside(to) && stroke(stroke_width),
+        VectorShape::Rect {
+            bounds: r,
+            stroke_width,
+            ..
+        } => {
+            r.is_valid()
+                && stroke(stroke_width)
+                && r.x >= bounds.x
+                && r.y >= bounds.y
+                && r.x + r.width <= bounds.x + bounds.width
+                && r.y + r.height <= bounds.y + bounds.height
+        }
+        VectorShape::Circle {
+            center,
+            radius,
+            stroke_width,
+            ..
+        } => {
+            *radius > 0.
+                && stroke(stroke_width)
+                && center.x - radius >= bounds.x
+                && center.y - radius >= bounds.y
+                && center.x + radius <= bounds.x + bounds.width
+                && center.y + radius <= bounds.y + bounds.height
+        }
+        VectorShape::Polyline {
+            points,
+            stroke_width,
+            ..
+        } => (2..=256).contains(&points.len()) && points.iter().all(inside) && stroke(stroke_width),
+        VectorShape::Label {
+            at,
+            text,
+            font_size_px,
+            ..
+        } => inside(at) && text.chars().count() <= 240 && (11..=64).contains(font_size_px),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DrawTextArgs {
     id: String,
     text: String,
@@ -197,6 +285,7 @@ struct DrawTextArgs {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PinChecklistArgs {
     id: String,
     title: String,
@@ -211,7 +300,80 @@ pub fn decode_ink_tool_call(
     args: Value,
     capture_bounds: LogicalRect,
 ) -> Result<ModelOutputEvent, ModelSessionError> {
+    let invalid =
+        || ModelSessionError::InvalidToolPayload(format!("invalid {tool_name} arguments"));
+    // These tools already use the wire shape. Set the tag from the tool name only.
+    if matches!(
+        tool_name,
+        "update_checklist_item" | "clear_ink" | "update_scoreboard"
+    ) {
+        let mut payload = args;
+        let obj = payload.as_object_mut().ok_or_else(invalid)?;
+        if obj.contains_key("op") || obj.get("target_id").is_some_and(Value::is_null) {
+            return Err(invalid());
+        }
+        obj.insert("op".into(), Value::String(tool_name.into()));
+        let cmd: InkCommand = serde_json::from_value(payload).map_err(|_| invalid())?;
+        let valid = match &cmd {
+            InkCommand::ClearInk { target_id } => {
+                target_id.as_ref().is_none_or(|id| valid_id(id, 64))
+            }
+            InkCommand::UpdateChecklistItem {
+                checklist_id,
+                item_id,
+                ..
+            } => valid_id(checklist_id, 64) && valid_id(item_id, 32),
+            InkCommand::UpdateScoreboard { id, entries } => {
+                valid_id(id, 64)
+                    && (1..=8).contains(&entries.len())
+                    && entries
+                        .iter()
+                        .all(|e| e.label.chars().count() <= 48 && e.anchor.is_none())
+            }
+            _ => false,
+        };
+        return valid
+            .then_some(ModelOutputEvent::Ink(cmd))
+            .ok_or_else(invalid);
+    }
+    if !args
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| valid_id(id, 64))
+        || args
+            .get("ttl_ms")
+            .is_some_and(|ttl| !ttl.as_u64().is_some_and(|v| (250..=60000).contains(&v)))
+    {
+        return Err(invalid());
+    }
     match tool_name {
+        "draw_vector" => {
+            let a: DrawVectorArgs = serde_json::from_value(args).map_err(|_| invalid())?;
+            if !capture_bounds.is_valid()
+                || a.width_mille == 0
+                || a.height_mille == 0
+                || a.x_mille.saturating_add(a.width_mille) > 1000
+                || a.y_mille.saturating_add(a.height_mille) > 1000
+                || !(1..=64).contains(&a.shapes.len())
+            {
+                return Err(invalid());
+            }
+            let bounds = LogicalRect::new(
+                capture_bounds.x + capture_bounds.width * f64::from(a.x_mille) / 1000.,
+                capture_bounds.y + capture_bounds.height * f64::from(a.y_mille) / 1000.,
+                capture_bounds.width * f64::from(a.width_mille) / 1000.,
+                capture_bounds.height * f64::from(a.height_mille) / 1000.,
+            );
+            if !bounds.is_valid() || !a.shapes.iter().all(|shape| valid_shape(shape, bounds)) {
+                return Err(invalid());
+            }
+            Ok(ModelOutputEvent::Ink(InkCommand::DrawVector {
+                id: a.id,
+                bounds,
+                shapes: a.shapes,
+                ttl_ms: a.ttl_ms,
+            }))
+        }
         "draw_text" => {
             let parsed: DrawTextArgs = serde_json::from_value(args)
                 .map_err(|e| ModelSessionError::InvalidToolPayload(e.to_string()))?;
@@ -220,7 +382,10 @@ pub fn decode_ink_tool_call(
             let position = norm
                 .to_logical_checked(capture_bounds)
                 .map_err(|e| ModelSessionError::InvalidToolPayload(e.to_string()))?;
-            let font_size_px = parsed.font_size_px.unwrap_or(16).clamp(11, 64);
+            let font_size_px = parsed.font_size_px.unwrap_or(16);
+            if !(11..=64).contains(&font_size_px) || parsed.text.chars().count() > 240 {
+                return Err(invalid());
+            }
             Ok(ModelOutputEvent::Ink(InkCommand::DrawText {
                 id: parsed.id,
                 text: parsed.text,
@@ -235,6 +400,15 @@ pub fn decode_ink_tool_call(
                 .map_err(|e| ModelSessionError::InvalidToolPayload(e.to_string()))?;
             let norm = NormalizedPoint::try_new(parsed.x_mille, parsed.y_mille)
                 .map_err(|e| ModelSessionError::InvalidToolPayload(e.to_string()))?;
+            if !(1..=20).contains(&parsed.items.len())
+                || parsed.title.chars().count() > 120
+                || parsed
+                    .items
+                    .iter()
+                    .any(|i| !valid_id(&i.id, 32) || i.label.chars().count() > 140)
+            {
+                return Err(invalid());
+            }
             let anchor = norm
                 .to_logical_checked(capture_bounds)
                 .map_err(|e| ModelSessionError::InvalidToolPayload(e.to_string()))?;
@@ -295,5 +469,77 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn vector_coordinates_are_global_and_bounds_are_checked() {
+        let capture = LogicalRect::new(-1000., 200., 1000., 500.);
+        let mut args = json!({
+            "id":"layer", "x_mille":100, "y_mille":200, "width_mille":300, "height_mille":400,
+            "shapes":[{"kind":"line","from":{"x":-890,"y":310},"to":{"x":-610,"y":490},
+                "color":"blue","stroke_width":2}]
+        });
+        let decoded = decode_ink_tool_call("draw_vector", args.clone(), capture).unwrap();
+        let ModelOutputEvent::Ink(InkCommand::DrawVector { bounds, .. }) = decoded else {
+            panic!()
+        };
+        assert_eq!(bounds, LogicalRect::new(-900., 300., 300., 200.));
+        args["shapes"][0]["from"]["x"] = json!(10);
+        assert!(decode_ink_tool_call("draw_vector", args.clone(), capture).is_err());
+        args["shapes"][0]["from"]["x"] = json!(-890);
+        args["id"] = json!("bad/id");
+        assert!(decode_ink_tool_call("draw_vector", args, capture).is_err());
+    }
+
+    #[test]
+    fn ink_updates_validate_ids_and_do_not_accept_a_model_supplied_tag() {
+        let bounds = LogicalRect::new(0., 0., 100., 100.);
+        for (tool, args) in [
+            ("clear_ink", json!({})),
+            ("clear_ink", json!({"target_id":"layer"})),
+            (
+                "update_checklist_item",
+                json!({"checklist_id":"todos","item_id":"one","checked":true}),
+            ),
+            (
+                "update_scoreboard",
+                json!({"id":"game","entries":[{"label":"me","score":1}]}),
+            ),
+        ] {
+            assert!(decode_ink_tool_call(tool, args, bounds).is_ok());
+        }
+        for args in [
+            json!({"target_id":""}),
+            json!({"target_id":null}),
+            json!({"op":"clear_ink"}),
+        ] {
+            assert!(decode_ink_tool_call("clear_ink", args, bounds).is_err());
+        }
+    }
+
+    #[test]
+    fn schemas_have_inline_variants_and_keys_have_no_free_form_aliases() {
+        let tools = desktop_tool_declarations();
+        for (tool, field, count) in [
+            ("draw_vector", "shapes", 6),
+            ("execute_action_burst", "steps", 7),
+        ] {
+            let entry = tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == tool)
+                .unwrap();
+            let schema = &entry["parameters"]["properties"][field]["items"];
+            assert_eq!(schema["oneOf"].as_array().unwrap().len(), count);
+            assert!(!schema.to_string().contains("$ref"));
+        }
+        for alias in ["Return", "kp_enter", "cmd+enter", " "] {
+            assert!(
+                serde_json::from_value::<ActionStep>(
+                    json!({"kind":"shortcut", "key":alias, "modifiers":[]})
+                )
+                .is_err()
+            );
+        }
     }
 }

@@ -10,10 +10,11 @@
 
 ## 2. Milestone 0 — Feasibility & Latency Spike (1–2 Days, Go/No-Go Gate)
 
-Before splitting into parallel multi-milestone feature tracks, build a minimal end-to-end spike streaming a single controlled test window + opt-in mic across our initial **Tested Model Shortlist**:
-1. **Gemini `gemini-3.8-live`** (Adapter A: cheapest native audio+1 FPS screen stream, discarding audio output, with `SlidingWindow` compression + `sessionResumption`),
-2. **OpenAI `gpt-realtime-2.1`** (Adapter A: discrete dirty `input_image` + `output_modalities: ["text"]`), and
-3. **Fast Adapter B (`Speech-Onset KV-Prefill` + Local Metal ASR / Streaming STT)** comparing **Claude Sonnet/Haiku 5.5** (computer-use + prompt caching) and a **`500–1,000+ tok/s` Baseten / Fireworks / self-hosted `SGLang` endpoint** (`UI-TARS-1.5` / `Qwen3-VL` / fast low-reasoning flash model on AX-rich tasks), prefilling screen + AX context at VAD speech onset while the user is still talking.
+Use a controlled test window, synthetic data and an opt-in microphone. **Voice commands go in. Only visual feedback and authorized actions come out.** No TTS or audio playback. Measure any provider-generated audio cost even when the client discards it.
+
+1. Test Gemini Live and OpenAI Realtime with direct microphone input. Prefer text and tools, discard any audio and check session resumption, frame limits and compression.
+2. Test a vision model with an input transcript. Compare local recognition with streaming STT on short commands, names and corrections. Record memory, installation size and endpointing delay. No specific Whisper model is required.
+3. Compare hosted Claude and a low-latency endpoint such as Baseten, Fireworks or self-hosted SGLang. Check vision, tool support and cache eligibility before testing. Use identical tasks and record the actual model and settings.
 
 ### Three Spike Benchmarks
 1. **Randomized Target Grounding:** Click randomized labeled controls (standard buttons vs. dense 14pt toolbar icons, with and without foveal crop / AX snap).
@@ -21,10 +22,12 @@ Before splitting into parallel multi-milestone feature tracks, build a minimal e
 3. **Gated Form Compose:** Fill a mock email compose form and verify 100% interception on both `Send` click and `Cmd+Enter` shortcut until physical native confirmation.
 
 ### Required Measurements (Report Median & Exploratory p95 + Trial Count `N`)
-- **Speech-end -> first validated tool call -> first dispatched HID event -> observed UI state change** (comparing naive post-speech upload vs. **speech-onset context/KV prefill**), plus **running $/hour cost** computed directly from each API's usage metadata.
-- **Visual change -> corresponding model tool call** on reactive tasks, plus frame age at execution.
-- **Live macOS OS-primitive checks:**
-  1. Verify `SCContentFilter(display:excludingApplications:exceptingWindows:)` (`exceptingWindows: []`) omits our three `NSPanel`s cleanly on current macOS.
+- **First action.** Compare waiting for speech to end, preparing the frame locally during speech, and provider prefill where supported. Timestamp speech end, first token, first complete validated tool call, first dispatched input and observed UI change. Track task success and first-try accuracy alongside latency.
+- **Later steps.** For each new state, record frame age, time to validated action, dispatch and verified effect. Count retries and verified actions per minute separately from token throughput.
+- **Prefill and cost.** Report attempted, eligible and confirmed cache hits as counts and hits per attempt. Mark unavailable usage data unknown. Include prefix minimums, writes, reads, stale frames, false speech triggers, discarded requests and audio charges in $/hour.
+- **Audio interference.** Test side conversations and video playback through speakers. Count false stops and wasted prefills. Compare echo cancellation and verify a fresh stop command still interrupts.
+- **Live macOS checks**
+  1. Verify only allowed content reaches the outbound queue. Open and move a synthetic vault mid-stream, switch to a protected tab or `.env` in the same window and change focus to a secure field. Inspect outgoing overviews, crops and AX metadata. Check for exposed background content and confirm stale policy generations are dropped.
   2. Verify `CGEventField.eventSourceUserData` tag survival from `.cghidEventTap` post to a non-root `.cgSessionEventTap` listen-only callback across moves, clicks, drags, scrolls, and key events.
   3. Measure physical mouse takeover and `Esc` cancellation latency from hardware event receipt to final emitted drag waypoint and button-up cleanup.
 
@@ -39,7 +42,7 @@ Once the C-ABI header (`crates/fd-core`) and Milestone 0 findings lock in, two d
 
 | Track | Owner | Directories Owned | Focus |
 |---|---|---|---|
-| **Track A — Native macOS Host, Cancellable HID Queue & 3-Panel UI** | **Dev A** | `macos/*`, `ui/overlay/*`, C-ABI host bindings | Signed `FreeDive.app` bundle (stable dev cert), `ScreenCaptureKit` stream (`SCContentFilter` self-exclusion + capture-buffer opaque blackout masks + Retina overview/fovea encoder), CoreAudio mic capture, `.cgSessionEventTap` tagged takeover monitor + serial cancellable HID/waypoint queue, bounded-deadline `AXUIElement` hit-test/focus/menu crawler, strict-CSP `WKWebView` ink panel + native AppKit Orb & physical Confirmation panel. |
+| **Track A — Native macOS Host, Cancellable HID Queue & 3-Panel UI** | **Dev A** | `macos/*`, `ui/overlay/*`, C-ABI host bindings | Signed `FreeDive.app` bundle (stable dev cert), `ScreenCaptureKit` stream (`SCContentFilter` allowlist + capture-buffer opaque blackout masks + Retina overview/fovea encoder), CoreAudio mic capture, `.cgSessionEventTap` tagged takeover monitor + serial cancellable HID/waypoint queue, bounded-deadline `AXUIElement` hit-test/focus/menu crawler, strict-CSP `WKWebView` ink panel + native AppKit Orb & physical Confirmation panel. |
 | **Track B — Model Adapters, Safety Policy, Audio Processing & Memory** | **Dev B** | `crates/fd-models`, `crates/fd-safety`, `crates/fd-executor`, `crates/fd-memory`, `crates/fd-audio` | OpenAI Realtime (`gpt-realtime`), Gemini Live (`gemini-3.8-live` with `SlidingWindow` compression + `sessionResumption` + silent audio drop), and Adapter B (`Vision + Streaming STT` for Claude / Grok / `vLLM` / Fireworks); strict tool decoders; fail-closed step authorization & secret scrubbing; 512-pt FFT VAD feature extractor & contiguous deictic dwell binder; byte-bounded session memory. |
 
 > **Protocol Rule:** Changes to `crates/fd-protocol` or the C-ABI header land as small, jointly reviewed PRs first.
@@ -50,16 +53,16 @@ Once the C-ABI header (`crates/fd-core`) and Milestone 0 findings lock in, two d
 
 ### Milestone 1 — Safe Single-Step Loop, Minimal AX Gate & Native Physical Approval
 - **[A0]** One-time local developer signing setup script (`scripts/setup-dev-cert.sh`) establishing a stable `CFBundleIdentifier` + local code-signing cert so neither developer hits ad-hoc macOS TCC resets on daily Swift/Rust rebuilds.
-- **[A1]** Signed single-process `FreeDive.app` linking `libfd_core.a`, atomic `SCContentFilter` exclusion (both own app and vault/OS-auth apps with `exceptingWindows: []`) **plus** capture-buffer opaque occlusion masks for protected apps, strict sensitive browser hosts (via minimal browser AX URL extractor), `NotificationCenterUI` banners, and `AXSecureTextField` rects, with **dirty-frame-only uplink**.
+- **[A1]** Signed single-process `FreeDive.app` linking `libfd_core.a`, explicit `SCContentFilter` inclusion of approved windows with policy generation checks **plus** capture-buffer opaque occlusion masks for protected apps, strict sensitive browser hosts (via minimal browser AX URL extractor), `NotificationCenterUI` banners, and `AXSecureTextField` rects, with **dirty-frame-only uplink**.
 - **[A2]** Multi-display 3-role UI: one permanent click-through `WKWebView` ink panel per active `NSScreen` (display-local coordinate translation under `default-src 'none'` CSP) plus native AppKit Orb (with live session cost meter) and anti-self-approval physical Confirmation panel (pauses host HID queue, offsets from click point, rejects `eventSourceUserData`-tagged synthetic events).
-- **[A3]** Minimal `AXUIElement` hit-test & `focused_target` resolver (with self-PID guard and independent deadline) + `libproc` child-TTY terminal check + host-owned cancellable HID queue (tagging all synthetic mouse & `Esc`/key events via `eventSourceUserData`).
-- **[B1]** Production implementation of the top Milestone 0 adapter(s) — including **Gemini Live 2-minute `SlidingWindow` compression & `sessionResumption`**, **Speech-Onset KV-Prefill** for Adapter B, startup model capability validation, free-tier data-logging warning, and fail-closed `BurstExecutor` integration.
-- **[B2]** CoreAudio/local-Metal ASR & 512-pt Hann FFT 4-frame (`80 ms`) adaptive-floor VAD + contiguous deictic cursor dwell binding.
+- **[A3]** Resolve the active document and attached windows on each step. Implement `AXUIElement` hit-test & `focused_target` resolver (with self-PID guard and independent deadline) + `libproc` child-TTY terminal check + host-owned cancellable HID queue (tagging all synthetic mouse & `Esc`/key events via `eventSourceUserData`).
+- **[B1]** Production implementation of the top Milestone 0 adapter(s) — including session compression and resumption where supported, **Speech-Onset KV-Prefill** for Adapter B, startup model capability validation, free-tier data-logging warning, and fail-closed `BurstExecutor` integration.
+- **[B2]** Feed timestamped PCM from the Swift host to Rust for 512-point FFT and four-frame voice detection. Define when interruption flags reset between utterances. Sample the pointer periodically during listening so a parked cursor still yields dwell evidence. Use separate input transcription only for Adapter B.
 
 ### Milestone 2 — Multi-Provider Support (Adapter B), AX Grounding & Verified Multi-Step Plans
 - **[B3]** Adapter B (`Vision + Streaming STT`) supporting Anthropic Claude, xAI Grok, and OpenAI-compatible `vLLM` / `SGLang` / Fireworks / Together endpoints (`Qwen3-VL`, `UI-TARS`) with capability-aware frame scheduling.
-- **[B4]** Second Realtime WebSocket adapter (including Gemini Live 2-minute sliding-window compression & session resumption).
-- **[A4]** `AXUIElement` hit-testing with independent walk deadline + self-PID guard, selective Electron `AXManualAccessibility` wake (excluding VS Code/Slack), semantic target snapping, and local on-focus `AXMenuBar` / `AXHelp` capability indexing (no automatic external network lookups).
+- **[B4]** Second Realtime WebSocket adapter (including Gemini Live sliding-window compression & session resumption).
+- **[A4]** `AXUIElement` hit-testing with independent walk deadline + self-PID guard, selective Electron `AXManualAccessibility` wake (excluding VS Code/Slack), semantic target snapping, and local on-focus `AXMenuBar` / `AXHelp` capability indexing (no automatic external network lookups). Add a typed `AXPress` step with live path and title validation through `classify_step` before any direct menu invocation.
 - **[A5/B5]** Step-verified multi-action plans (re-verifying window ID, focus, and state transitions between steps; voice interruption cancels cleanly without issuing blind `Cmd+Z`).
 
 ### Milestone 3 — Long-Horizon Sessions, Hardening & Packaging

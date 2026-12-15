@@ -2,12 +2,12 @@
 //! and synthetic vs. physical input takeover tracking.
 
 use fd_protocol::actions::{
-    ActionStep, KeyModifier, MAX_DRAG_WAYPOINTS, MAX_TYPED_TEXT_CHARS, MAX_WAIT_DURATION_MS,
+    ActionStep, MAX_DRAG_WAYPOINTS, MAX_TYPED_TEXT_CHARS, MAX_WAIT_DURATION_MS, ShortcutKey,
 };
 use fd_protocol::driver::{DriverError, OsDriver};
 use fd_protocol::geometry::LogicalPoint;
 use fd_protocol::safety::{
-    HitTargetSnapshot, MaskRect, RiskTier, SafetyVerdict, WindowProcessSnapshot,
+    HitTargetSnapshot, MaskRect, RiskTier, SafetyVerdict, WindowProcessSnapshot, WindowScope,
 };
 use std::collections::VecDeque;
 
@@ -174,12 +174,8 @@ pub fn is_sensitive_hostname(raw_host: &str) -> bool {
 
 /// Computes opaque pixel-buffer blackout rectangles for third-party protected windows.
 ///
-/// Defense-in-depth with `SCContentFilter`:
-/// 1. Known vault/auth applications (`1Password`, `Bitwarden`, `Keychain`, `SecurityAgent`,
-///    `PassKitUI`, `NotificationCenterUI`) are ALSO excluded at the `SCContentFilter` application
-///    level in `WindowServer` so opening or dragging a vault never leaks for a single TOCTOU frame.
-/// 2. Painting an opaque blackout mask over known protected `win.bounds` ensures occluded windows
-///    behind a vault are not exposed to the model and prevents clicking through an excluded vault.
+/// The host must filter to approved content, paint opaque masks over protected
+/// regions and drop stale frames. A window snapshot cannot establish pixel safety.
 pub fn compute_opaque_redaction_masks(windows: &[WindowProcessSnapshot]) -> Vec<MaskRect> {
     let mut masks = Vec::new();
     for win in windows {
@@ -215,15 +211,38 @@ pub fn compute_opaque_redaction_masks(windows: &[WindowProcessSnapshot]) -> Vec<
 /// Classifies a resolved UI target against user intent.
 pub fn classify_hit_target(target: &HitTargetSnapshot, user_intent: &str) -> SafetyVerdict {
     const CREDENTIAL_VERBS: &[&str] = &["reveal", "show", "copy", "display", "unhide", "view"];
-    const CREDENTIAL_NOUNS: &[&str] = &["password", "passcode", "secret", "key", "token", "seed", "cvv"];
+    const CREDENTIAL_NOUNS: &[&str] = &[
+        "password", "passcode", "secret", "key", "token", "seed", "cvv",
+    ];
     const FINANCIAL_WORDS: &[&str] = &[
         "pay", "payment", "purchase", "buy", "transfer", "wire", "withdraw", "checkout", "order",
         "donate",
     ];
     const YELLOW_SINKS: &[&str] = &[
-        "send", "submit", "delete", "remove", "erase", "trash", "wipe", "uninstall", "format",
-        "shutdown", "restart", "reboot", "logout", "signout", "publish", "share", "merge",
-        "approve", "push", "deploy", "post", "export", "execute", "sudo",
+        "send",
+        "submit",
+        "delete",
+        "remove",
+        "erase",
+        "trash",
+        "wipe",
+        "uninstall",
+        "format",
+        "shutdown",
+        "restart",
+        "reboot",
+        "logout",
+        "signout",
+        "publish",
+        "share",
+        "merge",
+        "approve",
+        "push",
+        "deploy",
+        "post",
+        "export",
+        "execute",
+        "sudo",
     ];
 
     if target.is_secure_text_field
@@ -248,21 +267,34 @@ pub fn classify_hit_target(target: &HitTargetSnapshot, user_intent: &str) -> Saf
         };
     }
 
-    let combined = format!(
-        "{} {}",
-        target.label.as_deref().unwrap_or(""),
-        user_intent
-    )
-    .to_ascii_lowercase();
-
-    let tokens: Vec<&str> = combined
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    if CREDENTIAL_VERBS.iter().any(|v| tokens.contains(v))
-        && CREDENTIAL_NOUNS.iter().any(|n| tokens.contains(n))
-    {
+    // Never form a credential phrase by joining a label with a different utterance.
+    let label = target.label.as_deref().unwrap_or("").to_ascii_lowercase();
+    let intent = user_intent.to_ascii_lowercase();
+    let words = |c: char| !c.is_ascii_alphanumeric();
+    let tokens: Vec<_> = label.split(words).filter(|s| !s.is_empty()).collect();
+    let intent_tokens: Vec<_> = intent.split(words).filter(|s| !s.is_empty()).collect();
+    let credential_request = |tokens: &[&str]| {
+        CREDENTIAL_VERBS.iter().any(|v| tokens.contains(v))
+            && tokens.iter().enumerate().any(|(i, n)| {
+                CREDENTIAL_NOUNS.contains(n)
+                    && !(*n == "key"
+                        && matches!(tokens.get(i + 1), Some(&"points" | &"point" | &"metrics"))
+                        && !matches!(
+                            i.checked_sub(1).and_then(|j| tokens.get(j)),
+                            Some(&"api" | &"private" | &"ssh")
+                        ))
+            })
+    };
+    let sensitive_label = tokens
+        .iter()
+        .any(|w| matches!(*w, "password" | "passcode" | "cvv" | "cvc"))
+        || tokens.windows(2).any(|pair| {
+            matches!(
+                pair,
+                ["api" | "private" | "ssh", "key"] | ["card", "number"]
+            )
+        });
+    if sensitive_label || credential_request(&tokens) || credential_request(&intent_tokens) {
         return SafetyVerdict {
             tier: RiskTier::Red,
             reason: "Credential reveal/exfiltration blocked".to_string(),
@@ -286,8 +318,22 @@ pub fn classify_hit_target(target: &HitTargetSnapshot, user_intent: &str) -> Saf
     if let Some(sink) = YELLOW_SINKS.iter().find(|w| tokens.contains(w)) {
         return SafetyVerdict {
             tier: RiskTier::Yellow,
-            reason: format!("External/destructive action (`{sink}`) requires physical confirmation"),
+            reason: format!(
+                "External/destructive action (`{sink}`) requires physical confirmation"
+            ),
         };
+    }
+
+    // Intent alone cannot identify the commit step. Keep the fallback for
+    // ambiguous controls, without prompting on every editable field.
+    if !matches!(target.role.as_deref(), Some("AXTextField" | "AXTextArea"))
+        && (tokens.is_empty() || tokens == ["ok"] || !label.is_ascii())
+        && FINANCIAL_WORDS
+            .iter()
+            .chain(YELLOW_SINKS)
+            .any(|w| intent_tokens.contains(w))
+    {
+        return yellow("Ambiguous control during a sensitive task");
     }
 
     SafetyVerdict {
@@ -296,194 +342,137 @@ pub fn classify_hit_target(target: &HitTargetSnapshot, user_intent: &str) -> Saf
     }
 }
 
-/// Exhaustive, fail-closed step authorization across ALL `ActionStep` variants.
-///
-/// - Failed `hit_test` or `focused_target` resolution NEVER falls through to injection (`RiskTier::Red`).
-/// - Shortcuts (`Cmd+Enter`, `Return`, `Delete`, `Cmd+V`, etc.), typed newlines/control chars,
-///   and multi-endpoint drags are classified alongside clicks.
+/// Keep the exact evidence used by the classifier for dispatch and approval.
+#[derive(Debug, PartialEq)]
+pub struct Assessment {
+    pub verdict: SafetyVerdict,
+    pub anchor: Option<LogicalPoint>,
+    pub targets: Vec<HitTargetSnapshot>,
+}
+
 pub fn classify_step(
     driver: &dyn OsDriver,
     step: &ActionStep,
-    expected_window_id: u64,
+    scope: &WindowScope,
     user_intent: &str,
-) -> (SafetyVerdict, Option<LogicalPoint>) {
-    match step {
+) -> Result<Assessment, SafetyVerdict> {
+    let mut targets = Vec::new();
+    let mut resolve = |point: Option<LogicalPoint>| {
+        let target = match point {
+            Some(p) if !p.is_finite() => return Err(blocked("Non-finite coordinate")),
+            Some(p) => driver.hit_test(p),
+            None => driver.focused_target(),
+        }
+        .map_err(driver_err_to_blocked)?;
+        if !scope.contains(&target) || target.element_id == 0 {
+            return Err(blocked(
+                "Unidentified target or outside active window group",
+            ));
+        }
+        let verdict = classify_hit_target(&target, user_intent);
+        if verdict.tier == RiskTier::Red {
+            return Err(verdict);
+        }
+        targets.push(target);
+        Ok(verdict)
+    };
+
+    let (verdict, anchor) = match step {
         ActionStep::Move { to } => {
-            if !to.is_finite() {
-                return (blocked("Non-finite move coordinate"), None);
-            }
-            let target = match resolve_point_checked(driver, *to, expected_window_id) {
-                Ok(t) => t,
-                Err(verdict) => return (verdict, Some(*to)),
-            };
-            let v = classify_hit_target(&target, user_intent);
-            // Moving over a Yellow button is safe, but moving into a Red security agent is blocked.
-            if v.tier == RiskTier::Red {
-                (v, Some(*to))
-            } else {
-                (green("Validated pointer move"), Some(*to))
-            }
+            resolve(Some(*to))?;
+            (green("Validated pointer move"), Some(*to))
         }
         ActionStep::Click { at, count, .. } => {
-            if !at.is_finite() || *count == 0 || *count > 3 {
-                return (blocked("Invalid click geometry or count"), None);
+            if !(1..=3).contains(count) {
+                return Err(blocked("Invalid click count"));
             }
-            match resolve_point_checked(driver, *at, expected_window_id) {
-                Ok(target) => (classify_hit_target(&target, user_intent), Some(*at)),
-                Err(verdict) => (verdict, Some(*at)),
-            }
+            (resolve(Some(*at))?, Some(*at))
         }
         ActionStep::Scroll {
             at,
             delta_x,
             delta_y,
         } => {
-            if !at.is_finite()
-                || !delta_x.is_finite()
+            if !delta_x.is_finite()
                 || !delta_y.is_finite()
                 || delta_x.abs() > 10_000.0
                 || delta_y.abs() > 10_000.0
             {
-                return (blocked("Invalid scroll parameters"), None);
+                return Err(blocked("Invalid scroll parameters"));
             }
-            match resolve_point_checked(driver, *at, expected_window_id) {
-                Ok(target) => {
-                    let v = classify_hit_target(&target, user_intent);
-                    if v.tier == RiskTier::Red {
-                        (v, Some(*at))
-                    } else {
-                        (green("Validated scroll"), Some(*at))
-                    }
-                }
-                Err(verdict) => (verdict, Some(*at)),
-            }
+            resolve(Some(*at))?;
+            (green("Validated scroll"), Some(*at))
         }
         ActionStep::Drag {
             from,
             to,
             interpolation_steps,
         } => {
-            if !from.is_finite()
-                || !to.is_finite()
-                || *interpolation_steps == 0
-                || *interpolation_steps > MAX_DRAG_WAYPOINTS
-            {
-                return (blocked("Invalid drag endpoints or waypoint count"), None);
+            if !(1..=MAX_DRAG_WAYPOINTS).contains(interpolation_steps) {
+                return Err(blocked("Invalid drag waypoint count"));
             }
-            let src = match resolve_point_checked(driver, *from, expected_window_id) {
-                Ok(t) => t,
-                Err(verdict) => return (verdict, Some(*from)),
-            };
-            let dst = match resolve_point_checked(driver, *to, expected_window_id) {
-                Ok(t) => t,
-                Err(verdict) => return (verdict, Some(*to)),
-            };
-            if src.window_id != dst.window_id {
-                return (
-                    SafetyVerdict {
-                        tier: RiskTier::Yellow,
-                        reason: "Cross-window drag requires physical confirmation".to_string(),
-                    },
-                    Some(*to),
-                );
+            // Resolve both endpoints first. A cross-window prompt must never override Red.
+            let mut verdict = resolve(Some(*from))?.max_severity(resolve(Some(*to))?);
+            if targets[0].window_id != targets[1].window_id {
+                verdict = verdict.max_severity(yellow("Cross-window drag"));
             }
-            let combined =
-                classify_hit_target(&src, user_intent).max_severity(classify_hit_target(&dst, user_intent));
-            (combined, Some(*to))
+            (verdict, Some(*to))
         }
         ActionStep::TypeText { text } => {
             if text.is_empty() || text.chars().count() > MAX_TYPED_TEXT_CHARS {
-                return (blocked("Typed text empty or exceeds maximum length"), None);
+                return Err(blocked("Typed text empty or exceeds maximum length"));
             }
-            let focused = match resolve_focus_checked(driver, expected_window_id) {
-                Ok(t) => t,
-                Err(verdict) => return (verdict, None),
-            };
-            let mut verdict = classify_hit_target(&focused, user_intent);
-            if text.contains('\n') || text.contains('\r') {
-                verdict = verdict.max_severity(SafetyVerdict {
-                    tier: RiskTier::Yellow,
-                    reason: "Typed newline/submit character requires physical confirmation"
-                        .to_string(),
-                });
+            if text
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            {
+                return Err(blocked(
+                    "Control characters require explicit Shortcut steps",
+                ));
+            }
+            let verdict = resolve(None)?;
+            if !matches!(
+                targets[0].role.as_deref(),
+                Some("AXTextField" | "AXTextArea" | "AXSearchField")
+            ) {
+                return Err(blocked("Typing requires a recognized text input"));
             }
             (verdict, None)
         }
         ActionStep::Shortcut { modifiers, key } => {
-            let k = key.trim().to_ascii_lowercase();
-            if k.is_empty() {
-                return (blocked("Empty shortcut key"), None);
-            }
-            let focused = match resolve_focus_checked(driver, expected_window_id) {
-                Ok(t) => t,
-                Err(verdict) => return (verdict, None),
-            };
-            let mut verdict = classify_hit_target(&focused, user_intent);
-
-            let has_cmd_or_ctrl = modifiers
-                .iter()
-                .any(|m| matches!(m, KeyModifier::Cmd | KeyModifier::Ctrl));
-            let is_submit_or_destructive_key = matches!(
-                k.as_str(),
-                "return" | "enter" | "kp_enter" | "delete" | "forwarddelete"
-            ) || (has_cmd_or_ctrl
-                && matches!(k.as_str(), "r" | "q" | "w" | "v" | "backspace" | "d"));
-
-            if (has_cmd_or_ctrl && matches!(k.as_str(), "return" | "enter"))
-                || is_submit_or_destructive_key
+            let mut verdict = resolve(None)?;
+            if !modifiers.is_empty()
+                || !matches!(
+                    key,
+                    ShortcutKey::ArrowUp
+                        | ShortcutKey::ArrowDown
+                        | ShortcutKey::ArrowLeft
+                        | ShortcutKey::ArrowRight
+                )
             {
-                verdict = verdict.max_severity(SafetyVerdict {
-                    tier: RiskTier::Yellow,
-                    reason: format!(
-                        "Commit/destructive shortcut (`{modifiers:?}+{k}`) requires physical confirmation"
-                    ),
-                });
+                verdict = verdict.max_severity(yellow("Shortcut requires physical confirmation"));
             }
             (verdict, None)
         }
         ActionStep::Wait { duration_ms } => {
             if *duration_ms > MAX_WAIT_DURATION_MS {
-                (blocked("Wait exceeds MAX_WAIT_DURATION_MS"), None)
-            } else {
-                (green("Bounded wait"), None)
+                return Err(blocked("Wait exceeds MAX_WAIT_DURATION_MS"));
             }
+            (green("Bounded wait"), None)
         }
-    }
+    };
+    Ok(Assessment {
+        verdict,
+        anchor,
+        targets,
+    })
 }
 
-fn resolve_point_checked(
-    driver: &dyn OsDriver,
-    point: LogicalPoint,
-    expected_window_id: u64,
-) -> Result<HitTargetSnapshot, SafetyVerdict> {
-    let snapshot = driver.hit_test(point).map_err(driver_err_to_blocked)?;
-    if snapshot.window_id != expected_window_id {
-        return Err(SafetyVerdict {
-            tier: RiskTier::Red,
-            reason: format!(
-                "Target window {} does not match authorized window {expected_window_id}",
-                snapshot.window_id
-            ),
-        });
+fn yellow(reason: &str) -> SafetyVerdict {
+    SafetyVerdict {
+        tier: RiskTier::Yellow,
+        reason: reason.into(),
     }
-    Ok(snapshot)
-}
-
-fn resolve_focus_checked(
-    driver: &dyn OsDriver,
-    expected_window_id: u64,
-) -> Result<HitTargetSnapshot, SafetyVerdict> {
-    let snapshot = driver.focused_target().map_err(driver_err_to_blocked)?;
-    if snapshot.window_id != expected_window_id {
-        return Err(SafetyVerdict {
-            tier: RiskTier::Red,
-            reason: format!(
-                "Focused window {} does not match authorized window {expected_window_id}",
-                snapshot.window_id
-            ),
-        });
-    }
-    Ok(snapshot)
 }
 
 fn driver_err_to_blocked(err: DriverError) -> SafetyVerdict {
@@ -539,6 +528,7 @@ mod tests {
     #[test]
     fn gmail_send_and_secure_fields_classify_properly() {
         let send_btn = HitTargetSnapshot {
+            element_id: 1,
             window_id: 7,
             owner_pid: 412,
             bundle_id: Some("com.google.Chrome".into()),
@@ -552,6 +542,38 @@ mod tests {
             classify_hit_target(&send_btn, "finish email").tier,
             RiskTier::Yellow
         );
+
+        let field = HitTargetSnapshot {
+            label: Some("Body".into()),
+            role: Some("AXTextArea".into()),
+            ..send_btn.clone()
+        };
+        assert_eq!(
+            classify_hit_target(&field, "send the email").tier,
+            RiskTier::Green
+        );
+        assert_eq!(
+            classify_hit_target(&field, "copy the key points").tier,
+            RiskTier::Green
+        );
+        assert_eq!(
+            classify_hit_target(&field, "copy the API key").tier,
+            RiskTier::Red
+        );
+        let ambiguous = HitTargetSnapshot {
+            label: Some("OK".into()),
+            ..send_btn.clone()
+        };
+        assert_eq!(
+            classify_hit_target(&ambiguous, "delete the file").tier,
+            RiskTier::Yellow
+        );
+
+        let key = HitTargetSnapshot {
+            label: Some("API key".into()),
+            ..field
+        };
+        assert_eq!(classify_hit_target(&key, "copy").tier, RiskTier::Red);
 
         let password_input = HitTargetSnapshot {
             is_secure_text_field: true,

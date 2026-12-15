@@ -1,7 +1,7 @@
 use crate::actions::{AbortReason, ActionStep};
 use crate::geometry::{DisplayMetrics, LogicalPoint, LogicalRect};
 use crate::overlay::{HostUiCommand, InkCommand};
-use crate::safety::{HitTargetSnapshot, MaskRect, WindowProcessSnapshot};
+use crate::safety::{HitTargetSnapshot, MaskRect, WindowGroup, WindowProcessSnapshot, WindowScope};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -49,6 +49,7 @@ pub struct AppMenuShortcut {
 /// in both development and release, and mocked deterministically via `MockOsDriver` in tests.
 pub trait OsDriver: Send + Sync {
     /// 1. Capture next redacted peripheral + foveal frame packet.
+    ///
     /// Own overlay panels are omitted via `SCContentFilter`; `opaque_masks` paint solid blackout
     /// rectangles over sensitive windows/fields in capture-buffer pixels prior to encoding.
     fn capture_frame(
@@ -63,22 +64,23 @@ pub trait OsDriver: Send + Sync {
     /// 2b. Render trusted host-only orb state or native physical confirmation prompt.
     fn send_host_ui(&self, command: HostUiCommand) -> Result<(), DriverError>;
 
-    /// 3. Submit an already safety-authorized step to the native host's cancellable HID queue.
+    /// 3. Recheck the group, membership and target identities at dispatch. Abort on drift.
     fn execute_authorized_step(
         &self,
         step: &ActionStep,
-        expected_window_id: u64,
+        group: WindowGroup,
+        targets: &[HitTargetSnapshot],
     ) -> Result<(), DriverError>;
 
     /// Poll immediate cancellation / window-change state from the native host.
-    fn poll_tripwire(&self, expected_window_id: u64) -> Option<AbortReason>;
+    fn poll_tripwire(&self, group: WindowGroup) -> Option<AbortReason>;
 
     /// 4. Coordinate hit-test, active focused target lookup (for typing/shortcuts), and menu crawl.
     fn hit_test(&self, point: LogicalPoint) -> Result<HitTargetSnapshot, DriverError>;
     fn focused_target(&self) -> Result<HitTargetSnapshot, DriverError>;
     fn active_app_shortcuts(&self) -> Result<Vec<AppMenuShortcut>, DriverError>;
 
-    /// 5. Frontmost window ID and visible window/process metadata.
-    fn frontmost_window_id(&self) -> Result<u64, DriverError>;
+    /// 5. Current authorized window group and visible window/process metadata.
+    fn window_scope(&self) -> Result<WindowScope, DriverError>;
     fn visible_windows(&self) -> Result<Vec<WindowProcessSnapshot>, DriverError>;
 }

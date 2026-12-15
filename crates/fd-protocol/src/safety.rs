@@ -22,11 +22,7 @@ pub struct SafetyVerdict {
 
 impl SafetyVerdict {
     pub fn max_severity(self, other: Self) -> Self {
-        if other.tier > self.tier {
-            other
-        } else {
-            self
-        }
+        if other.tier > self.tier { other } else { self }
     }
 }
 
@@ -40,6 +36,8 @@ pub struct MaskRect {
 /// Note: `value_preview` is deliberately omitted so AX text values from fields never leak upstream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HitTargetSnapshot {
+    /// Host identity for this control and context. Rotate on replacement or navigation.
+    pub element_id: u64,
     pub window_id: u64,
     pub owner_pid: i32,
     pub bundle_id: Option<String>,
@@ -61,4 +59,24 @@ pub struct WindowProcessSnapshot {
     pub active_browser_host: Option<String>,
     pub has_controlling_tty_child: bool,
     pub bounds: LogicalRect,
+}
+
+/// Pin the process and its root document for a burst. The host refreshes eligible
+/// attached menus, sheets and popovers each step, excluding unrelated documents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowGroup {
+    pub owner_pid: i32,
+    pub root_window_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowScope {
+    pub group: WindowGroup,
+    pub window_ids: Vec<u64>,
+}
+
+impl WindowScope {
+    pub fn contains(&self, target: &HitTargetSnapshot) -> bool {
+        self.group.owner_pid == target.owner_pid && self.window_ids.contains(&target.window_id)
+    }
 }

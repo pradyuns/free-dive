@@ -15,9 +15,7 @@ use tracing::info;
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter("info")
-        .init();
+    tracing_subscriber::fmt().with_env_filter("info").init();
 
     let driver = MockOsDriver::default();
     let mut memory = FourTierMemory::default();
@@ -48,13 +46,13 @@ async fn main() {
         }],
     };
 
-    let executor = BurstExecutor::new(&driver, &vad_barge_in);
+    let mut executor = BurstExecutor::new(&driver, &vad_barge_in);
     let report = executor.execute_burst(&burst, "send email");
     assert_eq!(report.completed_steps, 0);
     assert!(driver.injected_steps.lock().unwrap().is_empty());
     assert!(matches!(
         report.aborted,
-        Some(AbortReason::ConfirmationRequired { .. })
+        Some(AbortReason::ConfirmationRequired)
     ));
 
     let tools = desktop_tool_declarations();

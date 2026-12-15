@@ -77,7 +77,19 @@ function buildSvgShape(shape) {
       line.setAttribute("stroke", stroke);
       line.setAttribute("stroke-width", String(width));
       line.setAttribute("stroke-linecap", "round");
-      return line;
+      if (shape.kind === "line") return line;
+      const group = document.createElementNS(SVG_NS, "g");
+      const head = document.createElementNS(SVG_NS, "path");
+      const x = finiteNumber(shape.to?.x);
+      const y = finiteNumber(shape.to?.y);
+      const angle = Math.atan2(y - finiteNumber(shape.from?.y), x - finiteNumber(shape.from?.x));
+      const size = Math.max(6, width * 3);
+      head.setAttribute("d", `M0 0 L${-size} ${size / 2} L${-size} ${-size / 2} Z`);
+      head.setAttribute("transform", `translate(${x} ${y}) rotate(${angle * 180 / Math.PI})`);
+      head.setAttribute("fill", stroke);
+      group.appendChild(line);
+      group.appendChild(head);
+      return group;
     }
     case "rect": {
       const rect = document.createElementNS(SVG_NS, "rect");
@@ -129,10 +141,22 @@ function buildSvgShape(shape) {
   }
 }
 
+// Keep model nodes in a disjoint namespace, even for an id such as "layer".
+function validId(id) {
+  return typeof id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(id);
+}
+
 export function dispatchInkCommand(cmd) {
+  if (cmd.op === "clear_ink") {
+    if (cmd.target_id != null && !validId(cmd.target_id)) return;
+  } else if (cmd.op === "update_checklist_item") {
+    if (!validId(cmd.checklist_id) || !validId(cmd.item_id)) return;
+  } else if (!validId(cmd.id)) {
+    return;
+  }
   switch (cmd.op) {
     case "draw_text": {
-      const domId = `ink-${cmd.id}`;
+      const domId = `model-ink-${cmd.id}`;
       let el = document.getElementById(domId);
       if (!el) {
         el = document.createElement("div");
@@ -150,7 +174,7 @@ export function dispatchInkCommand(cmd) {
       break;
     }
     case "draw_vector": {
-      const domId = `ink-${cmd.id}`;
+      const domId = `model-ink-${cmd.id}`;
       let container = document.getElementById(domId);
       if (!container) {
         container = document.createElement("div");
@@ -168,7 +192,8 @@ export function dispatchInkCommand(cmd) {
       const svg = document.createElementNS(SVG_NS, "svg");
       svg.setAttribute("width", String(w));
       svg.setAttribute("height", String(h));
-      svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+      // Shapes stay in global points. Only the outer box is display-local.
+      svg.setAttribute("viewBox", `${finiteNumber(cmd.bounds?.x)} ${finiteNumber(cmd.bounds?.y)} ${w} ${h}`);
 
       const shapes = Array.isArray(cmd.shapes) ? cmd.shapes.slice(0, 64) : [];
       for (const shape of shapes) {
@@ -180,7 +205,7 @@ export function dispatchInkCommand(cmd) {
       break;
     }
     case "pin_checklist": {
-      const domId = `ink-${cmd.id}`;
+      const domId = `model-ink-${cmd.id}`;
       let card = document.getElementById(domId);
       if (!card) {
         card = document.createElement("div");
@@ -198,8 +223,9 @@ export function dispatchInkCommand(cmd) {
 
       const items = Array.isArray(cmd.items) ? cmd.items.slice(0, 20) : [];
       for (const item of items) {
+        if (!validId(item.id)) continue;
         const row = document.createElement("div");
-        row.id = `check-${cmd.id}-${item.id}`;
+        row.id = `model-row:${cmd.id}:${item.id}`;
         row.dataset.label = String(item.label ?? "").slice(0, 140);
         row.textContent = `${item.checked ? "[x]" : "[ ]"} ${row.dataset.label}`;
         children.push(row);
@@ -208,7 +234,7 @@ export function dispatchInkCommand(cmd) {
       break;
     }
     case "update_checklist_item": {
-      const row = document.getElementById(`check-${cmd.checklist_id}-${cmd.item_id}`);
+      const row = document.getElementById(`model-row:${cmd.checklist_id}:${cmd.item_id}`);
       if (row) {
         const label = row.dataset.label || "";
         row.textContent = `${cmd.checked ? "[x]" : "[ ]"} ${label}`;
@@ -216,7 +242,7 @@ export function dispatchInkCommand(cmd) {
       break;
     }
     case "update_scoreboard": {
-      const domId = `ink-${cmd.id}`;
+      const domId = `model-ink-${cmd.id}`;
       let board = document.getElementById(domId);
       if (!board) {
         board = document.createElement("div");
@@ -237,7 +263,7 @@ export function dispatchInkCommand(cmd) {
     }
     case "clear_ink": {
       if (cmd.target_id) {
-        const domId = `ink-${cmd.target_id}`;
+        const domId = `model-ink-${cmd.target_id}`;
         const el = document.getElementById(domId);
         if (el) el.remove();
         scheduleTtl(domId, 0);

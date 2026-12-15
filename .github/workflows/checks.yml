@@ -1,0 +1,31 @@
+name: Scaffold checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --workspace --locked
+      - run: cargo run --locked -p fd-daemon
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test ui/overlay/overlay.test.mjs
+  swift:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: swift build --package-path macos
+      - run: swift run --package-path macos FreeDiveMacCoreTests
+      - run: swift run --package-path macos FreeDiveMacHost --smoke-check

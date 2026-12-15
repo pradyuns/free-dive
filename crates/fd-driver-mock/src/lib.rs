@@ -5,10 +5,14 @@ use fd_protocol::actions::{AbortReason, ActionStep};
 use fd_protocol::driver::{AppMenuShortcut, CaptureFramePacket, DriverError, OsDriver};
 use fd_protocol::geometry::{DisplayMetrics, LogicalPoint, LogicalRect};
 use fd_protocol::overlay::{HostUiCommand, InkCommand};
-use fd_protocol::safety::{HitTargetSnapshot, MaskRect, WindowProcessSnapshot};
+use fd_protocol::safety::{
+    HitTargetSnapshot, MaskRect, WindowGroup, WindowProcessSnapshot, WindowScope,
+};
 use std::sync::Mutex;
 
 pub struct MockOsDriver {
+    pub attached_windows: Mutex<Vec<u64>>,
+    pub hit_overrides: Mutex<Vec<(LogicalPoint, HitTargetSnapshot)>>,
     pub active_window_id: Mutex<u64>,
     pub injected_steps: Mutex<Vec<ActionStep>>,
     pub ink_commands: Mutex<Vec<InkCommand>>,
@@ -22,6 +26,8 @@ pub struct MockOsDriver {
 impl Default for MockOsDriver {
     fn default() -> Self {
         Self {
+            attached_windows: Mutex::new(Vec::new()),
+            hit_overrides: Mutex::new(Vec::new()),
             active_window_id: Mutex::new(101),
             injected_steps: Mutex::new(Vec::new()),
             ink_commands: Mutex::new(Vec::new()),
@@ -71,30 +77,60 @@ impl OsDriver for MockOsDriver {
     fn execute_authorized_step(
         &self,
         step: &ActionStep,
-        expected_window_id: u64,
+        group: WindowGroup,
+        targets: &[HitTargetSnapshot],
     ) -> Result<(), DriverError> {
-        let current = *self.active_window_id.lock().unwrap();
-        if current != expected_window_id {
+        let scope = self.window_scope()?;
+        if scope.group != group || targets.iter().any(|t| !scope.contains(t)) {
             return Err(DriverError::Aborted(AbortReason::UnexpectedWindowChange));
+        }
+        let same_targets = match step {
+            ActionStep::Wait { .. } => targets.is_empty(),
+            ActionStep::Move { to: at }
+            | ActionStep::Click { at, .. }
+            | ActionStep::Scroll { at, .. } => targets == [self.hit_test(*at)?],
+            ActionStep::TypeText { .. } | ActionStep::Shortcut { .. } => {
+                targets == [self.focused_target()?]
+            }
+            ActionStep::Drag { from, to, .. } => {
+                targets == [self.hit_test(*from)?, self.hit_test(*to)?]
+            }
+        };
+        if !same_targets {
+            return Err(DriverError::TargetUnavailable(
+                "Target changed before dispatch".into(),
+            ));
         }
         self.injected_steps.lock().unwrap().push(step.clone());
         Ok(())
     }
 
-    fn poll_tripwire(&self, expected_window_id: u64) -> Option<AbortReason> {
-        if *self.active_window_id.lock().unwrap() != expected_window_id {
+    fn poll_tripwire(&self, group: WindowGroup) -> Option<AbortReason> {
+        if !self.window_scope().is_ok_and(|scope| scope.group == group) {
             return Some(AbortReason::UnexpectedWindowChange);
         }
         self.next_tripwire.lock().unwrap().clone()
     }
 
-    fn hit_test(&self, _point: LogicalPoint) -> Result<HitTargetSnapshot, DriverError> {
+    fn hit_test(&self, point: LogicalPoint) -> Result<HitTargetSnapshot, DriverError> {
         let mut fail = self.fail_next_hit_test.lock().unwrap();
         if *fail {
             *fail = false;
-            return Err(DriverError::TargetUnavailable("simulated AX timeout".into()));
+            return Err(DriverError::TargetUnavailable(
+                "simulated AX timeout".into(),
+            ));
+        }
+        if let Some((_, target)) = self
+            .hit_overrides
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, _)| *p == point)
+        {
+            return Ok(target.clone());
         }
         Ok(HitTargetSnapshot {
+            element_id: 1,
             window_id: *self.active_window_id.lock().unwrap(),
             owner_pid: 999,
             bundle_id: Some("com.google.Chrome".into()),
@@ -119,8 +155,17 @@ impl OsDriver for MockOsDriver {
         }])
     }
 
-    fn frontmost_window_id(&self) -> Result<u64, DriverError> {
-        Ok(*self.active_window_id.lock().unwrap())
+    fn window_scope(&self) -> Result<WindowScope, DriverError> {
+        let root_window_id = *self.active_window_id.lock().unwrap();
+        let mut window_ids = self.attached_windows.lock().unwrap().clone();
+        window_ids.push(root_window_id);
+        Ok(WindowScope {
+            group: WindowGroup {
+                owner_pid: 999,
+                root_window_id,
+            },
+            window_ids,
+        })
     }
 
     fn visible_windows(&self) -> Result<Vec<WindowProcessSnapshot>, DriverError> {

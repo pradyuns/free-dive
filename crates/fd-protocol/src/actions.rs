@@ -6,7 +6,7 @@ pub const MAX_TYPED_TEXT_CHARS: usize = 2_000;
 pub const MAX_WAIT_DURATION_MS: u64 = 5_000;
 pub const MAX_DRAG_WAYPOINTS: u16 = 240;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MouseButton {
     Left,
@@ -14,7 +14,7 @@ pub enum MouseButton {
     Middle,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyModifier {
     Cmd,
@@ -23,7 +23,51 @@ pub enum KeyModifier {
     Shift,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// The host must map exactly these keys, without parsing aliases or chords.
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortcutKey {
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    Enter,
+    KeypadEnter,
+    Tab,
+    Space,
+    Escape,
+    Delete,
+    ForwardDelete,
+    Backspace,
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    G,
+    H,
+    I,
+    J,
+    K,
+    L,
+    M,
+    N,
+    O,
+    P,
+    Q,
+    R,
+    S,
+    T,
+    U,
+    V,
+    W,
+    X,
+    Y,
+    Z,
+}
+
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActionStep {
     Move {
@@ -44,7 +88,7 @@ pub enum ActionStep {
     },
     Shortcut {
         modifiers: Vec<KeyModifier>,
-        key: String,
+        key: ShortcutKey,
     },
     Scroll {
         at: LogicalPoint,
@@ -57,7 +101,7 @@ pub enum ActionStep {
 }
 
 /// A 1-to-8 step action plan evaluated step-by-step against the safety policy and submitted to
-/// the native host's cancellable HID queue (`expected_window_id` is derived by the trusted host).
+/// the native host's cancellable HID queue (the host supplies the authorized window group).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpeculativeActionBurst {
     pub burst_id: String,
@@ -72,7 +116,7 @@ pub enum AbortReason {
     VadBargeIn,
     EscapePressed,
     UnexpectedWindowChange,
-    ConfirmationRequired { approval_token: String },
+    ConfirmationRequired,
     SafetyBlocked { reason: String },
 }
 

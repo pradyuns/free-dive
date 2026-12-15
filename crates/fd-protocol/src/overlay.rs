@@ -12,7 +12,7 @@ pub enum OrbVisualState {
     PrivacyShieldActive,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InkColor {
     White,
@@ -37,12 +37,12 @@ pub struct ScoreEntry {
     pub anchor: Option<LogicalPoint>,
 }
 
-/// Restricted, declarative vector primitive vocabulary.
+/// All points use global logical coordinates, including points inside DrawVector bounds.
 ///
 /// Security invariant: models NEVER supply raw `<svg>` or HTML markup (`innerHTML` is banned).
 /// Every shape is constructed via `createElementNS` + numeric validation + `textContent`
 /// under `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum VectorShape {
     Line {

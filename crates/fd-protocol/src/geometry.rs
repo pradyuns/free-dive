@@ -16,7 +16,7 @@ pub enum GeometryError {
 /// On macOS, `CGEvent` and `AXUIElement` use top-left global logical points,
 /// whereas `AppKit` (`NSScreen` / `NSPanel`) uses bottom-left points anchored at the
 /// **primary display's** height (`H_primary`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LogicalPoint {
     pub x: f64,
     pub y: f64,
@@ -38,7 +38,7 @@ impl LogicalPoint {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LogicalRect {
     pub x: f64,
     pub y: f64,
