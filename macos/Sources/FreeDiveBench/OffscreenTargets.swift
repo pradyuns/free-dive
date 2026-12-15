@@ -104,7 +104,7 @@ private func checkPixels(_ image: CGImage, seen: inout Set<Data>) throws {
 }
 
 @MainActor
-private func measuredRender(_ probe: CaptureProbe, state: Int, command: String) throws
+func measuredRender(_ probe: CaptureProbe, state: Int, command: String) throws
     -> (image: CGImage, start: UInt64, end: UInt64) {
     let window = probe.window
     func matchesRequest() -> Bool {
