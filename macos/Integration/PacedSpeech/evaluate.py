@@ -58,9 +58,9 @@ def score(lines):
     for mode in MODES:
         hits = times[mode]
         wrong = errors[mode]
-        withheld = sum(i not in expected for i, _ in wrong)
+        false_actions = sum(i not in expected for i, _ in wrong)
         print(mode, f"correct={len(hits)}/{len(expected)} wrong={len(wrong)}",
-              f"negatives withheld={len(CASES)-len(expected)-withheld}/{len(CASES)-len(expected)}",
+              f"negatives withheld={len(CASES)-len(expected)-false_actions}/{len(CASES)-len(expected)}",
               f"total post-speech wait={totals[mode]} ms")
         if hits:
             ordered = sorted(hits.values())
@@ -85,7 +85,7 @@ def main():
         return score(args.replay.read_text().splitlines())
     with tempfile.TemporaryDirectory() as scratch:
         work = Path(scratch)
-        subprocess.run(["bash", str(HERE / "build.sh"), str(work)], check=True)
+        subprocess.run(["bash", str(HERE / "build.sh"), "trial", str(work)], check=True)
         synthesize(work)
         run = subprocess.run([str(work / "trial"), "0:cancel",
                               *(f"{i}:{m}" for i, m in sequence())], cwd=work,

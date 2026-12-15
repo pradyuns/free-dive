@@ -16,7 +16,9 @@ package final class SpeechPackets: @unchecked Sendable {
 
     package init() {}
 
-    package var packets: AsyncThrowingStream<[Int16], Error> { channel.stream }
+    #if SPEECH_PACKET_CHECKS
+    package var testPackets: AsyncThrowingStream<[Int16], Error> { channel.stream }
+    #endif
     package var released: Bool { lock.withLock { state == .released } }
 
     fileprivate func claim() throws {
@@ -92,7 +94,7 @@ extension SpeechPackets {
                 }
                 try await analyzer.prepareToAnalyze(in: format)
                 try Task.checkCancellation()
-                let audio = packets.map { samples -> AnalyzerInput in
+                let audio = channel.stream.map { samples -> AnalyzerInput in
                     guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 320)
                     else { throw Failure.unavailable }
                     buffer.frameLength = 320
