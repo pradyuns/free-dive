@@ -64,6 +64,9 @@ pub struct Usage {
     pub cache_write_tokens: u64,
     pub cache_read_tokens: u64,
     pub cost_micro_usd: u64,
+    /// False when the stream ended before the final usage arrived. Output tokens are only
+    /// reported at the end, so the cost is then a lower bound.
+    pub final_usage: bool,
 }
 
 impl Usage {
@@ -220,6 +223,7 @@ impl Stream {
             "message_delta" => {
                 self.stop_reason = e["delta"]["stop_reason"].as_str().map(str::to_owned);
                 self.add_usage(&e["usage"]);
+                self.usage.final_usage = true;
             }
             "message_stop" => self.complete = true,
             "error" => {
@@ -869,8 +873,24 @@ mod tests {
                 cache_write_tokens: 2048,
                 cache_read_tokens: 0,
                 cost_micro_usd: 316,
+                final_usage: true,
             }]
         );
+    }
+
+    #[test]
+    fn a_cut_off_stream_records_its_cost_as_a_lower_bound() {
+        let mut s = session();
+        let (turn, _) = s.begin_turn("Click the first contact.").unwrap();
+        let text = String::from_utf8(BURST.to_vec()).unwrap();
+        let cut = &text[..text.find("event: message_delta").unwrap()];
+        feed(&mut s, turn, cut.as_bytes());
+        s.interrupt();
+        let usage = s.drain_usage();
+        // Output tokens are only reported at the end, so this cost is missing them.
+        assert_eq!(usage.len(), 1);
+        assert!(!usage[0].final_usage, "{usage:?}");
+        assert!(usage[0].output_tokens < 58, "{usage:?}");
     }
 
     #[test]
