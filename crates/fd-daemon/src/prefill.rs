@@ -2,7 +2,7 @@
 //! `fd-daemon prefill ...`; parsing, scoring and reporting are pure and tested offline.
 //! Results: `docs/m0/CHA-7-results.md`.
 
-use crate::bench::{self, BenchEvent, EventKind};
+use crate::bench::{self, BenchEvent, EventKind, FailureCode, UsageCall};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use fd_driver_mock::MockOsDriver;
@@ -289,9 +289,9 @@ pub struct Usage {
 }
 
 impl Usage {
-    fn event(&self, call: &str) -> EventKind {
+    fn event(&self, call: UsageCall) -> EventKind {
         EventKind::Usage {
-            call: call.into(),
+            call,
             input_tokens: self.input,
             output_tokens: self.output,
             cache_write_tokens: self.cache_write,
@@ -517,14 +517,16 @@ pub fn cache_report(events: &[BenchEvent]) -> CacheReport {
         }
     };
     for run in runs.values() {
-        let usage = |call: &str, step: u32| {
+        let usage = |call: UsageCall, step: u32| {
             run.iter().find_map(|e| match &e.event {
                 EventKind::Usage {
                     call: c,
                     cache_write_tokens,
                     cache_read_tokens,
                     ..
-                } if c == call && e.step == step => Some((*cache_write_tokens, *cache_read_tokens)),
+                } if *c == call && e.step == step => {
+                    Some((*cache_write_tokens, *cache_read_tokens))
+                }
                 _ => None,
             })
         };
@@ -546,13 +548,13 @@ pub fn cache_report(events: &[BenchEvent]) -> CacheReport {
             continue;
         }
         let read = |u: Option<(Option<u64>, Option<u64>)>| u.and_then(|u| u.1).map(|t| t > 0);
-        let eligible = match usage("warm", 0) {
+        let eligible = match usage(UsageCall::Warm, 0) {
             Some((w, rd)) if w.unwrap_or(0) + rd.unwrap_or(0) > 0 => Some(true),
             Some((Some(0), Some(0))) => Some(false),
             _ => None,
         };
         bump(&mut r.eligible, eligible);
-        bump(&mut r.confirmed, read(usage("complete", 0)));
+        bump(&mut r.confirmed, read(usage(UsageCall::Complete, 0)));
     }
     r
 }
@@ -837,7 +839,7 @@ async fn complete_step(
     if let Some(t) = out.first_token_ns {
         trace.at(t, step, Some(frame_id), EventKind::FirstToken {});
     }
-    trace.emit(step, Some(frame_id), out.usage.event("complete"));
+    trace.emit(step, Some(frame_id), out.usage.event(UsageCall::Complete));
     let mille = matches!(live.provider, Provider::OpenRouter { mille: true, .. });
     let (burst, at) = match validate_click(out.tool_name.as_deref(), &out.tool_args, mille) {
         Ok(ok) => ok,
@@ -850,11 +852,13 @@ async fn complete_step(
         step,
         Some(frame_id),
         EventKind::ToolValidated {
-            action: bench::action_name(&burst.steps[0]),
+            action: bench::action_kind(&burst.steps[0]),
         },
     );
     if !on_target(targets, label, at) {
         eprintln!("{} step {step}: missed {label} at {at:?}", trace.run_id);
+        let reason = FailureCode::TargetMiss;
+        trace.emit(step, Some(frame_id), EventKind::StepFailed { reason });
         return Ok(false);
     }
     let driver = MockOsDriver::default();
@@ -864,6 +868,7 @@ async fn complete_step(
         .execute_burst(&burst, "benchmark click")
         .aborted
     {
+        let reason = FailureCode::from(&reason);
         trace.emit(step, Some(frame_id), EventKind::StepFailed { reason });
         return Ok(false);
     }
@@ -957,7 +962,7 @@ async fn vision_trial(
     let step0 = complete_step(live, &mut trace, 0, frame_id, &body, targets, label).await;
     if let Some((_, handle)) = warm {
         let usage = handle.await.map_err(|e| e.to_string())?;
-        trace.emit(0, Some(1), usage.event("warm"));
+        trace.emit(0, Some(1), usage.event(UsageCall::Warm));
     }
     step0?;
 
@@ -1197,7 +1202,7 @@ async fn run_stt(trials: u32, specs: &[String]) -> Result<Vec<BenchEvent>, Strin
                         .as_number()
                         .and_then(|c| usd_to_micros(&c.to_string())),
                 };
-                trace.emit(0, None, usage.event("stt"));
+                trace.emit(0, None, usage.event(UsageCall::Stt));
             }
         }
         if spent(&events) > SPEND_CAP_MICRO_USD {
@@ -1220,13 +1225,18 @@ pub async fn cli(args: &[String]) -> Result<(), String> {
     };
     let (kind, events) = match args.first().map(String::as_str) {
         Some("vision") => {
-            let providers = args[2..]
+            let providers = args
+                .get(2..)
+                .unwrap_or_default()
                 .iter()
                 .map(|s| Provider::parse(s))
                 .collect::<Result<Vec<_>, _>>()?;
             ("vision", run_vision(trials()?, &providers).await?)
         }
-        Some("stt") => ("stt", run_stt(trials()?, &args[2..]).await?),
+        Some("stt") => (
+            "stt",
+            run_stt(trials()?, args.get(2..).unwrap_or_default()).await?,
+        ),
         Some("report") => {
             let mut events = Vec::new();
             for path in &args[1..] {
@@ -1480,9 +1490,14 @@ data: [DONE]
         }
     }
 
-    fn usage(call: &str, write: Option<u64>, read: Option<u64>, cost: Option<u64>) -> EventKind {
+    fn usage(
+        call: UsageCall,
+        write: Option<u64>,
+        read: Option<u64>,
+        cost: Option<u64>,
+    ) -> EventKind {
         EventKind::Usage {
-            call: call.into(),
+            call,
             input_tokens: Some(10),
             output_tokens: Some(1),
             cache_write_tokens: write,
@@ -1496,20 +1511,48 @@ data: [DONE]
         let events = vec![
             // Hit: warm wrote, completion read.
             ev("a", 0, EventKind::PrefillSent {}),
-            ev("a", 0, usage("warm", Some(3900), Some(0), Some(500))),
-            ev("a", 0, usage("complete", Some(0), Some(3900), Some(60))),
-            ev("a", 1, usage("complete", Some(0), Some(0), Some(400))),
+            ev(
+                "a",
+                0,
+                usage(UsageCall::Warm, Some(3900), Some(0), Some(500)),
+            ),
+            ev(
+                "a",
+                0,
+                usage(UsageCall::Complete, Some(0), Some(3900), Some(60)),
+            ),
+            ev(
+                "a",
+                1,
+                usage(UsageCall::Complete, Some(0), Some(0), Some(400)),
+            ),
             // Stale: frame changed, warm wasted.
             ev("b", 0, EventKind::PrefillSent {}),
             ev("b", 0, EventKind::PrefixStale {}),
-            ev("b", 0, usage("warm", Some(3900), Some(0), Some(500))),
-            ev("b", 0, usage("complete", Some(0), Some(0), None)),
+            ev(
+                "b",
+                0,
+                usage(UsageCall::Warm, Some(3900), Some(0), Some(500)),
+            ),
+            ev("b", 0, usage(UsageCall::Complete, Some(0), Some(0), None)),
             // Eligible but the read did not land.
             ev("c", 0, EventKind::PrefillSent {}),
-            ev("c", 0, usage("warm", Some(3900), Some(0), Some(500))),
-            ev("c", 0, usage("complete", Some(0), Some(0), Some(400))),
+            ev(
+                "c",
+                0,
+                usage(UsageCall::Warm, Some(3900), Some(0), Some(500)),
+            ),
+            ev(
+                "c",
+                0,
+                usage(UsageCall::Complete, Some(0), Some(0), Some(400)),
+            ),
             // No prefill: cold baseline.
-            ev("d", 0, usage("complete", Some(0), Some(0), Some(400))),
+            ev(
+                "d",
+                0,
+                usage(UsageCall::Complete, Some(0), Some(0), Some(400)),
+            ),
         ];
         let r = cache_report(&events);
         assert_eq!(
@@ -1532,8 +1575,8 @@ data: [DONE]
     fn missing_cache_fields_make_hits_unknown_not_zero() {
         let events = vec![
             ev("a", 0, EventKind::PrefillSent {}),
-            ev("a", 0, usage("warm", None, Some(0), Some(5))),
-            ev("a", 0, usage("complete", None, None, Some(5))),
+            ev("a", 0, usage(UsageCall::Warm, None, Some(0), Some(5))),
+            ev("a", 0, usage(UsageCall::Complete, None, None, Some(5))),
         ];
         let r = cache_report(&events);
         assert_eq!((r.eligible, r.confirmed, r.wasted()), (None, None, None));
@@ -1541,11 +1584,21 @@ data: [DONE]
 
     #[test]
     fn usage_events_round_trip_and_reject_text_fields() {
-        let e = ev("a", 0, usage("warm", None, Some(1), None));
+        let e = ev("a", 0, usage(UsageCall::Warm, None, Some(1), None));
         let line = serde_json::to_string(&e).unwrap();
         assert_eq!(bench::parse_jsonl(&line).unwrap(), vec![e]);
         let bad = line.replace(r#""call":"warm""#, r#""call":"warm","text":"click save""#);
         assert!(bench::parse_jsonl(&bad).is_err());
+        let free_text = line.replace(r#""call":"warm""#, r#""call":"warm click save""#);
+        assert!(bench::parse_jsonl(&free_text).is_err());
+    }
+
+    #[tokio::test]
+    async fn cli_with_missing_arguments_returns_usage_instead_of_panicking() {
+        for args in [&[][..], &["vision"], &["stt"], &["vision", "x"]] {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            assert!(cli(&args).await.unwrap_err().starts_with("usage:"));
+        }
     }
 
     #[test]

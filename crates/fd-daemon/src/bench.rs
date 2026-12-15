@@ -57,7 +57,7 @@ pub enum EventKind {
     PrefixStale {},
     /// One provider call. `call` is `warm`, `complete` or `stt`. Null means not reported.
     Usage {
-        call: String,
+        call: UsageCall,
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,
         cache_write_tokens: Option<u64>,
@@ -104,6 +104,15 @@ impl From<&AbortReason> for FailureCode {
             AbortReason::SafetyBlocked { .. } => Self::SafetyBlocked,
         }
     }
+}
+
+/// Which provider call a `usage` event describes. Closed, like every other event field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageCall {
+    Warm,
+    Complete,
+    Stt,
 }
 
 /// `ActionStep` kinds only. A closed set, so arguments such as typed text cannot ride along.
