@@ -683,6 +683,8 @@ extension BenchmarkWindow {
         render()
     }
 
+    var targetHits: Int { trial.hits }
+
     var sessionState: Int {
         switch page {
         case .targets: trial.round

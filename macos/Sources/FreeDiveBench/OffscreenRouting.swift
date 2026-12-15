@@ -66,7 +66,7 @@ private func readGlyphs(_ probe: CaptureProbe, round: Int, command: String,
     }
 }
 
-private enum Arm: String { case hybrid, visual, parity }
+private enum Arm: String { case hybrid, veto, visual, parity }
 private enum Route: String { case ax, fallback, visual }
 private enum Outcome: String { case verified, wrong, abstained }
 
@@ -91,6 +91,13 @@ private func controls(_ window: BenchmarkWindow, beforeLayout: () -> Void = {}) 
     }
 }
 
+// Only inspect the selected control. Image-only buttons have a hidden backing title.
+@MainActor
+private func secondaryEvidence(_ button: NSButton) -> [String] {
+    let title = button.imagePosition == .imageOnly ? nil : button.accessibilityTitle()
+    return [title, button.accessibilityHelp(), button.toolTip].compactMap { $0 }.filter { !$0.isEmpty }
+}
+
 @MainActor
 private func attempt(_ probe: CaptureProbe, round: Int, command: String, arm: Arm,
                      templates: Templates, trace: SessionTrace, options: SessionOptions,
@@ -111,7 +118,7 @@ private func attempt(_ probe: CaptureProbe, round: Int, command: String, arm: Ar
 
     let route: Route
     let point: CGPoint
-    let axFirst = arm == .hybrid
+    let axFirst = arm == .hybrid || arm == .veto
     if axFirst, let match = snapshot.first(where: { $0.label == name }) {
         route = .ax
         point = CGPoint(x: match.axFrame.midX, y: match.axFrame.midY)
@@ -139,6 +146,9 @@ private func attempt(_ probe: CaptureProbe, round: Int, command: String, arm: Ar
           target.axFrame.contains(point), TargetTrial.playArea.contains(target.frame),
           target.label == name || (target.label.isEmpty && !labels.contains(name))
     else { return (route, .abstained) }
+    if arm == .veto, secondaryEvidence(target.button).contains(where: { $0 != name }) {
+        return (route, .abstained)
+    }
     let error = await window.apply(.click(point), trace: trace, options: options)
     return (route, error == nil && window.sessionState == round + 1 ? .verified : .wrong)
 }
@@ -253,17 +263,7 @@ private func checkRejections(_ templates: Templates, options: SessionOptions, tr
     }
     // Exercise known failure modes separately from the no-dispatch controls.
     if route != .visual {
-        if route == .ax {
-            target.setAccessibilityLabel(original)
-            other.setAccessibilityLabel(name)
-        } else {
-            for control in buttons { control.button.setAccessibilityLabel("") }
-            if icon {
-                (target.image, other.image) = (other.image, target.image)
-            } else {
-                (target.title, other.title) = (other.title, target.title)
-            }
-        }
+        swapEvidence(route, icon: icon, target: target, other: other, buttons: buttons)
         let kind = icon ? "icon" : "button"
         let failure = SessionTrace(seed: 42, task: "swapped_\(route.rawValue)_\(kind)")
         let (path, result) = try await attempt(probe, round: state, command: command, arm: .hybrid,
@@ -273,6 +273,71 @@ private func checkRejections(_ templates: Templates, options: SessionOptions, tr
         failure.emit("wrong")
     }
     return count
+}
+
+@MainActor
+private func swapEvidence(_ route: Route, icon: Bool, target: NSButton, other: NSButton, buttons: [Control]) {
+    if route == .ax {
+        let name = target.accessibilityLabel()
+        target.setAccessibilityLabel(other.accessibilityLabel())
+        other.setAccessibilityLabel(name)
+    } else {
+        for control in buttons { control.button.setAccessibilityLabel("") }
+        if icon {
+            (target.image, other.image) = (other.image, target.image)
+        } else {
+            (target.title, other.title) = (other.title, target.title)
+        }
+    }
+}
+
+// Match the four baseline swaps, then remove or corrupt the independent icon evidence.
+@MainActor
+private func checkVeto(_ templates: Templates, options: SessionOptions) async throws {
+    for (route, icon, variant, expected) in [
+        (Route.ax, false, "swap", Outcome.abstained), (.fallback, false, "swap", .wrong),
+        (.ax, true, "swap", .abstained), (.fallback, true, "swap", .abstained),
+        (.fallback, true, "missing", .verified), (.fallback, true, "correlated", .wrong)
+    ] {
+        let probe = CaptureProbe(seed: 42, live: false)
+        let window = probe.window
+        window.prepareSession(nil, boardTask: false)
+        let state = icon ? 1 : (route == .ax ? 0 : 2)
+        for _ in 0..<state {
+            let request = String(window.instruction.dropFirst("Click ".count))
+            guard let button = controls(window).first(where: { $0.label == request })?.button
+            else { throw ProbeFailure.accessibility }
+            button.performClick(nil)
+        }
+        let command = window.instruction
+        let name = String(command.dropFirst("Click ".count))
+        let buttons = controls(window)
+        guard let target = buttons.first(where: { $0.label == name })?.button,
+              let other = buttons.first(where: { $0.label != name && ($0.button.image != nil) == icon })?.button,
+              window.targetHits == state else { throw ProbeFailure.accessibility }
+        if variant == "missing" {
+            for control in buttons { control.button.setAccessibilityLabel("") }
+            target.toolTip = nil
+            target.setAccessibilityHelp("")
+            guard secondaryEvidence(target).isEmpty else { throw ProbeFailure.accessibility }
+        } else {
+            swapEvidence(route, icon: icon, target: target, other: other, buttons: buttons)
+            if variant == "correlated" {
+                other.toolTip = name
+                other.setAccessibilityHelp(name)
+                guard secondaryEvidence(other).contains(name) else { throw ProbeFailure.accessibility }
+            }
+        }
+        let kind = icon ? "icon" : "button"
+        let trace = SessionTrace(seed: 42, task: "veto_\(variant)_\(route.rawValue)_\(kind)")
+        let (path, result) = try await attempt(probe, round: state, command: command, arm: .veto,
+            templates: templates, trace: trace, options: options)
+        let hits = window.targetHits - state
+        guard path == route, result == expected, hits == (expected == .verified ? 1 : 0),
+              window.sessionState == state + (expected == .abstained ? 0 : 1)
+        else { throw ProbeFailure.accessibility }
+        trace.emit(result.rawValue, ["hits": hits])
+    }
 }
 
 // Pair observations outside the locator. Never pass replay data to attempt().
@@ -315,7 +380,7 @@ private func batch(seed: UInt64, missing: Int, arm: Arm, templates: Templates,
         let end = DispatchTime.now().uptimeNanoseconds
         fields["route"] = route?.rawValue ?? "none"
         trace.emit(outcome.rawValue, fields, at: end)
-        guard outcome == .verified else { throw ProbeFailure.accessibility }
+        guard outcome == .verified, window.targetHits == step + 1 else { throw ProbeFailure.accessibility }
     }
     for i in layouts.indices where layouts[..<i].contains(where: { $0.frames == layouts[i].frames }) {
         throw ProbeFailure.staleFrame
@@ -325,7 +390,7 @@ private func batch(seed: UInt64, missing: Int, arm: Arm, templates: Templates,
 }
 
 @MainActor
-func runOffscreenRouting(parityOnly: Bool = false) -> Never {
+func runOffscreenRouting(parityOnly: Bool = false, vetoPair: Bool = false) -> Never {
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     Task { @MainActor in
@@ -342,12 +407,14 @@ func runOffscreenRouting(parityOnly: Bool = false) -> Never {
                 }
                 exit(0)
             }
-            try await checkRouting(templates, options: options)
+            if vetoPair { try await checkVeto(templates, options: options) }
+            else { try await checkRouting(templates, options: options) }
+            let comparison: Arm = vetoPair ? .veto : .visual
             for seed in UInt64(42)...71 {
                 var reference: [Layout]?
-                for missing in [0, 50, 100] {
+                for missing in vetoPair ? [50] : [0, 50, 100] {
                     for hybrid in [seed.isMultiple(of: 2), !seed.isMultiple(of: 2)] {
-                        let layouts = try await batch(seed: seed, missing: missing, arm: hybrid ? .hybrid : .visual,
+                        let layouts = try await batch(seed: seed, missing: missing, arm: hybrid ? .hybrid : comparison,
                                                        templates: templates, options: options)
                         if let reference, reference != layouts { throw ProbeFailure.staleFrame }
                         reference = layouts
