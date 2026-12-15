@@ -1,7 +1,8 @@
+import CoreAudio
 import Foundation
 import FreeDiveMacCore
 
-private final class Box<Value>: @unchecked Sendable {
+final class Box<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Value
     init(_ value: Value) { self.value = value }
@@ -105,6 +106,35 @@ func checkListeningSession() {
                          })
     }
     func ticks(_ ns: UInt64) -> UInt64 { ns * 3 / 125 }
+    try! checkListeningPCM()
+    for rate in [44_100, 48_000] {
+        let source = Inputs(), record = Recorder()
+        let session = make(source, record, identity: true)
+        precondition(session.start())
+        let audio = source.state.current.audio!
+        let converter = try! ListeningPCMConverter(rate: rate, channels: 1) { ticks, pcm in
+            audio(AudioConvertHostTimeToNanos(ticks), pcm)
+        }
+        // 100 ppm over ten seconds exceeds the stamp noise budget. Delivery
+        // must see and follow that drift without dropping a frame.
+        let silence = [Float](repeating: 0, count: rate / 50)
+        for i in 0...500 {
+            let ns = UInt64(i) * 20_002_000
+            source.state.update { $0.time = ns + 20_002_000 }
+            try! converter.append(ListeningPCM(rate: rate, channels: 1, position: Int64(i * silence.count),
+                                               ticks: AudioConvertNanosToHostTime(ns), samples: silence))
+            worker.sync {}
+        }
+        let frames = record.state.current.samples
+        precondition(session.running && frames.count == 500)
+        for (i, frame) in frames.enumerated() {
+            guard case .pcm(let time, let pcm) = frame else { fatalError() }
+            precondition(pcm.count == 320 && pcm.allSatisfy { $0 == 0 })
+            precondition(abs(Int64(time) - Int64(i) * 20_002_000) < 610_000)
+        }
+        session.stop()
+        converter.stop()
+    }
     let frame = Array(repeating: Int16(1), count: 320)
     for voice in [false, true] {
         let input = Inputs(), sink = Recorder()
