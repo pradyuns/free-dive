@@ -1,3 +1,6 @@
+//! Headless mock test harness exercising the portable Rust safety, memory, and tool contracts.
+//! (Production macOS runtime links the Rust core into the signed `FreeDive.app` Swift host via C-ABI.)
+
 use fd_driver_mock::MockOsDriver;
 use fd_executor::BurstExecutor;
 use fd_memory::FourTierMemory;
@@ -5,8 +8,8 @@ use fd_models::desktop_tool_declarations;
 use fd_protocol::actions::{AbortReason, ActionStep, MouseButton, SpeculativeActionBurst};
 use fd_protocol::driver::OsDriver;
 use fd_protocol::geometry::LogicalPoint;
-use fd_protocol::overlay::{OrbVisualState, OverlayCommand};
-use fd_safety::compute_pre_capture_masks;
+use fd_protocol::overlay::{HostUiCommand, OrbVisualState};
+use fd_safety::compute_opaque_redaction_masks;
 use std::sync::atomic::AtomicBool;
 use tracing::info;
 
@@ -21,25 +24,23 @@ async fn main() {
     let vad_barge_in = AtomicBool::new(false);
 
     driver
-        .send_overlay(OverlayCommand::SetOrbState {
+        .send_host_ui(HostUiCommand::SetOrbState {
             state: OrbVisualState::Listening,
             caption: None,
         })
-        .expect("overlay init");
+        .expect("host orb init");
 
     let windows = driver.visible_windows().expect("list windows");
-    let masks = compute_pre_capture_masks(&windows);
+    let masks = compute_opaque_redaction_masks(&windows);
     let frame = driver
         .capture_frame(Some(LogicalPoint::new(420.0, 300.0)), &masks)
         .expect("capture frame");
     memory.push_hot_frame(frame, true);
 
-    // Simulate Gmail Send hover-confirm interception on a speculative burst.
+    // Simulate Gmail Send confirmation gate halting injection before any HID click fires.
     *driver.next_hit_label.lock().unwrap() = Some("Send".into());
     let burst = SpeculativeActionBurst {
         burst_id: "smoke-gmail-send".into(),
-        expected_window_id: None,
-        inter_step_delay_ms: 0,
         steps: vec![ActionStep::Click {
             at: LogicalPoint::new(420.0, 300.0),
             button: MouseButton::Left,
@@ -49,6 +50,8 @@ async fn main() {
 
     let executor = BurstExecutor::new(&driver, &vad_barge_in);
     let report = executor.execute_burst(&burst, "send email");
+    assert_eq!(report.completed_steps, 0);
+    assert!(driver.injected_steps.lock().unwrap().is_empty());
     assert!(matches!(
         report.aborted,
         Some(AbortReason::ConfirmationRequired { .. })
@@ -58,6 +61,6 @@ async fn main() {
     info!(
         hot_frames = memory.hot_frames().len(),
         registered_tools = tools.as_array().map(Vec::len).unwrap_or(0),
-        "free-dive portable Rust daemon smoke check passed"
+        "free-dive headless mock harness smoke check passed"
     );
 }

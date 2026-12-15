@@ -3,25 +3,26 @@ import Foundation
 import FreeDiveMacCore
 import WebKit
 
-/// 3-Panel Capture-Invisible Overlay Controller (`sharingType = .none`).
+/// Multi-Display 3-Role Native Overlay Factory.
 ///
-/// Why 3 panels instead of 1 toggled fullscreen WebView:
-/// 1. `canvasPanel` is permanently `ignoresMouseEvents = true` across the whole screen —
-///    so live SVG ink, checklists, and scoreboards NEVER steal a click or focus from
-///    Chrome 2048, Excalidraw, Illustrator, or Premiere Pro.
-/// 2. `orbPanel` is a tiny `.nonactivatingPanel` below the menu bar for status/mute/pause.
-/// 3. `confirmPillPanel` is a tiny `.nonactivatingPanel` anchored over `(x, y)` (e.g. Gmail `Send`)
-///    only while a Layer 1 Yellow action awaits confirmation.
+/// Architectural notes:
+/// 1. One permanent `ignoresMouseEvents = true` ink `NSPanel` per active `CGDirectDisplayID`
+///    (translating global top-left coordinates to display-local CSS offsets so negative-origin
+///    external monitors render annotations cleanly).
+/// 2. `orbPanel` and `confirmPillPanel` are native `.nonactivatingPanel` windows owned
+///    exclusively by the trusted Swift host (outside the model ink WebView). While confirmation
+///    is pending, host HID injection pauses and the confirmation panel rejects events carrying
+///    our synthetic `CGEventField.eventSourceUserData` tag.
+/// 3. Self-capture exclusion is enforced via `ScreenCaptureKit`'s `SCContentFilter`
+///    (excluding our host application and vault applications with `exceptingWindows: []`).
 @MainActor
 public final class OverlayPanelManager {
     public private(set) var ownWindowNumbers: Set<Int> = []
-    private var canvasPanel: NSPanel?
-    private var orbPanel: NSPanel?
-    private var confirmPillPanel: NSPanel?
+    public private(set) var inkPanelsByDisplay: [CGDirectDisplayID: NSPanel] = [:]
 
     public init() {}
 
-    public func makeCaptureExcludedPanel(
+    public func makeOverlayPanel(
         frame: NSRect,
         clickThrough: Bool
     ) -> NSPanel {
@@ -34,7 +35,6 @@ public final class OverlayPanelManager {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
-        panel.sharingType = .none // Excluded from ScreenCaptureKit frames
         panel.ignoresMouseEvents = clickThrough
         panel.level = .statusBar
         panel.hidesOnDeactivate = false

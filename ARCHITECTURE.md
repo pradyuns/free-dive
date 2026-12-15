@@ -1,117 +1,110 @@
-# free-dive Architecture: Zero-Rewrite Foundation to Replicate & Beat Skydive
+# free-dive Architecture
 
-## 1. The Foundational Language Decision (Why We Never Rewrite Later)
+`free-dive` is an open-source, model-agnostic voice and live-vision desktop assistant targeting **macOS first**, structured around a portable Rust core so future Windows support does not require rewriting protocol, safety, memory, or provider logic.
 
-A critical risk when starting **macOS-first** with **Windows next** is picking one of two broken foundations:
+Its core differentiators are:
+1. **Model & serving choice** — switch freely between hosted realtime APIs and high-throughput vision endpoints (including self-hosted `vLLM` / `SGLang`), with zero heavy local VLM weights on the laptop.
+2. **On-device pre-upload redaction** — redact password vaults, banking windows, notification banners, and secure fields locally in capture-buffer pixels before encoding or network transmission.
+3. **Auditable, fail-closed execution** — classify every input step (clicks, shortcuts, typed control characters, drags, and AX actions) synchronously and require physical native approval for external or destructive sinks.
+4. **Task-level throughput** — while raw token inference speed is a property of the remote model and serving stack, client architecture directly controls *how many model round-trips a desktop task requires* (via direct `AXMenuBar` invocation, semantic target snapping, and high-cadence Adapter B endpoints).
 
-1. **Trap A — Pure Swift Monolith:** Fast on macOS Day 1, **fatal for Windows**. When Windows support begins, 100% of the WebSocket Omni-Stream multiplexers, 4-tier memory engine, safety classifiers, VAD/deictic timeline, and speculative burst state machine have to be rewritten in another language.
-2. **Trap B — Pure Rust (`objc2`) / Single-Window Tauri Monolith:** Avoids Swift, **fragile on macOS**.
-   - Apple's lowest-latency capture and accessibility APIs (`ScreenCaptureKit` `SCStream` + Metal `IOSurface`, `NSPanel`, `AXUIElement`, CoreAudio voice processing) are Swift/ObjC-first; fighting raw `objc2` bindings introduces subtle thread/block crashes.
-   - Worse, **a single fullscreen transparent WebView window cannot do race-free selective click-through**: toggling `ignoresMouseEvents` over IPC whenever the cursor nears the top-center orb or Gmail `Send` hover-confirm pill causes dropped clicks and focus theft.
-   - Finally, **macOS TCC invalidates Screen Recording and Accessibility permissions whenever a monolithic binary's signature changes on recompile**, crippling developer iteration speed.
+---
 
-### Our Foundation: 85% Portable Rust Brain + 15% Thin Native OS Host + Shared Web Ink HUD
+## 1. Unified Single-Process Runtime Architecture (Dev == Release)
+
+Rather than maintaining two divergent transports (Unix domain sockets in development vs. static FFI in release), `free-dive` uses **one runtime boundary in both development and shipping builds**: a signed native macOS Swift `.app` linking the portable Rust core (`libfd_core.a`) over a versioned C-ABI, signed with a stable local Apple Development certificate so macOS TCC permissions (Screen Recording, Accessibility, Microphone) persist across incremental rebuilds.
+
+*(In the repository today, `crates/fd-daemon` serves solely as a headless mock test runner against `fd-driver-mock` so CI and Rust crates run without macOS TCC grants.)*
 
 ```mermaid
 flowchart LR
-    subgraph OS["15% Thin Native OS Host (macOS SwiftPM today | windows-rs later)"]
-        SCK["ScreenCaptureKit + GPU Pre-Mask"]
-        AX["SafeAXHitTest + Chromium Wake + Menu Crawler"]
-        HID["CGEvent Injector + 60ms/4pt Synthetic Ledger + <2ms Kill Switch"]
-        P1["Panel 1: Permanent Click-Through Fullscreen WKWebView Ink Canvas"]
-        P2["Panel 2: Non-Activating Top-Center Orb NSPanel"]
-        P3["Panel 3: Non-Activating Anchored Hover-Confirm Pill NSPanel"]
+    subgraph APP["FreeDive.app — Signed Native macOS Host (Swift)"]
+        SCK["ScreenCaptureKit + Opaque Pixel Redactor"]
+        MIC["CoreAudio Mic Capture + Spectral Feature Extractor"]
+        AX["AXUIElement Hit-Test, Focus Lookup & Menu Crawler"]
+        HID["Serial Cancellable HID Queue + Tagged CGEventTap Monitor"]
+        P1["Panel 1: Permanent Click-Through WKWebView (Strict CSP Ink Only)"]
+        P2["Panel 2: Native AppKit Top-Center Status Orb"]
+        P3["Panel 3: Native AppKit Physical Confirmation Panel"]
     end
 
-    subgraph CORE["85% Portable Rust Engine (Never Rewritten for Windows/Linux)"]
-        PROTO["fd-protocol (Canonical Top-Left + [0,1000] Contracts)"]
-        SAFE["fd-safety (Layer 0 Shield + Layer 1 Hit Gate + Layer 2 Watchdog)"]
-        EXEC["fd-executor (3-8 Step Speculative Bursts + <2ms Tripwires)"]
-        MEM["fd-memory (4-Tier Hot / Warm Ledger / Keyframe Vault / Cold Compactor)"]
-        AUD["fd-audio (512-pt FFT VAD 60ms Gate + Deictic Dwell Binder)"]
-        MOD["fd-models (Adapter A: Omni-WS | Adapter B: Universal Vision + <150ms STT)"]
-        ATL["fd-atlas (3-Stage App Preloader + Background Docs Sidecar + Skill Cache)"]
+    subgraph RUST["libfd_core.a — Portable Rust Core"]
+        PROTO["fd-protocol (Geometry, InkCommand vs. HostUiCommand, OsDriver)"]
+        SAFE["fd-safety (Fail-Closed Step Classifier, Domain/Bundle Rules, Input Ledger)"]
+        EXEC["fd-executor (Step-by-Step Authorizer)"]
+        MEM["fd-memory (Bounded Hot Ring, Warm Ledger, Redacted Keyframe Vault)"]
+        AUD["fd-audio (VAD Persistence Gate & Contiguous Deictic Dwell Resolver)"]
+        MOD["fd-models (Adapter A: Omni-WS | Adapter B: Vision + Streaming STT)"]
     end
 
-    OS <-->|"Local UDS Control + Shared-Memory Frame Ring (or Static FFI in Release .app)"| CORE
+    APP <-->|"In-Process Versioned C-ABI (Dev & Release)"| RUST
 ```
 
-**Why this beats both traps and beats OpenAI Skydive:**
-- **Zero language switch when adding Windows:** `crates/fd-*` (85% of the codebase) and `ui/overlay/*` stay **100% untouched**. Windows simply plugs in `crates/fd-driver-windows` (`windows-rs`: `Windows.Graphics.Capture` DXGI, `WDA_EXCLUDEFROMCAPTURE`, `SendInput` + `WH_MOUSE_LL` `LLMHF_INJECTED`, `IUIAutomation`, `WebView2`).
-- **Zero TCC permission resets during daily development:** `FreeDiveMacHost` stays stably signed with Screen Recording + Accessibility + Microphone permissions while `fd-daemon` (Rust) can recompile 200x/day without re-prompting macOS TCC. For end-user distribution, `fd-daemon` bundles directly inside `FreeDive.app/Contents/MacOS/`.
-- **Zero click-steal race conditions (3-Panel `NSPanel` Overlay):**
-  1. **Canvas `NSPanel`** (`sharingType = .none`, `ignoresMouseEvents = true` **permanently**): Renders arbitrary model-authored `<svg>`, text callouts, checklists, and scoreboards at 120Hz ProMotion while **never** intercepting clicks or deactivating Chrome, Illustrator, or Premiere Pro.
-  2. **Orb `NSPanel`** (`sharingType = .none`, `.nonactivatingPanel`): Interactive top-center pill below the menu bar.
-  3. **Hover-Confirm `NSPanel`** (`sharingType = .none`, `.nonactivatingPanel`): Materializes directly over `(x, y)` (e.g., Gmail `Send`) on Layer 1 `Yellow` actions without stealing keyboard focus from the target app.
+### Current Scaffold vs. Planned Implementation
+
+| Implemented & unit-tested in repo today | Planned for Milestones 0–3 |
+|---|---|
+| Top-left <-> `AppKit` primary-display coordinate flip (Rust & Swift) and half-open `[0, 1000]` display bounds validation | Live `ScreenCaptureKit` stream, Retina downscale/foveal crop, and capture-buffer pixel painting |
+| Exhaustive fail-closed `classify_step` across `Click`, `Shortcut` (`Cmd+Enter`), `TypeText` (`\n`, secure fields), `Drag`, `Scroll`, `Move`, `Wait` | Live `AXUIElement` traversal with independent walk deadlines and `libproc` child-TTY inspection in `macos/` |
+| Separation of untrusted `InkCommand` (`DrawVector` primitives, zero `innerHTML`, strict CSP) from trusted `HostUiCommand` | Live `WKWebView` bundle scheme hosting and native AppKit confirmation button/hotkey wiring |
+| `SyntheticInputLedger` with `eventSourceUserData` tag fast-path and `250 ms` inactivity distance reset | Empirical macOS tap verification (`.cghidEventTap` post -> `.cgSessionEventTap` listen-only callback) |
+| Validated tool schemas & decoders (`fd-models`), byte-bounded session memory (`fd-memory`), contiguous deictic dwell check (`fd-audio`) | Live WebSocket adapters (OpenAI Realtime, Gemini Live, Vision+STT) and CoreAudio 512-pt FFT feature extraction |
 
 ---
 
-## 2. Five Hard Battle-Tested macOS Invariants Baked Into Commit #1
+## 2. Atomic `SCContentFilter` Exclusion + Opaque Occlusion Masks (Zero-Frame-Leak Defense)
 
-1. **Multi-Monitor & Retina Coordinate Law (`fd-protocol::geometry`, `MacCoordinateTransform`):**
-   - Canonical wire coordinates are **Top-Left logical points** (`CGEvent` / `AXUIElement` native) plus `[0, 1000]` normalized coordinates for model prompts.
-   - Flipping into `AppKit` (`NSPanel` / `NSScreen`) uses **ONLY the primary display's logical height (`H_primary = CGDisplayBounds(CGMainDisplayID()).height`)** — `appkit_y = H_primary - ax_y` for points and `H_primary - rect.y - rect.height` for rects. Using a secondary monitor's height breaks negative-origin external displays.
-2. **Physical vs. Synthetic Mouse Echo Ledger (`fd-safety::SyntheticInputLedger`):**
-   - `CGEvent.post(tap: .cghidEventTap)` echoes back into global `CGEventTap` monitors on macOS. Every synthetic post is recorded in a `1.0s` ring buffer; monitor events within **`<= 60 ms`** and **`<= 4.0 pt`** are suppressed as echoes, while non-synthetic human movement `> 18.0 pt` trips the `<2 ms` physical kill switch.
-3. **Self-PID AX Deadlock Guard & Selective Chromium Wake (`SafeAXPolicy`):**
-   - System-wide `AXUIElementCopyElementAtPosition` deadlocks if called off-main-thread over our own process's non-click-through panel. Always resolve `ownerPID` via `CGWindowListCopyWindowInfo` (excluding `ownWindowNumbers`), refuse `ownerPID == ownPID`, and query `AXUIElementCreateApplication(ownerPID)` with `40 ms` `AXUIElementSetMessagingTimeout` (`120 ms` total walk budget).
-   - Wake Electron/Chromium apps once per `(pid, launchDate)` via `AXManualAccessibility = true`, **strictly excluding** `com.microsoft.vscode`, `com.microsoft.vscodeinsiders`, and `com.tinyspeck.slackmacgap`.
-4. **Dynamic TTY Terminal & Risk Classification (`fd-safety`):**
-   - Walk child PIDs up to depth 3 (`proc_listchildpids` + `proc_pidinfo(PROC_PIDTBSDINFO)`) rather than relying on hardcoded terminal app lists; any descendant with a controlling TTY (`e_tdev`) or shell binary marks the window as a live terminal host (`Yellow` confirm gate on execution).
-5. **Zero-Weight VAD Persistence & Deictic Cursor Binding (`fd-audio`):**
-   - `-65 dBFS` floor + 512-pt Hann FFT formant/rumble ratio + **3-frame (`60 ms`) persistence** prevents 20–40 ms mechanical keyboard/mouse clicks from false-aborting action bursts.
-   - Deictic speech (`"click right here"`) binds to intentional cursor dwell clusters (`[-250 ms, +50 ms]`, `<= 12 pt` span, `>= 60 ms` dwell) on a shared monotonic clock — never inventing mid-motion interpolated coordinates.
+Apple now documents `NSWindow.SharingType.none` as an unused legacy constant, and forum reports confirm it does not reliably hide windows from `ScreenCaptureKit` on macOS 15.4+. Neither `SCContentFilter` alone nor bounding-rect masks alone are sufficient by themselves:
+- **Bounding-rect masks alone have a 1-frame TOCTOU race:** if `1Password` opens or moves between `CGWindowListCopyWindowInfo` and the next captured frame, it could appear unmasked for one frame.
+- **`SCContentFilter` exclusion alone creates a see-through hazard on vaults:** omitting a frontmost `1Password` window causes `ScreenCaptureKit` to composite and expose whatever background window sits *behind* `1Password`, and tempts the model to click coordinates physically covered by the vault.
+
+`free-dive` combines **both** in defense-in-depth:
+1. **Atomic Compositor Omission (`SCContentFilter`):** Exclude both `free-dive`'s own overlay app AND known vault/OS-auth applications (`1Password`, `Bitwarden`, `Keychain`, `SecurityAgent`, `PassKitUI`, `NotificationCenterUI`) in `SCContentFilter(display:excludingApplications:exceptingWindows:)` (`exceptingWindows: []`). Because `WindowServer` applies app exclusions atomically per frame, a newly opened vault window **never leaks for even a single frame**.
+2. **Opaque Occlusion Masks in Capture-Buffer Pixels:** Paint solid blackout rectangles over known protected windows (cross-platform bundle IDs *and* Windows executable names like `1password.exe` / `credentialuibroker.exe`), strict dot-delimited sensitive browser hosts (`paypal.com`, `*.bank` — rejecting `notpaypal.com` false matches), `.env` editors, and `AXSecureTextField` bounds so background windows underneath an excluded vault are not revealed and the model sees the region is off-limits.
 
 ---
 
-## 3. Core Subsystems Designed to Outperform OpenAI Skydive
+## 3. Fail-Closed Authorization, Multi-Monitor Ink & Anti-Self-Approval
 
-| Subsystem | OpenAI Skydive Limitation | `free-dive` Advantage |
-|---|---|---|
-| **Model & Cost Lock** | Locked to $200/mo ChatGPT Pro, weekly caps, Mac-only, US-only | **Adapter A** (Gemini Live, OpenAI Realtime BYOK) + **Adapter B** (Claude, Grok, Fireworks/Together/`vLLM`/`SGLang` Qwen3-VL / UI-TARS + `<150 ms` STT) |
-| **Action Throughput** | Cloud RTT per single click slows repetitive UI work | **Guarded Speculative Bursts (3–8 steps @ `5–15 ms/step`)** + active-app menu **Shortcut-First Execution (`1 ms`)** + `<2 ms` hardware tripwires |
-| **Visual Precision** | Single downscaled stream struggles on dense Retina timelines | **Peripheral (`1024px`) + Fovea (`1:1` native Retina crop)** + top AX element landmarks |
-| **Long-Horizon Sessions** | Context bloat increases TTFT after multi-minute video/design work | **4-Tier Memory:** Hot ring (`<3k` tokens), Warm deterministic diff ledger (`0 ms`), RAM Keyframe Vault (`recall_frame`), Cold async WS compactor |
-| **Safety & Privacy** | Relies on proprietary internal model activation probe | **Client-Side 3-Layer Safety Enclave:** Layer 0 GPU Pre-Capture Pixel Shield (`1Password`/`.env`/`.bank` blacked out *before* encoding), Layer 1 `<1 ms` AX Hit-Test Gate, Layer 2 Parallel Intent Watchdog |
-| **Unseen Software Mastery** | Closed internal post-training; slow manual trial-and-error | **`fd-atlas` 3-Stage Non-Blocking Preloader:** `<25 ms` `AXMenuBar`/tooltip/bundle crawl on app focus + async background docs sidecar + `~/.freedive/app-skills/` cache |
-
----
-
-## 4. Accuracy & *Intelligent* Clicks/Second (Closing the Model Grounding Gap)
-
-Because off-the-shelf remote models exhibit `±10–20 pt` visual coordinate jitter compared to a bespoke GUI-RL checkpoint, `free-dive` maximizes **first-try accuracy at `300+` actions/min** via a 4-rung execution hierarchy and two user-selectable speed modes (`Default` reasoned verification vs. `Fastest` zero-thinking reflex bursts):
-
-1. **Rung 1 — `<2 ms` Direct `AXMenuBar` Action & Shortcut Execution (`100%` hit rate):**
-   - On app focus, `FreeDiveMacHost` crawls the app's `AXMenuBar` (`~15 ms`). Even when a command lacks a keyboard shortcut, invoking `AXPress` directly on the cached `AXUIElement` fires 4-level-deep menu actions in `<2 ms` without moving the cursor or opening menus visually.
-2. **Rung 2 — `<1 ms` Semantic Target Snapping (`16 pt` Snap Cone):**
-   - When a model emits `Click { at, target_hint }`, `FreeDiveMacHost` inspects interactive `AXUIElement`s within a `16 pt` radius and snaps `(x, y)` to the exact center of the matching control before posting `CGEvent`.
-3. **Rung 3 — Speculative Cursor Pre-Move + `1:1` Retina Foveal Crop *During* Speech:**
-   - For custom canvases lacking AX nodes (Illustrator vector handles, Premiere Lumetri sliders, DAW knobs), partial speech cues pre-position the cursor and capture a `1:1` native Retina `512x512` foveal crop before the user finishes speaking (`0.25 pt` effective precision, `0 ms` wasted travel).
-4. **Rung 4 — `0.2 ms` Per-Step Micro-Verification Inside Bursts:**
-   - Between steps of a 3–8 step burst (`5–15 ms/step`), `fd-executor` checks a `64x64` luma hash + focused AX element hash. If a step fails to open an expected dropdown/tool, the burst halts in `10 ms` instead of blindly spraying remaining steps.
+1. **All-Step Fail-Closed Classification (`fd-safety::classify_step`, `fd-executor`):**
+   - `BurstExecutor` derives `expected_window_id` from the trusted host (`frontmost_window_id()`), never from model arguments.
+   - Every step (`Click`, `Move`, `Scroll`, `Drag` both endpoints, `TypeText`, `Shortcut`, `Wait`) is classified synchronously; `Err(...)` on `hit_test()` or `focused_target()` fails closed (`RiskTier::Red`, zero steps injected).
+2. **Anti-Self-Approval Native Confirmation (Voice & Synthetic Events Never Approve):**
+   - Untrusted models can emit `InkCommand`s only; `HostUiCommand::PresentNativeConfirmation` renders in a separate native AppKit panel offset from the target click point.
+   - While confirmation is pending, **the host pauses all synthetic HID injection** and the confirmation panel **rejects any `NSEvent`/`CGEvent` carrying our synthetic `eventSourceUserData` tag**. Voice may cancel/pause, never approve.
+3. **Per-Display Strict-CSP Ink Panels (`ui/overlay/`):**
+   - `OverlayPanelManager` maintains **one permanent `ignoresMouseEvents = true` ink `NSPanel` per active display**, translating global top-left coordinates to display-local CSS offsets (`point - displayOrigin`) so negative-origin secondary monitors render cleanly.
+   - `InkCommand::DrawVector` uses bounded primitives built via `createElementNS` + `textContent` (zero `innerHTML`) under `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'`.
+4. **Host-Owned Cancellable HID Queue, Tagged Synthetic `Esc` & 4-Frame Adaptive VAD:**
+   - Every synthetic mouse AND keyboard event (including synthetic `Esc` presses) carries `CGEventField.eventSourceUserData = magicTag`, so synthetic `Esc` never trips the physical `Esc` kill switch and multi-waypoint drags abort cleanly between waypoints.
+   - `VadPersistenceGate` requires **4 consecutive `20 ms` frames (`80 ms`)** above an adaptive ambient-noise-floor margin (`ambient + 12 dB`), preventing an unaligned `40 ms` mechanical key click straddling three frame boundaries from false-aborting actions.
 
 ---
 
-## 5. Zero-Latency Mastery of Unseen Software (`fd-atlas` Preloader)
+## 4. Provider Constraint Matrix (Grounded in Official Docs)
 
-Never block the live voice/cursor loop to browse documentation. The instant `NSWorkspace.didActivateApplicationNotification` fires for *any* app (including newly installed CAD/3D/audio/scientific tools), `fd-atlas` runs a 3-stage non-blocking pipeline:
+Local capture cadence, uploaded frame cadence, model-visible frame freshness, and verified UI actions/minute are distinct metrics governed by each backend's actual protocol limits:
 
-1. **`T + 0 ms` — Local Instant Introspection (`<25 ms`, before the user speaks):**
-   - **Full `AXMenuBar` & Toolbar Dump:** Indexes all 100–400 exposed commands, toggle states, and hotkeys into RAM.
-   - **Zero-Click Icon Tooltip Probe:** Queries `AXHelp` / `AXDescription` across unlabeled icon palettes at `0.3 ms/icon` without moving the pointer.
-   - **Local Bundle Resource Scan:** Extracts built-in keymap plists/JSON, `.sdef` AppleScript dictionaries, and `.help` indexes from `<App>.app/Contents/Resources/`.
-2. **`T + 50 ms` — Out-of-Band Background Docs Sidecar (`0 ms` main-loop impact):**
-   - If `bundle_id` is uncached (or the user requests an unfamiliar domain operation), an async background HTTP worker fetches and distills official macOS shortcuts/manual references into a `<1 KB` cheat-sheet and hot-injects it into the live session context without opening the user's browser.
-3. **Persistent Local Skill Crystallization (`~/.freedive/app-skills/<bundle_id>.json`):**
-   - Verified action recipes (`intent -> menu_path | shortcut | UI landmark`) persist locally (`0.1 ms` warm load on next launch) and export cleanly as shareable open-source TOML skill packs.
+| Property | OpenAI `gpt-realtime` (Adapter A) | Google `gemini-3.8-live` (Adapter A) | Vision + Streaming STT (Adapter B: Claude, Grok, `vLLM`/`SGLang`/Fireworks `Qwen3-VL`, `UI-TARS`) |
+|---|---|---|---|
+| **Visual input** | Discrete `input_image` conversation items (`data:image/jpeg;base64,...`) | Individual video frames capped at **1 FPS** | Event-triggered overview + `1:1` foveal crops; **not capped at 1 FPS** (5–10+ obs/s achievable on dedicated `vLLM`/`SGLang`/Fireworks endpoints) |
+| **Audio input** | PCM16 @ `24 kHz` | PCM16 @ `16 kHz` native | Streaming STT (`<150 ms` partial/endpointed transcripts) |
+| **Silent visual UX** | `output_modalities: ["text"]` + function tools | Model requires `AUDIO` response modality; client consumes tool calls and drops audio bytes before playback | Native text + structured tool calls (zero audio output) |
+| **Session window** | Up to 60-minute Realtime session; explicit rollover reconstruction | **2-minute** uncompressed audio+video limit (~10-min socket lifetime); requires `SlidingWindow` context compression + `sessionResumption` | Stateless/application-managed sliding window (`fd-memory`) |
+| **Best fit** | Low-latency conversational steering + discrete visual snapshots | Low-cadence voice-guided tasks (`<= 1` visual state check/sec) | High-cadence closed-loop visual tasks, fine Retina grounding, and self-hosted privacy |
 
 ---
 
-## 6. Strict User Intent Fidelity & Closed-Loop Livestream Parity
+## 5. Winning Interactive Latency on Adapter B: Speech-Onset Context Prefill & BYOK Controls
 
-- **Pinned `ActiveIntentState` & Scope Ceiling:** Separates `{ active_goal, scope_ceiling, reversible_undo_stack }` from raw room audio. Background chatter resolves to `NoOpChatterIgnored`; commit actions (`Send`, `Publish`, `Delete`, `Export`) above the active scope ceiling automatically trigger the Layer 1 `Yellow` Hover-Confirm Pill when the user only asked to *draft* or *edit*.
-- **`<15 ms` Reflex Undo:** Every burst pushes a reversible token (`Cmd+Z` or prior control value) into Tier 2 Warm Memory so `"No, go back"` aborts in `<2 ms` and reverts immediately on the reflex path.
-- **Closed-Loop Reactive Vision & Styling Invariants:**
-  - **Adaptive ROI Frame Rate (`2 FPS` idle -> `10–15 FPS` active ROI):** Automatically boosts capture rate on active webcam/video regions during timeline scrubbing (`06:21`), live Rock-Paper-Scissors (`07:08`), and moving targets (`21:23`).
-  - **Wall-Clock Frame Metadata:** Every `CaptureFramePacket` carries `local_wall_clock_iso` + `monotonic_elapsed_ms` so real-time tasks (setting and ticking live clock hands in Illustrator, `10:34`) have exact second-level awareness.
-  - **In-Place Ink Mutation:** `DrawText` and `DrawSvg` support `id`-addressed color, size, and transform updates (`"write that in red"` -> `"make it way bigger"`, `02:15`).
+While raw single-token serving latency on proprietary checkpoints belongs to the provider, **post-speech time-to-first-action (TTFA)** is heavily determined by *when* context prefill happens:
+
+1. **Speech-Onset Context & KV-Cache Prefill (Hiding Prefill Under User Speech):**
+   - Naive Vision+STT pipelines wait until the user finishes a 1.5s utterance + 300ms endpointing silence *before* capturing a screenshot and prefilling ~2,700 image/AX tokens (`~800–1,200 ms` post-speech lag).
+   - Instead, on **VAD speech onset (`T = 0 ms`)**, `free-dive` immediately snapshots the redacted dirty frame + active `AXMenuBar`/focus landmarks and **prefills/warms the provider's KV prompt cache while the user is still speaking**, paired with lightweight `<150 MB` local Metal streaming ASR (macOS native `SpeechAnalyzer` / CoreML Whisper-turbo — distinct from multi-GB local VLMs — or Deepgram WS).
+   - At speech end, ~95% of input tokens are already warm in KV cache; appending the short final transcript onto a high-throughput low-reasoning endpoint (`500–1,000+ tok/s` on Baseten / Fireworks / SGLang, or prompt-cached Claude Haiku/Sonnet 5.5) collapses post-speech TTFA dramatically (to be benchmarked directly in Milestone 0).
+2. **Direct `AXMenuBar` Invocation & Semantic Target Snapping:**
+   - Invoking `AXPress` on cached menu items (without opening nested visual menus, and without retrying `kAXErrorCannotComplete` blindly) plus snapping near-miss model clicks to interactive `AXUIElement` centers turns 4-click menu hunts into 1 round-trip.
+3. **BYOK Cost & Privacy Guardrails:**
+   - **Dirty-Frame-Only Uplink & Live Cost Meter:** Frames upload only on perceptual screen change or speech onset, and the status UI tracks live token/minute spend from provider usage events so always-on BYOK sessions never produce surprise bills.
+   - **Startup Capability Check & Data-Retention Warnings:** Startup validates vision + tool-calling support against a tested model shortlist and warns if an uncompensated tier (e.g., Gemini free tier) logs frames/audio for model training.

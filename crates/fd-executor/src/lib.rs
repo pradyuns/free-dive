@@ -1,14 +1,14 @@
-//! Guarded Speculative Action Burst Executor (3-8 steps @ `5-15 ms/step` with `<1 ms` tripwires).
+//! Fail-closed step-by-step action authorizer dispatching into the native host's cancellable HID queue.
 
 use fd_protocol::actions::{
-    AbortReason, ActionStep, BurstExecutionReport, SpeculativeActionBurst,
+    AbortReason, BurstExecutionReport, MAX_BURST_STEPS, SpeculativeActionBurst,
 };
-use fd_protocol::driver::OsDriver;
-use fd_protocol::overlay::OverlayCommand;
+use fd_protocol::driver::{DriverError, OsDriver};
+use fd_protocol::geometry::LogicalPoint;
+use fd_protocol::overlay::HostUiCommand;
 use fd_protocol::safety::RiskTier;
-use fd_safety::classify_hit_target;
+use fd_safety::classify_step;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 pub struct BurstExecutor<'a> {
     driver: &'a dyn OsDriver,
@@ -28,6 +28,33 @@ impl<'a> BurstExecutor<'a> {
         burst: &SpeculativeActionBurst,
         user_intent: &str,
     ) -> BurstExecutionReport {
+        if burst.steps.is_empty() || burst.steps.len() > MAX_BURST_STEPS {
+            return BurstExecutionReport {
+                burst_id: burst.burst_id.clone(),
+                completed_steps: 0,
+                aborted: Some(AbortReason::SafetyBlocked {
+                    reason: format!(
+                        "Burst step count {} outside allowed 1..={MAX_BURST_STEPS}",
+                        burst.steps.len()
+                    ),
+                }),
+            };
+        }
+
+        // Trusted host determines the authorized frontmost window — never the model.
+        let expected_window_id = match self.driver.frontmost_window_id() {
+            Ok(id) => id,
+            Err(err) => {
+                return BurstExecutionReport {
+                    burst_id: burst.burst_id.clone(),
+                    completed_steps: 0,
+                    aborted: Some(AbortReason::SafetyBlocked {
+                        reason: format!("Cannot resolve frontmost window: {err}"),
+                    }),
+                };
+            }
+        };
+
         let mut completed_steps = 0;
 
         for (idx, step) in burst.steps.iter().enumerate() {
@@ -39,7 +66,7 @@ impl<'a> BurstExecutor<'a> {
                 };
             }
 
-            if let Some(reason) = self.driver.poll_tripwire(burst.expected_window_id) {
+            if let Some(reason) = self.driver.poll_tripwire(expected_window_id) {
                 return BurstExecutionReport {
                     burst_id: burst.burst_id.clone(),
                     completed_steps,
@@ -47,53 +74,86 @@ impl<'a> BurstExecutor<'a> {
                 };
             }
 
-            if let ActionStep::Click { at, .. } = step
-                && let Ok(target) = self.driver.hit_test(*at)
-            {
-                let verdict = classify_hit_target(&target, user_intent);
-                match verdict.tier {
-                    RiskTier::Green => {}
-                    RiskTier::Yellow => {
-                        let request_id = format!("{}-step-{idx}", burst.burst_id);
-                        let _ = self.driver.send_overlay(OverlayCommand::ShowConfirmPill {
-                            request_id: request_id.clone(),
-                            anchor: *at,
-                            action_summary: target
-                                .label
-                                .unwrap_or_else(|| "Confirm action".to_string()),
-                            risk_reason: verdict.reason,
-                        });
-                        return BurstExecutionReport {
-                            burst_id: burst.burst_id.clone(),
-                            completed_steps,
-                            aborted: Some(AbortReason::ConfirmationRequired { request_id }),
-                        };
-                    }
-                    RiskTier::Red => {
+            // Exhaustive fail-closed classification covering Click, Shortcut (e.g. Cmd+Enter),
+            // TypeText (secure fields & newlines), Drag (both endpoints), Scroll, Move, and Wait.
+            let (verdict, anchor_opt) =
+                classify_step(self.driver, step, expected_window_id, user_intent);
+
+            match verdict.tier {
+                RiskTier::Green => {}
+                RiskTier::Yellow => {
+                    let approval_token = format!("{}-step-{idx}", burst.burst_id);
+                    let anchor = anchor_opt.unwrap_or(LogicalPoint::new(640.0, 120.0));
+                    if let Err(err) =
+                        self.driver
+                            .send_host_ui(HostUiCommand::PresentNativeConfirmation {
+                                approval_token: approval_token.clone(),
+                                anchor,
+                                action_summary: format!("{step:?}"),
+                                risk_reason: verdict.reason,
+                            })
+                    {
                         return BurstExecutionReport {
                             burst_id: burst.burst_id.clone(),
                             completed_steps,
                             aborted: Some(AbortReason::SafetyBlocked {
-                                reason: verdict.reason,
+                                reason: format!(
+                                    "Failed to present native confirmation panel: {err}"
+                                ),
                             }),
                         };
                     }
+                    return BurstExecutionReport {
+                        burst_id: burst.burst_id.clone(),
+                        completed_steps,
+                        aborted: Some(AbortReason::ConfirmationRequired { approval_token }),
+                    };
+                }
+                RiskTier::Red => {
+                    return BurstExecutionReport {
+                        burst_id: burst.burst_id.clone(),
+                        completed_steps,
+                        aborted: Some(AbortReason::SafetyBlocked {
+                            reason: verdict.reason,
+                        }),
+                    };
                 }
             }
 
-            if let Err(err) = self.driver.inject_step(step) {
+            // Re-check tripwires immediately after AX lookup before dispatching to the host queue.
+            if self.vad_barge_in.load(Ordering::Relaxed) {
                 return BurstExecutionReport {
                     burst_id: burst.burst_id.clone(),
                     completed_steps,
-                    aborted: Some(AbortReason::SafetyBlocked {
-                        reason: err.to_string(),
-                    }),
+                    aborted: Some(AbortReason::VadBargeIn),
+                };
+            }
+            if let Some(reason) = self.driver.poll_tripwire(expected_window_id) {
+                return BurstExecutionReport {
+                    burst_id: burst.burst_id.clone(),
+                    completed_steps,
+                    aborted: Some(reason),
                 };
             }
 
-            completed_steps += 1;
-            if burst.inter_step_delay_ms > 0 && idx + 1 < burst.steps.len() {
-                std::thread::sleep(Duration::from_millis(burst.inter_step_delay_ms));
+            match self.driver.execute_authorized_step(step, expected_window_id) {
+                Ok(()) => completed_steps += 1,
+                Err(DriverError::Aborted(reason)) => {
+                    return BurstExecutionReport {
+                        burst_id: burst.burst_id.clone(),
+                        completed_steps,
+                        aborted: Some(reason),
+                    };
+                }
+                Err(err) => {
+                    return BurstExecutionReport {
+                        burst_id: burst.burst_id.clone(),
+                        completed_steps,
+                        aborted: Some(AbortReason::SafetyBlocked {
+                            reason: err.to_string(),
+                        }),
+                    };
+                }
             }
         }
 
@@ -102,5 +162,60 @@ impl<'a> BurstExecutor<'a> {
             completed_steps,
             aborted: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fd_driver_mock::MockOsDriver;
+    use fd_protocol::actions::{ActionStep, KeyModifier, MouseButton};
+
+    #[test]
+    fn cmd_enter_shortcut_is_gated_with_zero_injected_steps() {
+        let driver = MockOsDriver::default();
+        let vad = AtomicBool::new(false);
+        let exec = BurstExecutor::new(&driver, &vad);
+
+        let burst = SpeculativeActionBurst {
+            burst_id: "gmail-cmd-enter".into(),
+            steps: vec![ActionStep::Shortcut {
+                modifiers: vec![KeyModifier::Cmd],
+                key: "Enter".into(),
+            }],
+        };
+
+        let report = exec.execute_burst(&burst, "draft email");
+        assert_eq!(report.completed_steps, 0);
+        assert!(driver.injected_steps.lock().unwrap().is_empty());
+        assert!(matches!(
+            report.aborted,
+            Some(AbortReason::ConfirmationRequired { .. })
+        ));
+    }
+
+    #[test]
+    fn failed_hit_test_fails_closed_without_clicking() {
+        let driver = MockOsDriver::default();
+        *driver.fail_next_hit_test.lock().unwrap() = true;
+        let vad = AtomicBool::new(false);
+        let exec = BurstExecutor::new(&driver, &vad);
+
+        let burst = SpeculativeActionBurst {
+            burst_id: "broken-ax".into(),
+            steps: vec![ActionStep::Click {
+                at: LogicalPoint::new(200.0, 200.0),
+                button: MouseButton::Left,
+                count: 1,
+            }],
+        };
+
+        let report = exec.execute_burst(&burst, "click button");
+        assert_eq!(report.completed_steps, 0);
+        assert!(driver.injected_steps.lock().unwrap().is_empty());
+        assert!(matches!(
+            report.aborted,
+            Some(AbortReason::SafetyBlocked { .. })
+        ));
     }
 }

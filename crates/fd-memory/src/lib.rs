@@ -1,12 +1,11 @@
-//! 4-Tier Long-Horizon Video/Audio Memory keeping TTFT flat across hour-long sessions.
-//! - Tier 1 Hot (`4-6s`, `<3k` visual tokens): Current frame + recent diff frames + foveal crop.
-//! - Tier 2 Warm (`0-5m`, `0 ms` LLM cost): Deterministic OS/action diff ledger.
-//! - Tier 3 Local RAM Keyframe Vault: Scene-cut thumbnails retrievable via `recall_frame(id)`.
-//! - Tier 4 Cold Async Compactor (`>5m`): Out-of-band ledger summary enabling WS session rotation.
+//! Bounded session memory buffers for already-redacted frames and action summaries.
+//!
+//! Current scaffold scope: bounded FIFO frame ring, deterministic action ledger formatting,
+//! byte- and count-bounded keyframe vault with insertion-order eviction, and explicit session wipe.
 
 use fd_protocol::driver::CaptureFramePacket;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WarmLedgerEntry {
@@ -38,27 +37,41 @@ pub struct FourTierMemory {
     max_hot_frames: usize,
     max_warm_entries: usize,
     max_vault_keyframes: usize,
+    max_vault_bytes: usize,
+    vault_bytes_used: usize,
     hot_frames: VecDeque<CaptureFramePacket>,
     warm_ledger: VecDeque<WarmLedgerEntry>,
-    keyframe_vault: BTreeMap<u64, Vec<u8>>,
+    vault_order: VecDeque<u64>,
+    keyframe_vault: HashMap<u64, Vec<u8>>,
     cold_summary: String,
 }
 
 impl Default for FourTierMemory {
     fn default() -> Self {
-        Self::new(4, 256, 180)
+        Self::new(4, 256, 120, 32 * 1024 * 1024)
     }
 }
 
 impl FourTierMemory {
-    pub fn new(max_hot_frames: usize, max_warm_entries: usize, max_vault_keyframes: usize) -> Self {
+    pub fn new(
+        max_hot_frames: usize,
+        max_warm_entries: usize,
+        max_vault_keyframes: usize,
+        max_vault_bytes: usize,
+    ) -> Self {
+        let hot_cap = max_hot_frames.max(1);
+        let warm_cap = max_warm_entries.max(1);
+        let vault_cap = max_vault_keyframes.max(1);
         Self {
-            max_hot_frames,
-            max_warm_entries,
-            max_vault_keyframes,
-            hot_frames: VecDeque::with_capacity(max_hot_frames),
-            warm_ledger: VecDeque::with_capacity(max_warm_entries),
-            keyframe_vault: BTreeMap::new(),
+            max_hot_frames: hot_cap,
+            max_warm_entries: warm_cap,
+            max_vault_keyframes: vault_cap,
+            max_vault_bytes: max_vault_bytes.max(1024),
+            vault_bytes_used: 0,
+            hot_frames: VecDeque::with_capacity(hot_cap),
+            warm_ledger: VecDeque::with_capacity(warm_cap),
+            vault_order: VecDeque::with_capacity(vault_cap),
+            keyframe_vault: HashMap::with_capacity(vault_cap),
             cold_summary: String::new(),
         }
     }
@@ -67,30 +80,51 @@ impl FourTierMemory {
         if archive_to_vault {
             self.store_vault_keyframe(packet.frame_id, packet.overview_jpeg.clone());
         }
-        if self.hot_frames.len() >= self.max_hot_frames {
+        while self.hot_frames.len() >= self.max_hot_frames {
             self.hot_frames.pop_front();
         }
         self.hot_frames.push_back(packet);
     }
 
     pub fn record_warm_event(&mut self, entry: WarmLedgerEntry) {
-        if self.warm_ledger.len() >= self.max_warm_entries {
+        while self.warm_ledger.len() >= self.max_warm_entries {
             self.warm_ledger.pop_front();
         }
         self.warm_ledger.push_back(entry);
     }
 
-    pub fn store_vault_keyframe(&mut self, frame_id: u64, thumbnail_jpeg: Vec<u8>) {
-        if self.keyframe_vault.len() >= self.max_vault_keyframes
-            && let Some((&oldest_id, _)) = self.keyframe_vault.iter().next()
-        {
-            self.keyframe_vault.remove(&oldest_id);
+    pub fn store_vault_keyframe(&mut self, frame_id: u64, redacted_thumbnail_jpeg: Vec<u8>) {
+        if redacted_thumbnail_jpeg.len() > self.max_vault_bytes {
+            return;
         }
-        self.keyframe_vault.insert(frame_id, thumbnail_jpeg);
+        if let Some(old) = self.keyframe_vault.remove(&frame_id) {
+            self.vault_bytes_used = self.vault_bytes_used.saturating_sub(old.len());
+            self.vault_order.retain(|&id| id != frame_id);
+        }
+        while (self.keyframe_vault.len() >= self.max_vault_keyframes
+            || self.vault_bytes_used + redacted_thumbnail_jpeg.len() > self.max_vault_bytes)
+            && let Some(oldest_id) = self.vault_order.pop_front()
+        {
+            if let Some(evicted) = self.keyframe_vault.remove(&oldest_id) {
+                self.vault_bytes_used = self.vault_bytes_used.saturating_sub(evicted.len());
+            }
+        }
+        self.vault_bytes_used += redacted_thumbnail_jpeg.len();
+        self.vault_order.push_back(frame_id);
+        self.keyframe_vault.insert(frame_id, redacted_thumbnail_jpeg);
     }
 
     pub fn recall_frame(&self, frame_id: u64) -> Option<&[u8]> {
         self.keyframe_vault.get(&frame_id).map(Vec::as_slice)
+    }
+
+    pub fn clear_session(&mut self) {
+        self.hot_frames.clear();
+        self.warm_ledger.clear();
+        self.vault_order.clear();
+        self.keyframe_vault.clear();
+        self.vault_bytes_used = 0;
+        self.cold_summary.clear();
     }
 
     pub fn hot_frames(&self) -> &VecDeque<CaptureFramePacket> {
@@ -119,7 +153,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn warm_ledger_formats_premiere_undo_entry() {
+    fn warm_ledger_formats_and_session_wipe_clears_all_tiers() {
         let mut mem = FourTierMemory::default();
         mem.record_warm_event(WarmLedgerEntry {
             elapsed_ms: 74_000,
@@ -127,9 +161,13 @@ mod tests {
             action_summary: "slider(\"Exposure\", 1.0)".into(),
             user_utterance: Some("No, go back".into()),
         });
+        mem.store_vault_keyframe(10, vec![1, 2, 3]);
         assert_eq!(
             mem.render_warm_context(),
             "[01:14] Premiere Pro | slider(\"Exposure\", 1.0) -> user: \"No, go back\""
         );
+        mem.clear_session();
+        assert!(mem.recall_frame(10).is_none());
+        assert!(mem.render_warm_context().is_empty());
     }
 }

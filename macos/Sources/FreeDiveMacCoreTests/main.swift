@@ -32,4 +32,12 @@ precondition(
     ) == false
 )
 
+// CGEvent userData tagging helper roundtrip on an in-memory CGEvent
+if let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: .zero, mouseButton: .left) {
+    let magic: Int64 = 0x4644_5359_4E54_4831
+    precondition(!SyntheticEventTagging.isTagged(ev, magicTag: magic))
+    SyntheticEventTagging.tag(ev, magicTag: magic)
+    precondition(SyntheticEventTagging.isTagged(ev, magicTag: magic))
+}
+
 print("All FreeDiveMacCore invariant checks passed.")

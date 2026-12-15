@@ -1,6 +1,6 @@
-use crate::actions::{ActionStep, AbortReason};
+use crate::actions::{AbortReason, ActionStep};
 use crate::geometry::{DisplayMetrics, LogicalPoint, LogicalRect};
-use crate::overlay::OverlayCommand;
+use crate::overlay::{HostUiCommand, InkCommand};
 use crate::safety::{HitTargetSnapshot, MaskRect, WindowProcessSnapshot};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -11,22 +11,30 @@ pub enum DriverError {
     PermissionDenied(String),
     #[error("hit-test refused on own process PID {0}")]
     SelfProcessHitTestRefused(i32),
-    #[error("driver IPC error: {0}")]
-    Ipc(String),
+    #[error("target resolution timed out or unavailable: {0}")]
+    TargetUnavailable(String),
+    #[error("bridge error: {0}")]
+    Bridge(String),
     #[error("action aborted: {0:?}")]
     Aborted(AbortReason),
 }
 
-/// Dual-resolution vision packet: fast `<= 1024px` peripheral overview + `1:1` Retina foveal crop.
+/// Dual-resolution vision packet: peripheral overview + `1:1` Retina foveal crop.
+///
+/// Self-capture exclusion (`free-dive`'s own overlay panels) uses `SCContentFilter` so the
+/// desktop behind transparent ink remains visible, whereas third-party protected windows
+/// (`1Password`, banking tabs, `.env` editors) use opaque `applied_opaque_masks` so windows
+/// occluded behind them are not exposed and the model does not click through an invisible vault.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureFramePacket {
     pub frame_id: u64,
     pub monotonic_ns: u64,
+    pub policy_generation: u64,
     pub display: DisplayMetrics,
     pub overview_jpeg: Vec<u8>,
     pub fovea_crop_jpeg: Option<Vec<u8>>,
     pub fovea_bounds: Option<LogicalRect>,
-    pub applied_masks: Vec<MaskRect>,
+    pub applied_opaque_masks: Vec<MaskRect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,46 +45,40 @@ pub struct AppMenuShortcut {
     pub key: String,
 }
 
-/// Clean 5-capability OS boundary (~15% per-OS host, ~85% shared Rust engine).
+/// Native OS host boundary linked in-process via C-ABI on macOS (`FreeDive.app` <-> `libfd_core.a`)
+/// in both development and release, and mocked deterministically via `MockOsDriver` in tests.
 pub trait OsDriver: Send + Sync {
-    /// 1. Capture next masked peripheral + foveal frame packet.
+    /// 1. Capture next redacted peripheral + foveal frame packet.
+    /// Own overlay panels are omitted via `SCContentFilter`; `opaque_masks` paint solid blackout
+    /// rectangles over sensitive windows/fields in capture-buffer pixels prior to encoding.
     fn capture_frame(
         &self,
         fovea_center: Option<LogicalPoint>,
-        pre_capture_masks: &[MaskRect],
+        opaque_masks: &[MaskRect],
     ) -> Result<CaptureFramePacket, DriverError>;
 
-    /// 2. Dispatch command to the capture-invisible (`sharingType = .none`) 3-panel overlay.
-    fn send_overlay(&self, command: OverlayCommand) -> Result<(), DriverError>;
+    /// 2a. Render untrusted model ink onto the permanently click-through canvas.
+    fn send_ink(&self, command: InkCommand) -> Result<(), DriverError>;
 
-    /// 3. Inject a single HID action step and poll instant kill-switch state.
-    fn inject_step(&self, step: &ActionStep) -> Result<(), DriverError>;
-    fn poll_tripwire(&self, expected_window_id: Option<u64>) -> Option<AbortReason>;
+    /// 2b. Render trusted host-only orb state or native physical confirmation prompt.
+    fn send_host_ui(&self, command: HostUiCommand) -> Result<(), DriverError>;
 
-    /// 4. `<1 ms` / bounded-timeout UI hit-test and active-app menu shortcut crawl.
+    /// 3. Submit an already safety-authorized step to the native host's cancellable HID queue.
+    fn execute_authorized_step(
+        &self,
+        step: &ActionStep,
+        expected_window_id: u64,
+    ) -> Result<(), DriverError>;
+
+    /// Poll immediate cancellation / window-change state from the native host.
+    fn poll_tripwire(&self, expected_window_id: u64) -> Option<AbortReason>;
+
+    /// 4. Coordinate hit-test, active focused target lookup (for typing/shortcuts), and menu crawl.
     fn hit_test(&self, point: LogicalPoint) -> Result<HitTargetSnapshot, DriverError>;
+    fn focused_target(&self) -> Result<HitTargetSnapshot, DriverError>;
     fn active_app_shortcuts(&self) -> Result<Vec<AppMenuShortcut>, DriverError>;
 
-    /// 5. Visible window, browser host, and TTY terminal process metadata.
+    /// 5. Frontmost window ID and visible window/process metadata.
+    fn frontmost_window_id(&self) -> Result<u64, DriverError>;
     fn visible_windows(&self) -> Result<Vec<WindowProcessSnapshot>, DriverError>;
-}
-
-/// JSON-RPC / UDS messages exchanged between `fd-daemon` (Rust) and `FreeDiveMacHost` (Swift).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum HostRequest {
-    Ping,
-    Overlay { command: OverlayCommand },
-    InjectStep { step: ActionStep },
-    HitTest { point: LogicalPoint },
-    ListWindows,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum HostEvent {
-    Pong { host_pid: i32 },
-    CursorSample { monotonic_ns: u64, point: LogicalPoint, is_physical: bool },
-    KillSwitchTriggered { reason: AbortReason },
-    ConfirmPillResolved { request_id: String, approved: bool },
 }

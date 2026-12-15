@@ -57,6 +57,7 @@ dependencies = [
 name = "fd-executor"
 version = "0.1.0"
 dependencies = [
+ "fd-driver-mock",
  "fd-protocol",
  "fd-safety",
 ]

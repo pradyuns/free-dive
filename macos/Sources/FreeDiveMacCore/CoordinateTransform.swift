@@ -37,13 +37,14 @@ public struct MacCoordinateTransform: Sendable {
     }
 }
 
-/// Chromium/Electron `AXManualAccessibility` policy & self-PID deadlock guards.
+/// Proposed AX timeout constants & Chromium `AXManualAccessibility` eligibility policy.
+/// (Actual `AXUIElement` traversal and `libproc` TTY inspection land in Milestone 1/2.)
 public enum SafeAXPolicy {
-    /// Per-call AX IPC messaging timeout (`40 ms`) and total walk budget (`120 ms`).
-    public static let messagingTimeoutSeconds: Float = 0.040
-    public static let totalWalkBudgetSeconds: TimeInterval = 0.120
+    /// Proposed per-element AX IPC messaging timeout (`40 ms`) and total walk deadline (`120 ms`).
+    public static let proposedMessagingTimeoutSeconds: Float = 0.040
+    public static let proposedTotalWalkDeadlineSeconds: TimeInterval = 0.120
 
-    /// Apps where enabling `AXManualAccessibility` degrades editor performance into screen-reader mode.
+    /// Apps where enabling `AXManualAccessibility` degrades editor responsiveness.
     public static let manualAccessibilityBlocklist: Set<String> = [
         "com.microsoft.vscode",
         "com.microsoft.vscodeinsiders",
@@ -66,5 +67,18 @@ public enum SafeAXPolicy {
         return frameworks.contains { fw in
             electronMarkers.contains { marker in fw.localizedCaseInsensitiveContains(marker) }
         }
+    }
+}
+
+/// Synthetic `CGEvent` tagging helper using `CGEventField.eventSourceUserData`.
+/// Note: end-to-end survival from `.cghidEventTap` post to `.cgSessionEventTap` listener
+/// will be empirically verified during Milestone 0/1 live macOS input testing.
+public enum SyntheticEventTagging {
+    public static func tag(_ event: CGEvent, magicTag: Int64) {
+        event.setIntegerValueField(.eventSourceUserData, value: magicTag)
+    }
+
+    public static func isTagged(_ event: CGEvent, magicTag: Int64) -> Bool {
+        event.getIntegerValueField(.eventSourceUserData) == magicTag
     }
 }

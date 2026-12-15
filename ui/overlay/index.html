@@ -2,15 +2,15 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'"
+    />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>free-dive overlay</title>
+    <title>free-dive ink canvas</title>
     <link rel="stylesheet" href="./overlay.css" />
   </head>
   <body>
-    <div id="orb-pill" data-state="idle">
-      <span class="orb-dot"></span>
-      <span id="orb-caption">free-dive</span>
-    </div>
     <div id="ink-layer"></div>
     <div id="checklist-layer"></div>
     <div id="scoreboard-layer"></div>
