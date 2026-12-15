@@ -6,7 +6,7 @@ import ImageIO
 // Only synthetic images and typed, value-free AX evidence enter this test.
 @MainActor
 func checkCapturePolicy() async throws {
-    let window = CaptureWindow(id: 12, pid: 712)
+    let window = CaptureWindow(id: 12, pid: getpid() + 1)
     let frame = CGRect(x: -880, y: -130, width: 640, height: 400)
     let mask = CGRect(x: -855.25, y: -110.25, width: 56.5, height: 39.5)
     let crop = CGRect(x: -875, y: -126, width: 128, height: 80)
@@ -72,6 +72,72 @@ func checkCapturePolicy() async throws {
         observe()
         precondition(gate.take(.upload) == nil)
     }
+    // Invalidate both lanes even when the policy returns to its previous value.
+    let good = scope
+    for change in 0..<5 {
+        try await offer(image(), refresh: true)
+        switch change {
+        case 0: scope.tab += 1
+        case 1: scope.frame.origin.x -= 1
+        case 2: scope.masks.append(visible.bounds)
+        case 3: scope.elements = []
+        default: scope.scale = 1
+        }
+        observe()
+        scope = good
+        observe()
+        precondition(gate.take(.upload) == nil && gate.take(.prefill) == nil)
+    }
+    let wrong = CaptureWindow(id: window.id + 1, pid: window.pid)
+    for change in 0..<6 {
+        try await offer(image(), refresh: true)
+        switch change {
+        case 0: scope.window = wrong
+        case 1: scope.window = CaptureWindow(id: window.id, pid: getpid())
+        case 2: scope.elements = [CaptureElement(window: wrong, id: 1, bounds: visible.bounds)]
+        case 3: scope.masks = [.null]
+        case 4: scope.elements = [CaptureElement(window: window, id: 1, bounds: .zero)]
+        default: scope.masks = [CGRect(x: 0, y: 0, width: -1, height: 20)]
+        }
+        observe()
+        precondition(gate.take(.upload) == nil && gate.take(.prefill) == nil && gate.begin() == nil)
+        scope = good
+        gate.requestResume()
+        observe()
+    }
+
+    // Both a mismatched source image and an out-of-window crop must fail.
+    for badCrop in [false, true] {
+        let ticket = gate.begin()!
+        observe()
+        let raw = image()
+        let source = badCrop ? raw : raw.cropping(to: CGRect(x: 0, y: 0, width: 640, height: 400))!
+        do {
+            try await gate.stage(source, ticket: ticket, crop: badCrop ? .zero : crop, speechOnset: true)
+            preconditionFailure("Unexpected geometry accepted")
+        } catch {
+            observe()
+            precondition(gate.take(.upload) == nil && gate.take(.prefill) == nil)
+        }
+    }
+
+    let previous = gate.begin()!
+    scope.generation += 1
+    observe()
+    try await gate.stage(image(), ticket: previous, crop: nil, speechOnset: false)
+    observe()
+    precondition(gate.take(.upload) == nil)
+    let current = gate.begin()!
+    observe()
+    try await gate.stage(image(), ticket: current, crop: nil, speechOnset: false)
+    precondition(gate.take(.upload) == nil) // No final observation yet.
+    observe()
+    let noCrop = gate.take(.upload)!
+    precondition(noCrop.detail == nil && noCrop.cropBounds == nil)
+    // A stale policy reader with a later completion time cannot roll back generation.
+    scope.generation -= 1
+    observe()
+    precondition(gate.begin() == nil && gate.take(.prefill) == nil)
     print("Capture privacy, deduplication and handoff checks passed")
 }
 

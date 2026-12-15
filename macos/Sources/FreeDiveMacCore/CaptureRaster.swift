@@ -13,7 +13,11 @@ struct FrameFingerprint: Equatable, Sendable {
 }
 
 struct CaptureRaster: Sendable {
-    let frame: PreparedCapture
+    private let overview: CGImage
+    private let detail: CGImage?
+    private let elements: [CaptureElement]
+    private let generation: UInt64
+    private let masks: [CGRect]
     let fingerprint: FrameFingerprint
 
     private static func bitmap(_ width: Int, _ height: Int) throws -> CGContext {
@@ -41,15 +45,26 @@ struct CaptureRaster: Sendable {
         }
     }
 
-    private static func encode(_ ctx: CGContext) throws -> (bytes: Data, digest: SHA256.Digest) {
+    private static func freeze(_ ctx: CGContext) throws -> (image: CGImage, digest: SHA256.Digest) {
         guard let image = ctx.makeImage(), let pixels = ctx.data else { throw CaptureFailure.raster }
-        let digest = SHA256.hash(data: Data(bytesNoCopy: pixels, count: ctx.bytesPerRow * ctx.height, deallocator: .none))
+        let digest = withExtendedLifetime(ctx) {
+            SHA256.hash(data: Data(bytesNoCopy: pixels, count: ctx.bytesPerRow * ctx.height, deallocator: .none))
+        }
+        return (image, digest)
+    }
+
+    func encode() async throws -> PreparedCapture {
+        try PreparedCapture(overview: Self.jpeg(overview), detail: detail.map(Self.jpeg),
+                            cropBounds: fingerprint.crop, elements: elements, generation: generation, masks: masks)
+    }
+
+    private static func jpeg(_ image: CGImage) throws -> Data {
         let data = NSMutableData()
         guard let writer = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)
         else { throw CaptureFailure.encoding }
         CGImageDestinationAddImage(writer, image, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
         guard CGImageDestinationFinalize(writer) else { throw CaptureFailure.encoding }
-        return (data as Data, digest)
+        return data as Data
     }
 
     static func prepare(_ raw: CGImage, scope: CaptureScope, crop: CGRect?) async throws -> CaptureRaster {
@@ -69,8 +84,8 @@ struct CaptureRaster: Sendable {
         let overview = try bitmap(max(1, Int(CGFloat(raw.width) * ratio)), max(1, Int(CGFloat(raw.height) * ratio)))
         overview.draw(clean, in: CGRect(x: 0, y: 0, width: overview.width, height: overview.height))
         paint(masks, on: overview, in: region)
-        let small = try encode(overview)
-        var detail: (bytes: Data, digest: SHA256.Digest)?
+        let small = try freeze(overview)
+        var detail: (image: CGImage, digest: SHA256.Digest)?
         var aligned: CGRect?
         if let crop {
             let sx = CGFloat(raw.width) / region.width, sy = CGFloat(raw.height) / region.height
@@ -84,12 +99,11 @@ struct CaptureRaster: Sendable {
             let zoom = try bitmap(part.width, part.height)
             zoom.draw(part, in: CGRect(x: 0, y: 0, width: part.width, height: part.height))
             paint(masks, on: zoom, in: actual)
-            detail = try encode(zoom)
+            detail = try freeze(zoom)
             aligned = actual
         }
-        let frame = PreparedCapture(overview: small.bytes, detail: detail?.bytes, cropBounds: aligned,
-                                    elements: elements, generation: scope.generation, masks: masks)
-        return CaptureRaster(frame: frame, fingerprint: FrameFingerprint(overview: small.digest,
-                                                                        detail: detail?.digest, crop: aligned))
+        let fingerprint = FrameFingerprint(overview: small.digest, detail: detail?.digest, crop: aligned)
+        return CaptureRaster(overview: small.image, detail: detail?.image, elements: elements,
+                             generation: scope.generation, masks: masks, fingerprint: fingerprint)
     }
 }

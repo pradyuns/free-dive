@@ -93,6 +93,7 @@ package struct PreparedCapture: Sendable {
 package final class WindowCaptureGate {
     private let selected: CaptureWindow
     private var sequence: UInt64?
+    private var generation: UInt64 = 0
     private var scope: CaptureScope?
     private var suspended = false
     private var resumeRequested = false
@@ -126,6 +127,8 @@ package final class WindowCaptureGate {
     package func observe(_ next: CaptureScope, sequence serial: UInt64) {
         guard sequence.map({ serial > $0 }) ?? true else { return }
         sequence = serial
+        guard next.generation >= generation else { return suspend() }
+        generation = next.generation
         guard next.safe(for: selected) else { return suspend() }
         if suspended {
             guard resumeRequested else { return }
@@ -150,14 +153,20 @@ package final class WindowCaptureGate {
         guard active == ticket.id, let sequence, sequence > ticket.sequence else { return }
         let result = try await CaptureRaster.prepare(raw, scope: ticket.scope, crop: crop)
         guard active == ticket.id else { return }
+        let destinations = [CaptureDestination.upload, .prefill].filter {
+            speechOnset || delivered[$0] != result.fingerprint
+        }
+        guard !destinations.isEmpty else {
+            active = nil
+            return
+        }
+        try Task.checkCancellation()
+        let frame = try await result.encode()
+        guard active == ticket.id else { return }
         active = nil
         fingerprint = result.fingerprint
         stagedAt = self.sequence
-        for destination in [CaptureDestination.upload, .prefill] {
-            if speechOnset || delivered[destination] != result.fingerprint {
-                queued[destination] = result.frame
-            }
-        }
+        for destination in destinations { queued[destination] = frame }
     }
 
     /// Consume immediately at the local handoff. No second queue of unchecked bytes.

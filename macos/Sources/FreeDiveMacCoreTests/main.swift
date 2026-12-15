@@ -1,5 +1,5 @@
-import Foundation
 import CoreGraphics
+import Foundation
 import FreeDiveMacCore
 
 try await checkCapturePolicy()
