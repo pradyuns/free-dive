@@ -95,3 +95,20 @@ The controlled app supplies window, tab and secure-focus evidence. A separate pa
 The probe switches to a private tab in the same window and focuses a secure field. Both must discard queued content and block new capture. It also exercises an uncertain snapshot, a generation change with unchanged geometry and a simulated negative-origin display. The latter uses a synthetic 2× image with a title bar, the live content-crop calculation and checks of masked pixels and landmarks. All challenges must pass before the report is emitted. This tests policy enforcement with synthetic evidence. Discovering arbitrary protected windows and browser tabs in other apps needs separate validation.
 
 For the integrated fixture and CHA-4 report, see [Controlled Mac session](SESSION.md).
+
+## Opt-in offscreen target timing
+
+On Apple silicon, run the native release build from the repository root.
+
+```sh
+arch -arm64 swift build --package-path macos -c release --product FreeDiveBench
+python3 macos/Tests/offscreen_targets.py macos/.build/arm64-apple-macosx/release/FreeDiveBench
+```
+
+The reader runs only `--offscreen-targets`. Both arms lay out an invisible AppKit fixture, find one enabled, visible button by exact accessibility label, convert its accessibility frame to content points and recheck it before clicking. `render_ax` additionally calls `sessionImage()` at 2× before each lookup and discards the pixels. Both use the session's local `performClick` and verify one more hit and round. Missing and duplicate names and a moved button must produce zero dispatches in separate untimed controls.
+
+Each development seed 42–71 starts two fresh windows with the same ten commands, alternating buttons and icons. Even seeds render first, odd seeds run `ax` first. The runner compares command sequences and stops on any failure. The reader checks the complete ordered JSONL stream including dispatch counts before printing either result. A failed run exits nonzero without latency or throughput claims. There are no retries.
+
+- First means the first command per window (30 samples per arm). Later pools the remaining nine (270 per arm). Percentiles use nearest rank. First commands are always buttons and include any lazy initialization. This is a single process with shared caches.
+- Monotonic elapsed time starts after command parsing and ends after verification. It includes any render, lookup, dispatch trace write and local effect. Wall time sums the ten-command loops per arm, including command preparation, verification records and pipe overhead. Verified actions per second divides hits by that wall time. Both exclude window setup, negative controls and final reporting.
+- This measures the incremental cost of a local render. It excludes cross-process accessibility, live capture, image encoding, speech, model calls, physical input, display refresh and approval. Keep these results separate from M0 and signed voice-to-action acceptance.

@@ -1,0 +1,56 @@
+"""Run and validate the entire opt-in fixture comparison before reporting either arm."""
+import json
+import math
+import subprocess
+import sys
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("invalid offscreen target trace")
+
+
+def summarize(binary):
+    output = subprocess.check_output([binary, "--offscreen-targets"], text=True)
+    rows = iter(map(json.loads, output.splitlines()))
+    control = next(rows)
+    require(control["task"] == "controls" and control["event"]["type"] == "rejections_verified")
+    runs = {control["run_id"]}
+    samples = {"ax": [], "render_ax": []}
+    wall = dict.fromkeys(samples, 0)
+    for seed in range(42, 72):
+        for arm in (("ax", "render_ax") if seed % 2 else ("render_ax", "ax")):
+            batch = []
+            for step in range(10):
+                dispatch, verified = next(rows), next(rows)
+                if step == 0:
+                    run = dispatch["run_id"]
+                    require(run not in runs)
+                    runs.add(run)
+                for row in (dispatch, verified):
+                    require(row["task"] == arm and row["seed"] == seed and row["run_id"] == run)
+                    require(row["step"] == step and row["frame_id"] == step + 1 and row["attempt"] == 0)
+                require(dispatch["event"]["type"] == "dispatched" and verified["event"]["type"] == "verified")
+                elapsed = verified["event"]["elapsed_ns"]
+                require(0 <= verified["t_ns"] - dispatch["t_ns"] <= elapsed and elapsed > 0)
+                batch.append(elapsed)
+            end = next(rows)
+            require(end["run_id"] == run and end["event"]["type"] == "batch")
+            require(end["event"]["wall_ns"] >= sum(batch))
+            wall[arm] += end["event"]["wall_ns"]
+            samples[arm].extend(batch)
+    require(next(rows, None) is None)
+
+    for arm, values in samples.items():
+        seconds = wall[arm] / 1e9
+        print(f"{arm} verified={len(values)}/300 accuracy={len(values)/300:.1%} "
+              f"wall_s={seconds:.6f} verified_per_s={len(values)/seconds:.2f}")
+        for name, group in (("first", values[::10]), ("later", [v for i, v in enumerate(values) if i % 10])):
+            group.sort()
+            n = len(group)
+            print(f"  {name} n={n} p50_ms={group[math.ceil(n*.50)-1]/1e6:.3f} "
+                  f"p95_ms={group[math.ceil(n*.95)-1]/1e6:.3f}")
+
+
+if __name__ == "__main__":
+    summarize(sys.argv[1])
