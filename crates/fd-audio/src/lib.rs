@@ -1,34 +1,43 @@
-//! Zero-weight Acoustic VAD persistence gate & Deictic Audio-Pointer Dwell Binder.
+//! Persistence gate for extracted VAD frame features & Deictic Audio-Pointer Dwell Binder.
+//! (Live CoreAudio capture and spectral feature extraction belong to the native host / Milestone 0-1.)
 
 use fd_protocol::geometry::LogicalPoint;
 use std::collections::VecDeque;
 
-/// 3-frame (`60 ms` @ 20 ms/frame) persistence VAD filter rejecting `-65 dBFS` silence
-/// and `20-40 ms` mechanical keyboard/mouse transient clicks.
+/// 4-frame (`80 ms` @ 20 ms/frame) persistence gate over extracted acoustic features.
+///
+/// Why 4 frames (not 3): an unaligned `40 ms` mechanical keyboard/mouse transient can straddle
+/// three adjacent `20 ms` frame windows (`[0..20]`, `[20..40]`, `[40..60]`), so 4 consecutive
+/// active frames (`> 60 ms` guaranteed continuous span) plus an adaptive speech threshold above
+/// ambient noise floor (`-50 dBFS` default, updated via `set_ambient_noise_floor`) prevents false aborts.
 pub struct VadPersistenceGate {
     consecutive_speech_frames: u8,
     required_frames: u8,
-    silence_floor_dbfs: f32,
+    speech_threshold_dbfs: f32,
 }
 
 impl Default for VadPersistenceGate {
     fn default() -> Self {
         Self {
             consecutive_speech_frames: 0,
-            required_frames: 3, // 60 ms @ 20 ms frames
-            silence_floor_dbfs: -65.0,
+            required_frames: 4,
+            speech_threshold_dbfs: -50.0,
         }
     }
 }
 
 impl VadPersistenceGate {
+    pub fn set_ambient_noise_floor(&mut self, ambient_dbfs: f32) {
+        self.speech_threshold_dbfs = (ambient_dbfs + 12.0).clamp(-55.0, -25.0);
+    }
+
     pub fn process_frame(
         &mut self,
         rms_dbfs: f32,
         formant_dominates_rumble: bool,
         is_tonal_speech: bool,
     ) -> bool {
-        if rms_dbfs > self.silence_floor_dbfs && formant_dominates_rumble && is_tonal_speech {
+        if rms_dbfs > self.speech_threshold_dbfs && formant_dominates_rumble && is_tonal_speech {
             self.consecutive_speech_frames = self.consecutive_speech_frames.saturating_add(1);
         } else {
             self.consecutive_speech_frames = 0;
@@ -44,7 +53,8 @@ pub struct CursorSample {
 }
 
 /// Aligns deictic speech ("click *right here*") with monotonic cursor history.
-/// Never invents an interpolated midpoint between moving cursor positions.
+/// Requires an actual contiguous dwell (`>= 60 ms`, inter-sample gap `<= 40 ms`, span `<= 12 pt`);
+/// never accepts a single sparse sample or invents an interpolated midpoint.
 pub struct DeicticPointerTimeline {
     samples: VecDeque<CursorSample>,
     retention_ms: u64,
@@ -71,8 +81,6 @@ impl DeicticPointerTimeline {
         self.samples.push_back(CursorSample { time_ms, point });
     }
 
-    /// Resolves a deictic word window (`[word_start_ms - 250, word_start_ms + 50]`)
-    /// to an intentional cursor dwell (`span <= 12 pt`, `duration >= 60 ms`, `gap <= 40 ms`).
     pub fn resolve_deictic_point(
         &self,
         utterance_start_ms: u64,
@@ -86,9 +94,7 @@ impl DeicticPointerTimeline {
             .filter(|s| s.time_ms >= utterance_start_ms && s.time_ms <= utterance_end_ms)
             .collect();
 
-        if let Some(span) = bounding_span(&utterance_pts)
-            && span <= 6.0
-        {
+        if has_contiguous_dwell(&utterance_pts, 6.0, 60, 40) {
             return utterance_pts.last().map(|s| s.point);
         }
 
@@ -115,7 +121,7 @@ impl DeicticPointerTimeline {
                 }
             }
             let duration = cluster.last().unwrap().time_ms - cluster.first().unwrap().time_ms;
-            if duration >= 60 {
+            if cluster.len() >= 2 && duration >= 60 {
                 let mid_time =
                     (cluster.first().unwrap().time_ms + cluster.last().unwrap().time_ms) / 2;
                 let dist_ms = mid_time.abs_diff(word_start_ms);
@@ -126,6 +132,32 @@ impl DeicticPointerTimeline {
         }
         best.map(|(_, pt)| pt)
     }
+}
+
+fn has_contiguous_dwell(
+    samples: &[CursorSample],
+    max_span_pt: f64,
+    min_duration_ms: u64,
+    max_gap_ms: u64,
+) -> bool {
+    if samples.len() < 2 {
+        return false;
+    }
+    let duration = samples
+        .last()
+        .unwrap()
+        .time_ms
+        .saturating_sub(samples.first().unwrap().time_ms);
+    if duration < min_duration_ms {
+        return false;
+    }
+    if samples
+        .windows(2)
+        .any(|w| w[1].time_ms.saturating_sub(w[0].time_ms) > max_gap_ms)
+    {
+        return false;
+    }
+    bounding_span(samples).is_some_and(|span| span <= max_span_pt)
 }
 
 fn bounding_span(samples: &[CursorSample]) -> Option<f64> {
@@ -146,20 +178,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mechanical_key_click_under_60ms_does_not_trigger_vad() {
+    fn unaligned_40ms_key_click_spanning_three_frames_does_not_trigger_vad() {
         let mut vad = VadPersistenceGate::default();
         assert!(!vad.process_frame(-32.0, true, true));
-        assert!(!vad.process_frame(-35.0, true, true));
-        assert!(!vad.process_frame(-70.0, false, false)); // 40ms transient ended
-        assert!(!vad.process_frame(-30.0, true, true));
-        assert!(!vad.process_frame(-30.0, true, true));
-        assert!(vad.process_frame(-30.0, true, true)); // 60ms sustained speech triggers
+        assert!(!vad.process_frame(-34.0, true, true));
+        assert!(!vad.process_frame(-36.0, true, true)); // 3 straddled frames still rejected
+        assert!(!vad.process_frame(-58.0, false, false));
+
+        // 4 consecutive speech frames above adaptive floor trigger speech onset.
+        assert!(!vad.process_frame(-28.0, true, true));
+        assert!(!vad.process_frame(-28.0, true, true));
+        assert!(!vad.process_frame(-28.0, true, true));
+        assert!(vad.process_frame(-28.0, true, true));
+    }
+
+    #[test]
+    fn single_sparse_sample_cannot_bypass_dwell_requirement() {
+        let mut tl = DeicticPointerTimeline::default();
+        tl.push_sample(1000, LogicalPoint::new(300.0, 400.0));
+        assert_eq!(tl.resolve_deictic_point(950, 1000, 1050), None);
     }
 
     #[test]
     fn deictic_dwell_binds_pause_before_cursor_moves_away() {
         let mut tl = DeicticPointerTimeline::default();
-        // User pauses at (300, 400) around word_start=1000ms, then sweeps cursor away at 1060ms.
         for t in (900..=990).step_by(20) {
             tl.push_sample(t, LogicalPoint::new(300.0, 400.0));
         }

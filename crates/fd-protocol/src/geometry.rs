@@ -1,12 +1,22 @@
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum GeometryError {
+    #[error("non-finite coordinate or dimension")]
+    NonFinite,
+    #[error("normalized coordinate ({x_mille}, {y_mille}) outside 0..=1000")]
+    NormalizedOutOfRange { x_mille: u16, y_mille: u16 },
+    #[error("empty or negative capture bounds")]
+    InvalidBounds,
+}
 
 /// Canonical wire coordinate in top-left logical desktop points.
 ///
-/// On macOS, `CGEvent` and `AXUIElement` naturally use top-left global logical points,
+/// On macOS, `CGEvent` and `AXUIElement` use top-left global logical points,
 /// whereas `AppKit` (`NSScreen` / `NSPanel`) uses bottom-left points anchored at the
-/// **primary display's** height (`H_primary`). Always use `DisplayMetrics` helpers
-/// so secondary monitors with negative origins never invert coordinates.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// **primary display's** height (`H_primary`).
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LogicalPoint {
     pub x: f64,
     pub y: f64,
@@ -17,6 +27,10 @@ impl LogicalPoint {
         Self { x, y }
     }
 
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite()
+    }
+
     pub fn distance_to(self, other: Self) -> f64 {
         let dx = self.x - other.x;
         let dy = self.y - other.y;
@@ -24,7 +38,7 @@ impl LogicalPoint {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LogicalRect {
     pub x: f64,
     pub y: f64,
@@ -42,15 +56,28 @@ impl LogicalRect {
         }
     }
 
-    pub fn contains(self, pt: LogicalPoint) -> bool {
-        pt.x >= self.x
-            && pt.x <= self.x + self.width
+    pub fn is_valid(self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.width > 0.0
+            && self.height > 0.0
+    }
+
+    /// Half-open containment `[x, x + width) x [y, y + height)` matching `CGDisplayBounds`
+    /// so boundary points do not spill onto an adjacent monitor.
+    pub fn contains_half_open(self, pt: LogicalPoint) -> bool {
+        self.is_valid()
+            && pt.is_finite()
+            && pt.x >= self.x
+            && pt.x < self.x + self.width
             && pt.y >= self.y
-            && pt.y <= self.y + self.height
+            && pt.y < self.y + self.height
     }
 }
 
-/// Model-facing normalized coordinate in `[0, 1000]` relative to the active capture bounds.
+/// Model-facing normalized coordinate in `[0, 1000]` relative to active capture bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalizedPoint {
     pub x_mille: u16,
@@ -58,30 +85,54 @@ pub struct NormalizedPoint {
 }
 
 impl NormalizedPoint {
-    pub fn to_logical(self, capture_bounds: LogicalRect) -> LogicalPoint {
-        let nx = (self.x_mille.min(1000) as f64) / 1000.0;
-        let ny = (self.y_mille.min(1000) as f64) / 1000.0;
-        LogicalPoint {
-            x: capture_bounds.x + nx * capture_bounds.width,
-            y: capture_bounds.y + ny * capture_bounds.height,
+    pub fn try_new(x_mille: u16, y_mille: u16) -> Result<Self, GeometryError> {
+        if x_mille > 1000 || y_mille > 1000 {
+            return Err(GeometryError::NormalizedOutOfRange { x_mille, y_mille });
         }
+        Ok(Self { x_mille, y_mille })
     }
 
-    pub fn from_logical(pt: LogicalPoint, capture_bounds: LogicalRect) -> Self {
-        let rx = if capture_bounds.width > 0.0 {
-            ((pt.x - capture_bounds.x) / capture_bounds.width).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let ry = if capture_bounds.height > 0.0 {
-            ((pt.y - capture_bounds.y) / capture_bounds.height).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        Self {
+    /// Maps `[0, 1000]` strictly inside half-open `capture_bounds` (`[x, x + width)`),
+    /// preventing `1000` from landing on pixel `0` of an adjacent display to the right/bottom.
+    pub fn to_logical_checked(
+        self,
+        capture_bounds: LogicalRect,
+    ) -> Result<LogicalPoint, GeometryError> {
+        if self.x_mille > 1000 || self.y_mille > 1000 {
+            return Err(GeometryError::NormalizedOutOfRange {
+                x_mille: self.x_mille,
+                y_mille: self.y_mille,
+            });
+        }
+        if !capture_bounds.is_valid() {
+            return Err(GeometryError::InvalidBounds);
+        }
+        let max_x = (capture_bounds.x + capture_bounds.width - 0.001).max(capture_bounds.x);
+        let max_y = (capture_bounds.y + capture_bounds.height - 0.001).max(capture_bounds.y);
+        let nx = (self.x_mille as f64) / 1000.0;
+        let ny = (self.y_mille as f64) / 1000.0;
+        Ok(LogicalPoint {
+            x: (capture_bounds.x + nx * capture_bounds.width).min(max_x),
+            y: (capture_bounds.y + ny * capture_bounds.height).min(max_y),
+        })
+    }
+
+    pub fn from_logical_checked(
+        pt: LogicalPoint,
+        capture_bounds: LogicalRect,
+    ) -> Result<Self, GeometryError> {
+        if !pt.is_finite() {
+            return Err(GeometryError::NonFinite);
+        }
+        if !capture_bounds.is_valid() {
+            return Err(GeometryError::InvalidBounds);
+        }
+        let rx = ((pt.x - capture_bounds.x) / capture_bounds.width).clamp(0.0, 1.0);
+        let ry = ((pt.y - capture_bounds.y) / capture_bounds.height).clamp(0.0, 1.0);
+        Ok(Self {
             x_mille: (rx * 1000.0).round() as u16,
             y_mille: (ry * 1000.0).round() as u16,
-        }
+        })
     }
 }
 
@@ -113,7 +164,6 @@ mod tests {
 
     #[test]
     fn appkit_flip_preserves_negative_origin_secondary_monitors() {
-        // Primary MacBook display: 1512x982; external display mounted above has negative top-left Y (-1080).
         let secondary = DisplayMetrics {
             display_id: 2,
             bounds: LogicalRect::new(0.0, -1080.0, 1920.0, 1080.0),
@@ -127,14 +177,11 @@ mod tests {
     }
 
     #[test]
-    fn normalized_roundtrip_is_accurate() {
+    fn normalized_1000_stays_within_half_open_display_bounds_and_rejects_out_of_range() {
         let bounds = LogicalRect::new(-1920.0, 0.0, 1920.0, 1080.0);
-        let norm = NormalizedPoint {
-            x_mille: 500,
-            y_mille: 250,
-        };
-        let logical = norm.to_logical(bounds);
-        assert_eq!(logical, LogicalPoint::new(-960.0, 270.0));
-        assert_eq!(NormalizedPoint::from_logical(logical, bounds), norm);
+        let edge = NormalizedPoint::try_new(1000, 1000).unwrap();
+        let pt = edge.to_logical_checked(bounds).unwrap();
+        assert!(bounds.contains_half_open(pt));
+        assert!(NormalizedPoint::try_new(1001, 500).is_err());
     }
 }

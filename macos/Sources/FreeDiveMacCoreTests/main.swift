@@ -32,4 +32,36 @@ precondition(
     ) == false
 )
 
+// CGEvent userData tagging helper roundtrip on an in-memory CGEvent
+if let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: .zero, mouseButton: .left) {
+    let magic: Int64 = 0x4644_5359_4E54_4831
+    precondition(!SyntheticEventTagging.isTagged(ev, magicTag: magic))
+    SyntheticEventTagging.tag(ev, magicTag: magic)
+    precondition(SyntheticEventTagging.isTagged(ev, magicTag: magic))
+}
+
+// Use in-memory events only. No global monitor or real keyboard injection.
+let tab = CGEvent(keyboardEventSource: nil, virtualKey: 48, keyDown: true)!
+tab.timestamp = 101
+tab.flags = []
+let tag: Int64 = 0x4644_5359_4E54_4831
+func accepts(_ event: CGEvent, focused: Bool = true, verified: Bool = true) -> Bool {
+    ApprovalInput.acceptsTab(event, panelFocused: focused, physicalOriginVerified: verified,
+                             armedAt: 100, syntheticTag: tag)
+}
+precondition(accepts(tab))
+precondition(!accepts(tab, focused: false))
+precondition(!accepts(tab, verified: false))
+tab.timestamp = 100
+precondition(!accepts(tab))
+tab.timestamp = 102
+tab.flags = .maskShift
+precondition(!accepts(tab))
+tab.flags = []
+tab.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+precondition(!accepts(tab))
+tab.setIntegerValueField(.keyboardEventAutorepeat, value: 0)
+SyntheticEventTagging.tag(tab, magicTag: tag)
+precondition(!accepts(tab))
+
 print("All FreeDiveMacCore invariant checks passed.")

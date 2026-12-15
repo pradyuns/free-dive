@@ -10,4 +10,4 @@ if args.contains("--smoke-check") {
     exit(0)
 }
 
-print("FreeDiveMacHost ready — waiting for fd-daemon bridge connection.")
+print("FreeDiveMacHost scaffold. Live capture and input are not connected.")
