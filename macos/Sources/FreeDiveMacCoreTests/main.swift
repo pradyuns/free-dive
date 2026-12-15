@@ -2,6 +2,8 @@ import CoreGraphics
 import Foundation
 import FreeDiveMacCore
 
+try await checkCapturePolicy()
+
 let transform = MacCoordinateTransform(primaryDisplayHeight: 982.0)
 
 // Negative-origin monitor above primary display
