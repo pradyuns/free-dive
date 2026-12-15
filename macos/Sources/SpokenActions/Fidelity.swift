@@ -24,3 +24,45 @@ import AppKit
               ui.revision == before, !driver.revalidate() else { throw Failure("ambiguous body staged") }
     }
 }
+
+@MainActor func checkApprovalRaces() async throws {
+    let ui = Conversation(names: ["Alice", "Ben"])
+    let driver = Driver(ui)
+    func armBen() throws {
+        guard driver.apply("Send a message to Ben saying first", scope: "review") == .reviewing
+        else { throw Failure("missing review") }
+    }
+    try armBen()
+    let prior = try await driver.simulateApproval {
+        _ = driver.apply("Send a message to Alice saying second", scope: "review")
+    }
+    guard prior == .stale, ui.sends == 0, driver.revalidate(),
+          ui.current == Message(thread: "alice", body: "second")
+    else { throw Failure("old approval transferred to replacement or invalidated it") }
+
+    let cancelled = Task { @MainActor in
+        try await driver.simulateApproval {
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+    }
+    do {
+        _ = try await cancelled.value
+        throw Failure("cancelled wait returned normally")
+    } catch is CancellationError {}
+    guard !driver.revalidate(), ui.sends == 0 else { throw Failure("cancel left approval armed") }
+
+    for (text, scope) in [("cancel", "cancel"), ("uh", "unknown")] {
+        try armBen()
+        let result = try await driver.simulateApproval { _ = driver.apply(text, scope: scope) }
+        guard result == .stale, !driver.revalidate(), ui.sends == 0
+        else { throw Failure("interrupted review dispatched") }
+    }
+
+    try armBen()
+    async let first = driver.simulateApproval()
+    async let second = driver.simulateApproval()
+    let results = try await [first, second]
+    guard results.contains(.simulated), results.contains(.stale), ui.sends == 1,
+          ui.history.stringValue == "Ben — first", !driver.revalidate()
+    else { throw Failure("duplicate approval was not single use") }
+}

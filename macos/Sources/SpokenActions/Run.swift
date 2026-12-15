@@ -114,7 +114,10 @@ func run(_ mode: Mode, bridgePath: String) async throws {
     }
 
     NSApplication.shared.setActivationPolicy(.prohibited)
-    if mode == .transcript { try await checkMessageFidelity() }
+    if mode == .transcript {
+        try await checkMessageFidelity()
+        try await checkApprovalRaces()
+    }
     let bridge = try IntentBridge(path: bridgePath)
     defer { bridge.close() }
     let ui = Conversation(names: ["Sam", "Ben", "Alice", "Sam"])

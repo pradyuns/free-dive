@@ -176,7 +176,7 @@ struct DictationClip {
                 try packets.append(startNs: stamp, samples: Array(samples[offset..<(offset + 320)]))
                 worst = max(worst, now() - deadline)
             }
-            try packets.release()
+            try packets.release(expectedSamples: samples.count)
             let text = try await recognition.value
             return Final(text: text, start: start, speechEnd: start + endNs,
                          received: now(), maxLateMs: ms(worst))
