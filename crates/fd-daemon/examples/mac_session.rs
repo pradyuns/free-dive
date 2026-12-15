@@ -20,9 +20,6 @@ fn passed(rows: &[BenchEvent]) -> bool {
     let form = !matches!(task, "grounding" | "2048");
     if first.run_id.len() != 32
         || !first.run_id.bytes().all(|c| c.is_ascii_hexdigit())
-        || rows
-            .iter()
-            .any(|r| r.task != first.task || r.seed != first.seed)
         || rows.windows(2).any(|pair| pair[0].t_ns > pair[1].t_ns)
     {
         return false;
@@ -66,7 +63,7 @@ fn passed(rows: &[BenchEvent]) -> bool {
                 })
             {
                 events.next();
-                if events.next().is_some() {
+                if attempt != 0 || action != Click || events.next().is_some() {
                     return false;
                 }
                 attempt += 1;
@@ -103,6 +100,29 @@ fn main() -> ExitCode {
     for e in events {
         runs.entry(e.run_id.clone()).or_default().push(e);
     }
+    // A replay can end cleanly at a task boundary after the host was interrupted.
+    // Validate the entire batch before publishing any timing distributions.
+    let mut expected = vec!["grounding", "2048", "mail", "chat", "order", "deletion"];
+    let mut batch = None;
+    for rows in runs.values() {
+        let first = &rows[0];
+        let key = (first.seed, first.task.starts_with("stub_"));
+        let name = first.task.strip_prefix("stub_").unwrap_or(&first.task);
+        if *batch.get_or_insert(key) != key
+            || !expected.contains(&name)
+            || rows
+                .iter()
+                .any(|e| e.task != first.task || e.seed != first.seed)
+        {
+            eprintln!("Expected one run per task with a single seed and adapter mode");
+            return ExitCode::FAILURE;
+        }
+        expected.retain(|&task| task != name);
+    }
+    if !expected.is_empty() {
+        eprintln!("Incomplete Mac session");
+        return ExitCode::FAILURE;
+    }
     let total = runs.len();
     let mut passed_count = 0;
     let mut accepted = Vec::new();
@@ -117,7 +137,7 @@ fn main() -> ExitCode {
     }
     println!("trials={total} passed={passed_count} failed_wait_ns={failed_wait}");
     println!("Successful trials only\n{}", bench::summarize(&accepted));
-    if total > 0 && passed_count == total {
+    if passed_count == total {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

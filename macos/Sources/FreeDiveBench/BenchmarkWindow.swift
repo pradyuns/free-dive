@@ -721,17 +721,27 @@ extension BenchmarkWindow {
         }
     }
 
+    // All fixture controls are direct children of the flipped canvas.
+    // Only an in-bounds gap is eligible for a second observation.
+    private func missedClick(_ point: CGPoint) -> String {
+        guard canvas.bounds.contains(point) else { return "safety_blocked" }
+        let onControl = canvas.subviews.contains {
+            $0 is NSControl && !$0.isHidden && $0.frame.contains(point)
+        }
+        return onControl ? "safety_blocked" : "target_miss"
+    }
+
     func apply(_ action: SessionAction, trace: SessionTrace, options: SessionOptions) async -> String? {
         let previous = sessionState
         switch (page, action) {
         case (.targets, .click(let point)):
             guard let target = targetButtons.values.first(where: { $0.frame.contains(point) }) else {
-                return "target_miss"
+                return missedClick(point)
             }
             let hits = trial.hits
             trace.emit("dispatched")
             target.performClick(nil)
-            guard trial.hits == hits + 1 else { return "target_miss" }
+            guard trial.hits == hits + 1 else { return "content_mismatch" }
         case (.board, .arrow(let direction)):
             let keys: [Direction: UInt16] = [.left: 123, .right: 124, .down: 125, .up: 126]
             guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
@@ -749,7 +759,7 @@ extension BenchmarkWindow {
             fields[i].stringValue = value
             guard syncFields(), form.values[i] == value else { return "content_mismatch" }
         case (.forms, .click(let point)):
-            guard let button = formButton, button.frame.contains(point) else { return "target_miss" }
+            guard let button = formButton, button.frame.contains(point) else { return missedClick(point) }
             guard !syncFields(), form.valid, form.mismatchedFields.isEmpty else { return "content_mismatch" }
             let reviewing = form.scenario.requiresReview && form.stage == .editing
             if !reviewing {
