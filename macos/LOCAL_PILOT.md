@@ -15,7 +15,7 @@ Use sample data. Local recognition can mishear words, miss a correction or retur
 
 ## Diagnostics and test coverage
 
-Each launch creates a mode-0600 JSONL file under `~/Library/Logs/FreeDive/Pilot`. Rows contain a schema version, sequence, turn, elapsed milliseconds, event name, revision and simulated send count. No transcript, contact, message, raw audio, key, or screen content enters these rows. Files remain until deleted. The transcript and sample conversation are visible in memory during the session. The app uses Apple's installed dictation and does not control OS diagnostics.
+Each launch creates a mode-0600 JSONL file under `~/Library/Logs/FreeDive/Pilot`. Rows contain a schema version, sequence, turn, elapsed milliseconds, event name, revision and simulated send count. Capture failures can include an enumerated audio fault (format, copy, clock, gap, limit, overflow, packet or noAudio). No transcript, contact, message, raw audio, key, or screen content enters these rows. Files remain until deleted. The transcript and sample conversation are visible in memory during the session. The app uses Apple's installed dictation and does not control OS diagnostics.
 
 From the repository root after building, run the bundle checks with direct outbound IP connections denied to the app and its children. The restriction applies to these test commands. It does not constrain separate system services or the ordinary Finder launch.
 
@@ -26,4 +26,4 @@ for check in pilot-window-check pilot-check pilot-audio-check; do
 done
 ```
 
-The window check runs without showing the window. The controller check exercises correction, cancellation, stale callbacks, duplicate approvals and log privacy. The audio check generates temporary synthetic clips, feeds irregular PCM chunks through the microphone queue after the device decoding boundary and checks two sample outcomes. It never opens the microphone. Time starts at explicit Finish and ends at local controller readback, excluding speaking, physical device buffering, rendering and approval.
+The window check runs without showing the window. The controller check exercises correction, cancellation, stale callbacks, duplicate approvals and log privacy. The audio check generates temporary synthetic clips, feeds synthetic Core Media buffers with 0.25 ms timestamp jitter through the capture reader, checks two sample outcomes and rejects missing or repeated buffers. The pilot allows up to 1 ms of clock jitter plus 200 ppm cumulative drift. Sub-millisecond loss can be indistinguishable from jitter. This tolerance is specific to the simulated workflow. It never opens the microphone. Time starts at explicit Finish and ends at local controller readback, excluding speaking, physical device buffering, rendering and approval.

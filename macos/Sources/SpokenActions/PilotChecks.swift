@@ -75,7 +75,9 @@ func checkAudioPilot(_ bridge: String) async throws {
         let samples = clip.samples.prefix(Int(clip.endNs / 62500))
         for offset in stride(from: 0, to: samples.count, by: 511) {
             try await Task.sleep(for: .milliseconds(32))
-            mic.replay(Array(samples[offset..<min(offset + 511, samples.count)]), offset: offset)
+            // Device presentation times jitter even when the PCM is contiguous.
+            let jitter = (offset / 511).isMultiple(of: 2) ? 0 : 4
+            mic.replay(Array(samples[offset..<min(offset + 511, samples.count)]), offset: offset + jitter)
         }
         let end = now()
         mic.finish()
@@ -94,5 +96,12 @@ func checkAudioPilot(_ bridge: String) async throws {
     bad.replay([Int16](repeating: 0, count: 320), offset: 640)
     bad.finish()
     let unexpected = try? await bad.recognize()
-    precondition(unexpected == nil)
+    let fault = await bad.failureReason()
+    precondition(unexpected == nil && fault == .gap)
+    let duplicate = Microphone()
+    duplicate.replay([Int16](repeating: 0, count: 320), offset: 0)
+    duplicate.replay([Int16](repeating: 0, count: 320), offset: 0)
+    let repeated = await duplicate.failureReason()
+    precondition(repeated == .gap)
+    print("Missing and repeated audio refused")
 }

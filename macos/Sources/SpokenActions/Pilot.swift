@@ -44,10 +44,11 @@ final class Pilot: ObservableObject {
         case prepare, review, cancel, hold, mismatch, timedOut, bridgeFailed
     }
 
-    private func record(_ event: Event) {
+    private func record(_ event: Event, audioFault: Microphone.Fault? = nil) {
         guard logging else { return }
-        let row: [String: Any] = ["v": 1, "seq": sequence, "turn": turn, "ms": ms(now()-start),
+        var row: [String: Any] = ["v": 2, "seq": sequence, "turn": turn, "ms": ms(now()-start),
             "event": event.rawValue, "revision": driver.ui.revision, "simulatedSends": sendCount]
+        if let audioFault { row["audioFault"] = audioFault.rawValue }
         do {
             var data = try JSONSerialization.data(withJSONObject: row, options: .sortedKeys)
             data.append(10)
@@ -233,14 +234,23 @@ final class Pilot: ObservableObject {
                 accept(text, for: token)
             } catch {
                 guard turn == token else { return }
+                mic.cancel()
+                let fault = await mic.failureReason()
+                guard turn == token else { return }
                 invalidate()
                 if opening {
                     record(.inputFailed)
                     status = "Couldn’t start the microphone. Try typing instead."
                     return
                 }
-                status = "Couldn’t transcribe. Check installed US English dictation or type instead."
-                record(.failed)
+                switch fault {
+                case .gap, .clock: status = "Audio timing jumped. Try again or change your input device."
+                case .format, .copy: status = "Couldn’t read the microphone format. Try a different input."
+                case .noAudio: status = "No audio received. Wait for Listening before speaking."
+                case .limit, .overflow, .packet: status = "Audio interrupted. Try a shorter request."
+                case nil: status = "Local dictation failed. Try again or type instead."
+                }
+                record(.failed, audioFault: fault)
             }
         }
     }
