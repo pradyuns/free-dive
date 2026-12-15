@@ -3,13 +3,16 @@
 //! and drops pending work and queued context on cancellation or a privacy change.
 //!
 //! Host obligations:
-//! - Tag each model event with the `TurnId` of the request that produced it.
+//! - Tag each model event with the `TurnId` of the request that produced it, and
+//!   key each burst by the provider's tool-call id.
 //! - Call `cancel` on Escape, "stop", pause, yield, speech onset, panel closure or
-//!   timeout, and before dropping the session. Resume by beginning a new task.
+//!   timeout. Resume by beginning a new task.
 //! - Call `privacy_changed` with a larger policy generation whenever window, tab or
-//!   field sensitivity changes, and stamp frames with it. Frame ids must increase.
+//!   field sensitivity changes, and stamp frames with it. Frame ids start at 1 and
+//!   increase.
 //! - Only the native panel calls `resolve_confirmation`, after verifying physical
-//!   input, and keeps the panel above the ink canvas.
+//!   input. Keep the panel above the ink canvas, and fail a present call only when
+//!   no panel is shown.
 //! - Reset the model adapter's own context on a privacy change. `ModelSession` has
 //!   no reset, so this session cannot do it.
 
@@ -54,19 +57,23 @@ pub enum SessionError {
     BurstLimit,
     /// Keyframe recall is not routed by this session yet.
     Unsupported,
+    /// Model ink is held back while a native prompt is open.
+    PromptOpen,
     /// The canvas refused the ink. The task continues.
     Ink(String),
     /// The executor or host refused.
     Aborted(AbortReason),
 }
 
-/// The host driver as the session's executor sees it. A commitment outside a
-/// `MayCommit` task fails where the executor reads and writes effects, so it can
-/// neither prompt nor dispatch. Also records the token of the open prompt.
+/// The host driver as the session's executor sees it. Outside a `MayCommit` task,
+/// a commitment fails where the executor reads and writes effects, and a prompt
+/// fails where it is presented. Records the open prompt's token. After the host
+/// fails to dismiss a prompt, refuses new tasks; build a new one to restart.
 pub struct ScopedDriver<'a> {
     inner: &'a dyn OsDriver,
     scope: Mutex<Option<TaskScope>>,
     prompt: Mutex<Option<String>>,
+    ui_failed: AtomicBool,
 }
 
 impl<'a> ScopedDriver<'a> {
@@ -75,7 +82,12 @@ impl<'a> ScopedDriver<'a> {
             inner,
             scope: Mutex::new(None),
             prompt: Mutex::new(None),
+            ui_failed: AtomicBool::new(false),
         }
+    }
+
+    fn has_open_prompt(&self) -> bool {
+        self.prompt.lock().unwrap().is_some()
     }
 
     fn is_open_prompt(&self, token: &str) -> bool {
@@ -86,14 +98,20 @@ impl<'a> ScopedDriver<'a> {
         *self.scope.lock().unwrap() = scope;
     }
 
-    fn check_scope(&self, effect: &ActionEffect) -> Result<(), DriverError> {
-        let may_commit = *self.scope.lock().unwrap() == Some(TaskScope::MayCommit);
-        if matches!(effect, ActionEffect::Commit { .. }) && !may_commit {
+    fn check_commit(&self) -> Result<(), DriverError> {
+        if *self.scope.lock().unwrap() != Some(TaskScope::MayCommit) {
             return Err(DriverError::PermissionDenied(
                 "this task may not commit".into(),
             ));
         }
         Ok(())
+    }
+
+    fn check_effect(&self, effect: &ActionEffect) -> Result<(), DriverError> {
+        match effect {
+            ActionEffect::Commit { .. } => self.check_commit(),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -114,6 +132,7 @@ impl OsDriver for ScopedDriver<'_> {
         let mut prompt = self.prompt.lock().unwrap();
         match &command {
             HostUiCommand::PresentNativeConfirmation { approval_token, .. } => {
+                self.check_commit()?;
                 let token = approval_token.clone();
                 self.inner.send_host_ui(command)?;
                 *prompt = Some(token);
@@ -123,7 +142,9 @@ impl OsDriver for ScopedDriver<'_> {
                 // The executor consumed its approval before dismissing, so forget the
                 // token even if the host fails to close the panel.
                 prompt.take_if(|open| open == approval_token);
-                self.inner.send_host_ui(command)
+                self.inner
+                    .send_host_ui(command)
+                    .inspect_err(|_| self.ui_failed.store(true, Ordering::Release))
             }
             HostUiCommand::SetOrbState { .. } => self.inner.send_host_ui(command),
         }
@@ -135,7 +156,7 @@ impl OsDriver for ScopedDriver<'_> {
         targets: &[HitTargetSnapshot],
     ) -> Result<ActionEffect, DriverError> {
         let effect = self.inner.action_effect(step, targets)?;
-        self.check_scope(&effect)?;
+        self.check_effect(&effect)?;
         Ok(effect)
     }
 
@@ -146,7 +167,7 @@ impl OsDriver for ScopedDriver<'_> {
         targets: &[HitTargetSnapshot],
         effect: &ActionEffect,
     ) -> Result<(), DriverError> {
-        self.check_scope(effect)?;
+        self.check_effect(effect)?;
         self.inner
             .execute_authorized_step(step, group, targets, effect)
     }
@@ -199,11 +220,24 @@ pub struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
+    /// Borrows the driver exclusively, so no other session can share its scope or
+    /// prompt:
+    ///
+    /// ```compile_fail
+    /// # use fd_session::{ScopedDriver, Session};
+    /// # let mock = fd_driver_mock::MockOsDriver::default();
+    /// # let vad = std::sync::atomic::AtomicBool::new(false);
+    /// let mut driver = ScopedDriver::new(&mock);
+    /// let first = Session::new(&mut driver, &vad, 1);
+    /// let second = Session::new(&mut driver, &vad, 1);
+    /// drop(first);
+    /// ```
     pub fn new(
-        driver: &'a ScopedDriver<'a>,
+        driver: &'a mut ScopedDriver<'_>,
         vad_barge_in: &'a AtomicBool,
         policy_generation: u64,
     ) -> Self {
+        let driver: &'a ScopedDriver<'a> = driver;
         Self {
             driver,
             executor: BurstExecutor::new(driver, vad_barge_in),
@@ -220,6 +254,11 @@ impl<'a> Session<'a> {
     /// earlier turn are dropped from now on.
     pub fn begin_task(&mut self, intent: &str, scope: TaskScope) -> Result<TurnId, SessionError> {
         self.end_task()?;
+        if self.driver.ui_failed.load(Ordering::Acquire) {
+            return Err(SessionError::Aborted(AbortReason::SafetyBlocked {
+                reason: "Confirmation UI unavailable; restart session".into(),
+            }));
+        }
         self.last_seq += 1;
         let turn = TurnId {
             session: self.id,
@@ -238,7 +277,8 @@ impl<'a> Session<'a> {
         self.task.as_ref().map(|t| t.turn)
     }
 
-    /// The returned report is the only reply the model gets.
+    /// Send an `Ok(Some(report))` back to the model; it never carries the approval
+    /// token. Errors are for the host.
     pub fn on_model_event(
         &mut self,
         turn: TurnId,
@@ -250,6 +290,10 @@ impl<'a> Session<'a> {
             .filter(|t| t.turn == turn)
             .ok_or(SessionError::Stale)?;
         match event {
+            // Keep model ink from crowding or imitating the native prompt.
+            ModelOutputEvent::Ink(_) if self.driver.has_open_prompt() => {
+                Err(SessionError::PromptOpen)
+            }
             ModelOutputEvent::Ink(command) => {
                 self.driver
                     .send_ink(command)
@@ -270,7 +314,7 @@ impl<'a> Session<'a> {
                     return Err(SessionError::DuplicateBurst);
                 }
                 if task.burst_ids.len() >= MAX_BURSTS_PER_TASK {
-                    self.drop_task();
+                    self.end_task()?;
                     return Err(SessionError::BurstLimit);
                 }
                 task.burst_ids.insert(id.clone());
@@ -314,15 +358,17 @@ impl<'a> Session<'a> {
         self.end_task()
     }
 
-    /// Cancel, then accept only frames from the new generation, which must exceed
-    /// the current one.
+    /// Cancel, then accept only frames from the new generation. A generation that
+    /// does not exceed the current one still cancels, but returns `Stale`.
     pub fn privacy_changed(&mut self, policy_generation: u64) -> Result<(), SessionError> {
         let cancelled = self.cancel();
-        if policy_generation <= self.policy_generation {
+        let stale = policy_generation <= self.policy_generation;
+        self.policy_generation = self.policy_generation.max(policy_generation);
+        cancelled?;
+        if stale {
             return Err(SessionError::Stale);
         }
-        self.policy_generation = policy_generation;
-        cancelled
+        Ok(())
     }
 
     /// Queue the newest redacted frame for the model. It must carry the current
@@ -359,6 +405,14 @@ impl<'a> Session<'a> {
         self.executor
             .cancel_confirmation()
             .map_err(SessionError::Aborted)
+    }
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        // Drop cannot return the error. A failed dismissal still marks the driver
+        // unusable, and hosts that need the error call `cancel` first.
+        let _ = self.cancel();
     }
 }
 
@@ -422,9 +476,9 @@ mod tests {
     macro_rules! session {
         ($mock:ident, $driver:ident, $vad:ident, $s:ident) => {
             let $mock = mock();
-            let $driver = ScopedDriver::new(&$mock);
+            let mut $driver = ScopedDriver::new(&$mock);
             let $vad = AtomicBool::new(false);
-            let mut $s = Session::new(&$driver, &$vad, 1);
+            let mut $s = Session::new(&mut $driver, &$vad, 1);
         };
     }
 
@@ -473,7 +527,14 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(report.completed_steps, 1);
-            assert!(report.aborted.is_some());
+            if prompted == 0 {
+                assert!(matches!(
+                    report.aborted,
+                    Some(AbortReason::SafetyBlocked { .. })
+                ));
+            } else {
+                assert_eq!(report.aborted, Some(AbortReason::ConfirmationRequired));
+            }
             assert_eq!(prompts(&mock).len(), prompted);
             assert_eq!(injected(&mock), plan[..1]);
             assert_eq!(s.current_turn().is_some(), prompted == 1);
@@ -515,25 +576,40 @@ mod tests {
     }
 
     #[test]
-    fn scoped_driver_refuses_a_commit_dispatch_unless_the_task_may_commit() {
+    fn scoped_driver_refuses_a_commit_or_prompt_unless_the_task_may_commit() {
         session!(mock, driver, vad, s);
         let group = mock.window_scope().unwrap().group;
         let targets = [mock.hit_test(SEND).unwrap()];
         let effect = mock.action_effect(&click(SEND), &targets).unwrap();
         assert!(matches!(effect, ActionEffect::Commit { .. }));
-        let dispatch = || driver.execute_authorized_step(&click(SEND), group, &targets, &effect);
-        assert!(dispatch().is_err());
-        s.begin_task("draft a reply", TaskScope::DraftOnly).unwrap();
-        assert!(dispatch().is_err());
-        assert!(driver.action_effect(&click(SEND), &targets).is_err());
+        let prompt = || HostUiCommand::PresentNativeConfirmation {
+            approval_token: "t".into(),
+            anchor: SEND,
+            action_summary: "Send this message".into(),
+            risk_reason: "Final action".into(),
+        };
+        for scope in [None, Some(TaskScope::DraftOnly)] {
+            if let Some(scope) = scope {
+                s.begin_task("draft a reply", scope).unwrap();
+            }
+            let dispatch = s
+                .driver
+                .execute_authorized_step(&click(SEND), group, &targets, &effect);
+            assert!(dispatch.is_err());
+            assert!(s.driver.action_effect(&click(SEND), &targets).is_err());
+            assert!(s.driver.send_host_ui(prompt()).is_err());
+        }
         assert!(injected(&mock).is_empty());
+        assert!(mock.host_ui_commands.lock().unwrap().is_empty());
         s.begin_task("send it", TaskScope::MayCommit).unwrap();
-        assert_eq!(
-            driver.action_effect(&click(SEND), &targets).unwrap(),
-            effect
-        );
-        dispatch().unwrap();
+        let read = s.driver.action_effect(&click(SEND), &targets).unwrap();
+        assert_eq!(read, effect);
+        s.driver
+            .execute_authorized_step(&click(SEND), group, &targets, &effect)
+            .unwrap();
         assert_eq!(injected(&mock), [click(SEND)]);
+        s.driver.send_host_ui(prompt()).unwrap();
+        assert_eq!(prompts(&mock), ["t"]);
     }
 
     fn send_plan() -> Vec<ActionStep> {
@@ -561,7 +637,8 @@ mod tests {
         let during = burst("b2", vec![ActionStep::Move { to: COMPOSE }]);
         let blocked = s.on_model_event(turn, during).unwrap().unwrap();
         assert_eq!(blocked.aborted, Some(AbortReason::ConfirmationRequired));
-        assert_eq!(s.on_model_event(turn, ink()), Ok(None));
+        assert_eq!(s.on_model_event(turn, ink()), Err(SessionError::PromptOpen));
+        assert!(mock.ink_commands.lock().unwrap().is_empty());
         assert_eq!(injected(&mock), send_plan()[..1]);
 
         assert_eq!(s.resolve_confirmation(&tokens[0], true), Ok(()));
@@ -837,6 +914,53 @@ mod tests {
     }
 
     #[test]
+    fn dropping_the_session_dismisses_its_prompt_and_resets_the_driver() {
+        let mock = mock();
+        let vad = AtomicBool::new(false);
+        let mut driver = ScopedDriver::new(&mock);
+        let token = {
+            let mut s = Session::new(&mut driver, &vad, 1);
+            let turn = s
+                .begin_task("send Sam the notes", TaskScope::MayCommit)
+                .unwrap();
+            s.on_model_event(turn, burst("b1", send_plan())).unwrap();
+            prompts(&mock).remove(0)
+        };
+        assert_eq!(dismissed(&mock), std::slice::from_ref(&token));
+        let targets = [mock.hit_test(SEND).unwrap()];
+        assert!(driver.action_effect(&click(SEND), &targets).is_err());
+        let mut s = Session::new(&mut driver, &vad, 1);
+        assert_eq!(
+            s.resolve_confirmation(&token, true),
+            Err(SessionError::Stale)
+        );
+        assert_eq!(injected(&mock), send_plan()[..1]);
+    }
+
+    #[test]
+    fn hitting_the_burst_limit_dismisses_an_open_prompt() {
+        session!(mock, driver, vad, s);
+        let turn = s
+            .begin_task("send Sam the notes", TaskScope::MayCommit)
+            .unwrap();
+        s.on_model_event(turn, burst("b0", send_plan())).unwrap();
+        let token = prompts(&mock).remove(0);
+        for n in 1..MAX_BURSTS_PER_TASK {
+            let wait = vec![ActionStep::Wait { duration_ms: 0 }];
+            s.on_model_event(turn, burst(&format!("b{n}"), wait))
+                .unwrap();
+        }
+        let over = burst("one-more", vec![ActionStep::Wait { duration_ms: 0 }]);
+        assert_eq!(s.on_model_event(turn, over), Err(SessionError::BurstLimit));
+        assert_eq!(dismissed(&mock), std::slice::from_ref(&token));
+        assert_eq!(
+            s.resolve_confirmation(&token, true),
+            Err(SessionError::Stale)
+        );
+        assert_eq!(injected(&mock), send_plan()[..1]);
+    }
+
+    #[test]
     fn a_replayed_burst_id_is_refused_without_dispatch() {
         session!(mock, driver, vad, s);
         let turn = s.begin_task("draft a reply", TaskScope::DraftOnly).unwrap();
@@ -985,9 +1109,9 @@ mod tests {
                 mock: mock(),
                 ..Flaky::default()
             };
-            let $driver = ScopedDriver::new(&$flaky);
+            let mut $driver = ScopedDriver::new(&$flaky);
             let $vad = AtomicBool::new(false);
-            let mut $s = Session::new(&$driver, &$vad, 1);
+            let mut $s = Session::new(&mut $driver, &$vad, 1);
         };
     }
 
@@ -1032,29 +1156,55 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_dismissal_is_reported_drops_state_and_blocks_later_bursts() {
-        flaky_session!(flaky, driver, vad, s);
-        let turn = s
-            .begin_task("send Sam the notes", TaskScope::MayCommit)
-            .unwrap();
-        s.on_model_event(turn, burst("b1", send_plan())).unwrap();
-        let token = prompts(&flaky.mock).remove(0);
-        flaky.fail_ui.store(true, Ordering::Relaxed);
-        assert!(matches!(s.cancel(), Err(SessionError::Aborted(_))));
-        assert_eq!(s.current_turn(), None);
-        assert_eq!(
-            s.resolve_confirmation(&token, true),
-            Err(SessionError::Stale)
-        );
-        flaky.fail_ui.store(false, Ordering::Relaxed);
-        let next = s.begin_task("draft a reply", TaskScope::DraftOnly).unwrap();
-        let move_ = burst("b1", vec![ActionStep::Move { to: COMPOSE }]);
-        let report = s.on_model_event(next, move_).unwrap().unwrap();
-        assert!(matches!(
-            report.aborted,
-            Some(AbortReason::SafetyBlocked { .. })
-        ));
-        assert_eq!(injected(&flaky.mock), send_plan()[..1]);
+    fn a_failed_dismissal_is_reported_and_no_new_task_can_start() {
+        for on_cancel in [true, false] {
+            flaky_session!(flaky, driver, vad, s);
+            let turn = s
+                .begin_task("send Sam the notes", TaskScope::MayCommit)
+                .unwrap();
+            s.on_model_event(turn, burst("b1", send_plan())).unwrap();
+            let token = prompts(&flaky.mock).remove(0);
+            flaky.fail_ui.store(true, Ordering::Relaxed);
+            let result = if on_cancel {
+                s.cancel()
+            } else {
+                s.resolve_confirmation(&token, false)
+            };
+            assert!(matches!(result, Err(SessionError::Aborted(_))));
+            assert_eq!(s.current_turn(), None);
+            assert_eq!(
+                s.resolve_confirmation(&token, true),
+                Err(SessionError::Stale)
+            );
+            flaky.fail_ui.store(false, Ordering::Relaxed);
+            assert!(matches!(
+                s.begin_task("draft a reply", TaskScope::DraftOnly),
+                Err(SessionError::Aborted(AbortReason::SafetyBlocked { .. }))
+            ));
+            assert_eq!(s.current_turn(), None);
+            assert_eq!(injected(&flaky.mock), send_plan()[..1]);
+        }
+    }
+
+    #[test]
+    fn a_failed_dismissal_on_privacy_change_is_reported_and_the_generation_still_advances() {
+        for (generation, current) in [(3, 3), (1, 1)] {
+            flaky_session!(flaky, driver, vad, s);
+            let turn = s
+                .begin_task("send Sam the notes", TaskScope::MayCommit)
+                .unwrap();
+            s.on_model_event(turn, burst("b1", send_plan())).unwrap();
+            flaky.fail_ui.store(true, Ordering::Relaxed);
+            assert!(matches!(
+                s.privacy_changed(generation),
+                Err(SessionError::Aborted(_))
+            ));
+            let older = (current != 1).then_some(1);
+            if let Some(older) = older {
+                assert_eq!(s.submit_frame(frame(1, older)), Err(SessionError::Stale));
+            }
+            assert_eq!(s.submit_frame(frame(2, current)), Ok(()));
+        }
     }
 
     #[test]
@@ -1086,7 +1236,8 @@ mod tests {
     #[test]
     fn events_from_no_task_an_earlier_turn_or_another_session_are_dropped() {
         session!(mock, driver, vad, s);
-        let mut other = Session::new(&driver, &vad, 1);
+        let mut other_driver = ScopedDriver::new(&mock);
+        let mut other = Session::new(&mut other_driver, &vad, 1);
         let foreign = other.begin_task("draft", TaskScope::MayCommit).unwrap();
         let move_ = || burst("b1", vec![ActionStep::Move { to: COMPOSE }]);
         assert_eq!(s.on_model_event(foreign, ink()), Err(SessionError::Stale));
