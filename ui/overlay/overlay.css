@@ -15,42 +15,6 @@ body {
   pointer-events: none;
 }
 
-#orb-pill {
-  position: fixed;
-  top: 10px;
-  left: 50%;
-  transform: translateX(-50%);
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 14px;
-  border-radius: 999px;
-  background: rgba(16, 18, 24, 0.82);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  backdrop-filter: blur(14px);
-  color: #f5f7fa;
-  font-size: 12px;
-  font-weight: 500;
-}
-
-.orb-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: #4ade80;
-  box-shadow: 0 0 10px rgba(74, 222, 128, 0.8);
-}
-
-#orb-pill[data-state="acting"] .orb-dot {
-  background: #38bdf8;
-  box-shadow: 0 0 12px rgba(56, 189, 248, 0.9);
-}
-
-#orb-pill[data-state="awaiting_confirmation"] .orb-dot {
-  background: #fbbf24;
-  box-shadow: 0 0 12px rgba(251, 191, 36, 0.95);
-}
-
 .floating-note,
 .checklist-card,
 .score-badge {

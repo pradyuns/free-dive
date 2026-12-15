@@ -24,7 +24,8 @@ globalThis.document = {
   createElement: () => new Element(),
   createElementNS: () => new Element(),
 };
-const { dispatchInkCommand, setDisplayOrigin } = await import("./overlay.js");
+await import("./overlay.js");
+const { freeDiveDispatch: dispatchInkCommand, freeDiveSetDisplayOrigin: setDisplayOrigin } = window;
 
 test("drawing and clearing a model id cannot replace or remove the ink layer", () => {
   dispatchInkCommand({ op: "draw_text", id: "layer", text: "hello" });
