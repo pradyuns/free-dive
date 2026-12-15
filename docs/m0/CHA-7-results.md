@@ -10,6 +10,17 @@ cargo run -p fd-daemon -- prefill report crates/fd-daemon/fixtures/live/cha7-*.j
 
 > **Don't use these figures for provider selection yet.** The review found that the runner credited some invalid clicks and could lose or misprice failed calls. The runner is fixed, but the committed traces predate the fix. Some checks can be redone from the traces and some can't; see [What the committed traces can re-check](#what-the-committed-traces-can-re-check). Figures marked **unavailable until rerun** need a new paid run with the fixed runner.
 
+## Strict re-check: Haiku 5.5 (fixed runner)
+
+After the review fixes, one small paid run re-checked the figure the provider recommendation depends on: Haiku's click accuracy under the fixed rule. The rule requires exactly one tool call holding one left single-click on target, and terminal completion evidence. The run used `prefill vision 3 anthropic:claude-haiku-5-5`, so 3 trials in each of the 3 conditions, 18 steps. It cost $0.015, and its trace is `crates/fd-daemon/fixtures/live/cha7-vision-haiku-strict-recheck.jsonl`.
+
+- **Accuracy:** 18 of 18 steps passed the fixed rule, 6 of 6 in each condition, including the stale stress case.
+- **Completion and cost:** every call had terminal completion and a known cost. No `invalid_tool_call` or `incomplete_response` occurred.
+- **Prefill readiness:** both paired warm-ups were ready before their completion was sent (`prefix_ready: true`, 0 overlapped), and both were cache hits. The stale warm-up was rejected as designed.
+- **Latency:** first-action validated-call medians were 967 ms post-speech, 896 ms with local preparation and 858 ms with prefill. At N = 2 these medians are noise, not a ranking.
+
+Sonnet and Nemotron weren't re-run, so their accuracy under the fixed rule is still **unavailable until rerun**.
+
 ## Summary
 
 - **Prefill caching works, but it did not shorten the first action in the paired cases.** With Anthropic, the warm-up cached the whole prefix (tools, system prompt and frame, about 6,970 tokens). In the paired cases, every completion read it back: 6 of 6 for Haiku and 4 of 4 for Sonnet. Median time to first token was 639 ms with prefill against 680 ms cold for Haiku, and 754 ms against 700 ms for Sonnet. These gaps are within noise at N = 4–6: Nemotron, which never hit the cache, showed a 62 ms gap in prefill's favour. Prefill added 16% (Haiku) and 14% (Sonnet) to the cost of each paired command. The traces don't record when each warm-up returned, so we can't tell whether a completion overlapped its warm-up. Whether any warm-up was ready when its completion was sent is **unavailable until rerun**. For now, don't enable paid prefill for the first action at this prefix size, but treat that as provisional.
