@@ -4,6 +4,7 @@ import FreeDiveMacCore
 
 private struct Observation {
     let start: UInt64
+    let preview: PausePreview?
     var cutNs: UInt64?
     var worst: UInt64 = 0
     var noSpeech = false
@@ -11,8 +12,8 @@ private struct Observation {
     var final: Final?
 }
 
-// No reference clock, utterance length or transcript enters this loop. Only the
-// shorter silence test differs. The production onset, noise and caps stay intact.
+// No reference clock, utterance length or transcript enters this loop. Only
+// endpoint500 shortens silence. The production onset, noise and caps stay intact.
 @MainActor
 private func listen(_ mode: Mode, next: () -> [Int16]) async throws -> Observation {
     #if compiler(>=6.2)
@@ -24,7 +25,8 @@ private func listen(_ mode: Mode, next: () -> [Int16]) async throws -> Observati
     var detector = SpeechEndpointer(startNs: 0)
     var stamp: UInt64 = 0
     let start = now()
-    var observation = Observation(start: start)
+    var observation = Observation(start: start, preview: mode == .adaptive ? PausePreview() : nil)
+    defer { observation.preview?.clear() }
     do {
         while true {
             let end = stamp + 20_000_000
@@ -39,6 +41,7 @@ private func listen(_ mode: Mode, next: () -> [Int16]) async throws -> Observati
                 return sum + amplitude * amplitude
             }
             detector.push(rms: sqrt(energy / 320), startNs: stamp, endNs: end)
+            observation.preview?.push(samples, start: start, end: end, voiced: detector.speechEndNs)
             stamp = end
             let fast = mode == .endpoint500 && detector.speechEndNs.map { end - $0 >= 500_000_000 } == true
             if detector.shouldStop(nowNs: end) || fast { break }
@@ -69,6 +72,11 @@ private func listen(_ mode: Mode, next: () -> [Int16]) async throws -> Observati
 }
 
 private struct EndpointRecord: Encodable {
+    let previews: [PreviewEvent]?
+    let previewErrors: Int?
+    let superseded: Int?
+    let speechEndToPreviewMs: Double?
+    let previewExact: Bool?
     let mode: String
     let phase: String
     let turn: String
@@ -89,7 +97,7 @@ private struct EndpointRecord: Encodable {
 
 @MainActor
 func compareEndpoints(_ mode: Mode, directory: URL, bridgePath: String) async throws {
-    let suite = try EndpointFixture.suite(directory: directory)
+    let suite = try EndpointFixture.suite(directory: directory, controls: mode == .adaptive)
     NSApplication.shared.setActivationPolicy(.prohibited)
     let bridge = try IntentBridge(path: bridgePath)
     defer { bridge.close() }
@@ -136,7 +144,14 @@ func compareEndpoints(_ mode: Mode, directory: URL, bridgePath: String) async th
         if proposal == nil && fixture.proposal != nil { unexpectedHolds += 1 }
         if !verified && proposal != nil { failedProposals += 1 }
         let reference = fixture.referenceNs.map { heard.start + $0 }
+        let last = heard.preview?.events.last(where: { $0.retractedMs == nil })
         let record = EndpointRecord(
+            previews: heard.preview?.events, previewErrors: heard.preview?.errors,
+            superseded: heard.preview?.superseded,
+            speechEndToPreviewMs: last.flatMap { event in
+                fixture.referenceNs.map { event.readyMs - ms($0) }
+            },
+            previewExact: last.map { normalized($0.text) == normalized(fixture.words) },
             mode: mode.rawValue, phase: index == 0 ? "first" : "later", turn: fixture.name,
             transcript: heard.final?.text, scope: scope, proposal: proposal, error: heard.error,
             falseEnd: early, exactIntent: exact, verified: verified,
@@ -160,5 +175,25 @@ func compareEndpoints(_ mode: Mode, directory: URL, bridgePath: String) async th
     print("mode=\(mode.rawValue) turns=\(records.count) verified=\(passed) falseEnds=\(falseEnds) "
           + "lostIntent=\(lost) recognitionErrors=\(errors) holds=\(holds) "
           + "unexpectedHolds=\(unexpectedHolds) failedProposals=\(failedProposals)")
+    if mode == .adaptive {
+        let events = records.flatMap { $0.previews ?? [] }
+        let retractions = events.filter { $0.retractedMs != nil }.count
+        let superseded = records.reduce(0) { $0 + ($1.superseded ?? 0) }
+        let errors = records.reduce(0) { $0 + ($1.previewErrors ?? 0) }
+        let exact = records.filter { $0.previewExact == true }.count
+        let speech = records.filter { $0.referenceEndMs != nil }.count
+        print("previews=\(events.count) retractions=\(retractions) superseded=\(superseded) "
+              + "previewErrors=\(errors) exactLastPreview=\(exact)/\(speech)")
+        // Score preview behavior separately. A correct preview cannot rescue a bad final.
+        for record in records {
+            let remaining = (record.previews ?? []).filter { $0.retractedMs == nil }
+            if let end = record.referenceEndMs {
+                guard remaining.count == 1, remaining[0].readyMs >= end, record.previewExact == true
+                else { throw Failure("missing, stale or incorrect preview on \(record.turn)") }
+            } else if record.previews?.isEmpty != true {
+                throw Failure("preview without speech")
+            }
+        }
+    }
     if passed != records.count { throw Failure("endpoint verification failed") }
 }

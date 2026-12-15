@@ -28,7 +28,7 @@ struct EndpointFixture {
     }
 
     @MainActor
-    static func suite(directory: URL) throws -> [Self] {
+    static func suite(directory: URL, controls: Bool) throws -> [Self] {
         var cache: [String: [Int16]] = [:]
         func voiced(_ words: String) throws -> [Int16] {
             if let samples = cache[words] { return samples }
@@ -42,14 +42,17 @@ struct EndpointFixture {
         }
         var cases = [Self]()
         func add(_ name: String, _ left: String, _ scope: String, _ proposal: Message? = nil,
-                 gap: Int = 0, then right: String = "", noisy: Bool = false, edit: Bool = false) throws {
+                 gap: Int = 0, then right: String = "", noisy: Bool = false,
+                 edit: Bool = false, last: String = "") throws {
             var pcm = [Int16](repeating: 0, count: 3200)
             pcm += try voiced(left)
-            if !right.isEmpty {
+            let suffixes = [right, last].filter { !$0.isEmpty }
+            for suffix in suffixes {
                 pcm += [Int16](repeating: 0, count: gap * 16)
-                pcm += try voiced(right)
+                pcm += try voiced(suffix)
             }
-            cases.append(Self(name: name, words: left + " " + right, scope: scope, proposal: proposal,
+            let words = ([left] + suffixes).joined(separator: " ")
+            cases.append(Self(name: name, words: words, scope: scope, proposal: proposal,
                               pcm: pcm, noisy: noisy, edit: edit))
         }
         let draft = Message(thread: "alice", body: "see you soon")
@@ -72,6 +75,16 @@ struct EndpointFixture {
         }
         cases.append(Self(name: "noiseOnly", words: "", scope: nil, proposal: nil,
                           pcm: [], noisy: true, edit: false))
+        if controls {
+            try add("shortPause", send, "prepare", gap: 260, then: "Do not send it")
+            try add("nearPreview", send, "prepare", gap: 340, then: "Do not send it")
+            try add("noisyNegation", send, "prepare", gap: 760, then: "Do not send it", noisy: true)
+            try add("lateNegation", send, "prepare", gap: 940, then: "Do not send it")
+            try add("lateDraft", "Draft a message to Alice", "prepare", draft,
+                    gap: 940, then: "saying see you soon")
+            try add("revisedAgain", send, "prepare", gap: 700, then: "Actually lunch today",
+                    last: "Do not send it")
+        }
         return cases
     }
 }
