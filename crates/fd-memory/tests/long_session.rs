@@ -1,7 +1,7 @@
 //! Simulated long session: a fake clock, synthetic frames and a mock provider rollover stand in
 //! for the live Mac scenario suite, so the run is deterministic and takes no wall-clock minutes.
 
-use fd_memory::{ContextError, FourTierMemory, WarmLedgerEntry};
+use fd_memory::{ActionOutcome, ContextError, FourTierMemory, ToolKind, WarmLedgerEntry};
 use fd_protocol::driver::CaptureFramePacket;
 use fd_protocol::geometry::{DisplayMetrics, LogicalRect};
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ const VAULT_KEYFRAMES: usize = 40;
 const VAULT_BYTES: usize = 2 * 1024 * 1024;
 const COLD_BYTES: usize = 4 * 1024;
 const GOAL: &str = "color-grade the interview clip and export it";
+const GOAL_BYTES: usize = 256;
 const BYTE_CAP: usize = HOT_BYTES + WARM_BYTES + VAULT_BYTES + COLD_BYTES + GOAL.len();
 
 /// Mock realtime provider whose connection drops and must be reseeded from memory.
@@ -57,15 +58,24 @@ fn frame(frame_id: u64, now_ms: u64, policy_generation: u64, seed: &mut u64) -> 
     }
 }
 
-fn action(n: u64) -> (String, Option<String>) {
+fn action(n: u64) -> (ToolKind, String, Option<String>) {
     match n % 4 {
-        0 => (format!("slider(\"Exposure\", {n})"), None),
-        1 => (format!("type_text(\"secret-{n}\")"), None),
+        0 => (ToolKind::Drag, format!("slider(\"Exposure\", {n})"), None),
+        1 => (
+            ToolKind::TypeText,
+            format!("type_text(\"secret-{n}\")"),
+            None,
+        ),
         2 => (
+            ToolKind::Click,
             format!("approve(nonce=nonce-{n})"),
             Some(format!("my code is pin-{n}")),
         ),
-        _ => ("click(420, 300)".into(), Some("next clip".into())),
+        _ => (
+            ToolKind::Click,
+            "click(420, 300)".into(),
+            Some("next clip".into()),
+        ),
     }
 }
 
@@ -90,9 +100,9 @@ fn assert_no_secrets(ctx: &str) {
 #[test]
 fn twelve_minute_session_with_rollovers_stays_bounded() {
     let mut mem = FourTierMemory::new(HOT_FRAMES, WARM_ENTRIES, VAULT_KEYFRAMES, VAULT_BYTES)
-        .with_byte_limits(HOT_BYTES, WARM_BYTES, COLD_BYTES);
+        .with_byte_limits(HOT_BYTES, WARM_BYTES, COLD_BYTES, GOAL_BYTES);
     mem.begin_session("session-a");
-    mem.set_active_goal(GOAL);
+    mem.set_active_goal("session-a", GOAL).unwrap();
 
     let mut provider = MockProvider::default();
     let (mut seed, mut generation, mut frame_id, mut actions) = (7u64, 1u64, 0u64, 0u64);
@@ -106,7 +116,10 @@ fn twelve_minute_session_with_rollovers_stays_bounded() {
             let late = frame(frame_id, now_ms, generation, &mut seed);
             generation += 1;
             mem.advance_policy_generation(generation);
-            assert!(!mem.push_hot_frame(late, true));
+            assert_eq!(
+                mem.push_hot_frame("session-a", late, true),
+                Err(ContextError::Stale)
+            );
             assert!(mem.hot_frames().is_empty());
             let old = gen1_keyframe.expect("keyframes archived before the change");
             assert_eq!(
@@ -124,7 +137,7 @@ fn twelve_minute_session_with_rollovers_stays_bounded() {
         let packet = frame(frame_id, now_ms, generation, &mut seed);
         let archive = frame_id % 10 == 0;
         let started = Instant::now();
-        assert!(mem.push_hot_frame(packet, archive));
+        mem.push_hot_frame("session-a", packet, archive).unwrap();
         push_times.push(started.elapsed());
         if archive {
             last_keyframe = Some(frame_id);
@@ -135,13 +148,20 @@ fn twelve_minute_session_with_rollovers_stays_bounded() {
 
         if now_ms % 2_000 == 0 {
             actions += 1;
-            let (action_summary, user_utterance) = action(actions);
-            mem.record_warm_event(WarmLedgerEntry {
-                elapsed_ms: now_ms,
-                app_name: "Premiere Pro".into(),
-                action_summary,
-                user_utterance,
-            });
+            let (tool, action_summary, user_utterance) = action(actions);
+            mem.record_warm_event(
+                "session-a",
+                generation,
+                WarmLedgerEntry {
+                    elapsed_ms: now_ms,
+                    app_name: "Premiere Pro".into(),
+                    tool,
+                    action_summary,
+                    outcome: ActionOutcome::Verified,
+                    user_utterance,
+                },
+            )
+            .unwrap();
         }
 
         if now_ms % 10_000 == 0
@@ -190,7 +210,7 @@ fn twelve_minute_session_with_rollovers_stays_bounded() {
     assert_eq!(provider.seeded_contexts.len(), 2);
     for ctx in &provider.seeded_contexts {
         assert!(ctx.contains(GOAL));
-        assert!(ctx.contains("type_text") && ctx.contains("approve"));
+        assert!(ctx.contains("type_text") && ctx.contains("drag"));
         assert_no_secrets(ctx);
     }
 

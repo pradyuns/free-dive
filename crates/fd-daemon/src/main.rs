@@ -21,6 +21,7 @@ async fn main() {
 
     let driver = MockOsDriver::default();
     let mut memory = FourTierMemory::default();
+    memory.begin_session("smoke");
     let vad_barge_in = AtomicBool::new(false);
 
     driver
@@ -35,7 +36,9 @@ async fn main() {
     let frame = driver
         .capture_frame(Some(LogicalPoint::new(420.0, 300.0)), &masks)
         .expect("capture frame");
-    memory.push_hot_frame(frame, true);
+    memory
+        .push_hot_frame("smoke", frame, true)
+        .expect("store smoke frame");
 
     // Simulate Gmail Send confirmation gate halting injection before any HID click fires.
     *driver.next_hit_label.lock().unwrap() = Some("Send".into());
