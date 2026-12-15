@@ -11,7 +11,7 @@ func checkReviewPanel() {
     let cancel = CGPoint(x: ApprovalCue.cancel.midX, y: ApprovalCue.cancel.midY)
     let outside = CGPoint(x: -10, y: -10)
 
-    func review(held: Bool = false, expected: ApprovalDecision,
+    func review(held: Bool = false, approveByTab: Bool = false, expected: ApprovalDecision,
                 exercise: (ReviewPanel, (UInt16, Bool) -> Void, (NSEvent.EventType, CGPoint) -> Void) -> Void) {
         var now: UInt64 = 1_000_000_000
         var decisions: [ApprovalDecision] = []
@@ -43,6 +43,12 @@ func checkReviewPanel() {
             key(48, true) // still held
             precondition(decisions.isEmpty)
             key(48, false)
+            if approveByTab {
+                key(48, true) // continuing to tab through a form
+                precondition(decisions.isEmpty)
+                key(48, false)
+                now += 300_000_000
+            }
         }
         exercise(panel, key, mouse)
         precondition(!panel.isVisible)
@@ -50,8 +56,8 @@ func checkReviewPanel() {
         precondition(decisions == [expected], "Unexpected review result: \(decisions)")
     }
 
-    review(held: true, expected: .simulated) { _, key, _ in key(48, true) }
-    review(expected: .simulated) { _, key, _ in key(48, true) }
+    review(held: true, approveByTab: true, expected: .simulated) { _, key, _ in key(48, true) }
+    review(approveByTab: true, expected: .simulated) { _, key, _ in key(48, true) }
     for code: UInt16 in [53, 0] {
         review(expected: .cancelled) { _, key, _ in key(code, true) }
     }
