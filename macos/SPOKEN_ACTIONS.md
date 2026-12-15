@@ -137,3 +137,13 @@ scores as a failure. No synthetic approval represents human consent.
 With both fixes in place, a Samantha dictation rerun verified 10/10 turns.
 First draft took 169 ms, the next eight took a median 174 ms and the final
 simulated send took 499 ms including the 310 ms wait.
+
+### Integration with deferred commitments
+
+The measurements above used “lunch tomorrow” for the message before the
+correction. With deferred-commitment detection enabled, “tomorrow” can
+qualify the send itself, so that turn was withheld and the combined run
+verified 9/10. The correction test now uses “lunch is ready” to establish
+a pending review before the switch to Alice. It still requires exact text,
+the intended conversation, no send on correction and one simulated send
+on the final turn. CI runs the transcript path without audio or permissions.

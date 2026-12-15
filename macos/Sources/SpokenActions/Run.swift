@@ -55,7 +55,7 @@ struct Turn {
 
 let turns = [
     Turn("draft", "Draft a message to Alice saying see you soon", "prepare", .drafted, "alice", "see you soon"),
-    Turn("beforeCorrection", "Send a message to Ben saying lunch tomorrow", "review", .reviewing, "ben", "lunch tomorrow"),
+    Turn("beforeCorrection", "Send a message to Ben saying lunch is ready", "review", .reviewing, "ben", "lunch is ready"),
     Turn("correction", "Draft a message to Alice saying lunch today", "prepare", .drafted, "alice", "lunch today"),
     Turn("changedThread", "Send a message to Alice saying good morning", "review", .stale, "ben", "", .changeThread),
     Turn("beforeCancel", "Send a message to Ben saying call me", "review", .reviewing, "ben", "call me"),

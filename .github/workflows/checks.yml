@@ -30,6 +30,8 @@ jobs:
       - run: swift run --package-path macos FreeDiveMacCoreTests
       - run: bash macos/Integration/PacedSpeech/build.sh check
       - run: python3 -B macos/Integration/PacedSpeech/test_evaluate.py
+      - run: cargo build --locked -p fd-safety --example spoken_intent
+      - run: swift run --package-path macos SpokenActions transcript target/debug/examples/spoken_intent
       - run: swift run --package-path macos FreeDiveSetupDemo --check
       - run: swift run --package-path macos FreeDiveMacHost --smoke-check
       - run: swift run --package-path macos FreeDiveMacHost --overlay-check
