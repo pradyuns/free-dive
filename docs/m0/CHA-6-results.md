@@ -65,6 +65,8 @@ From the end of the final command's speech. `tool call*` and `first token*` coun
 
 Frame age is **unavailable until rerun**: the traces do not show which frame the model used. `realtime summarize` still prints `frame_age_lb`, a lower bound from sending the newest frame before `response.created` to the validated call. That bound is skewed by when each provider sends `response.created`, so it does not compare providers.
 
+Both live and replayed summaries label `frame_mode` from the run IDs. Historical runs use `every-tick`. With `suppress-identical-refresh3`, `frame_age_lb` grows between refreshes even when every pixel is unchanged. A larger bound can simply reflect fewer sends. Compare this metric only within the same provider, frame mode and tick interval. Split `mixed` summaries by mode first.
+
 Correction rows: `Correct` and `Effect` are unavailable until rerun, because the correction's onset was provider-dependent. Their latencies are reproduced as recorded, but they are not a provider comparison. The correction started when each provider's first reply began. The traces do not record that time; the click runs put it near 0.7 s after speech end for gpt (its recognition time) and 1.7–1.9 s for Gemini.
 
 ### 1 frame per second (N = 10 per row)

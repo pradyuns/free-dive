@@ -373,6 +373,8 @@ pub struct Trial {
     correction_audio_ms: Option<u64>,
     /// Turns whose end of speech arrived since the last `response.created`.
     stopped: Vec<Turn>,
+    #[cfg(test)]
+    frame_ticks: usize,
     last_frame: Option<u64>,
     responses: HashMap<String, Response>,
     decided: bool,
@@ -403,6 +405,8 @@ impl Trial {
             correction_at: None,
             correction_audio_ms: None,
             stopped: Vec::new(),
+            #[cfg(test)]
+            frame_ticks: 0,
             last_frame: None,
             responses: HashMap::new(),
             decided: false,
@@ -819,6 +823,7 @@ pub struct Summary {
     /// newest frame sent before `response.created` arrived; the model may have used an older one.
     pub frame_age_lower_bound: Option<bench::Stats>,
     pub runs: usize,
+    pub suppression_runs: usize,
     pub no_tool_call: usize,
     pub wrong_target: usize,
     pub mille_hit: usize,
@@ -860,6 +865,10 @@ pub fn summarize(events: &[BenchEvent]) -> Summary {
     let mut s = Summary {
         bench: bench::summarize(events),
         runs: runs.len(),
+        suppression_runs: runs
+            .keys()
+            .filter(|id| id.contains(SUPPRESSION_TAG))
+            .count(),
         ..Default::default()
     };
     let [
@@ -989,6 +998,13 @@ impl fmt::Display for Summary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let ms = |ns: u64| ns as f64 / 1e6;
         let usd = |micro: u64| micro as f64 / 1e6;
+        let mode = match self.suppression_runs {
+            _ if self.runs == 0 => "unknown",
+            0 => "every-tick",
+            n if n == self.runs => SUPPRESSION_TAG,
+            _ => "mixed",
+        };
+        writeln!(f, "frame_mode={mode}")?;
         for (name, stats) in [
             ("session_setup", self.setup),
             ("recognition", self.recognition),
@@ -1094,13 +1110,19 @@ struct FrameCadence {
     suppress: bool,
 }
 
+const SUPPRESSION_TAG: &str = "suppress-identical-refresh3";
+
 impl FrameCadence {
+    fn from_args(args: &[String]) -> Result<Self, std::num::ParseIntError> {
+        Ok(Self {
+            interval_ms: arg_value(args, "--frame-ms").map_or(Ok(1000), |v| v.parse())?,
+            suppress: args.iter().any(|a| a == "--suppress-identical"),
+        })
+    }
+
     fn batch_id(self, nanos: u128) -> String {
         if self.suppress {
-            format!(
-                "{nanos:x}-suppress-identical-refresh3-{}ms",
-                self.interval_ms
-            )
+            format!("{nanos:x}-{SUPPRESSION_TAG}-{}ms", self.interval_ms)
         } else {
             format!("{nanos:x}")
         }
@@ -1241,6 +1263,10 @@ async fn stream(
                 }
             }
             _ = frames.tick(), if trial.ready => {
+                #[cfg(test)]
+                {
+                    trial.frame_ticks += 1;
+                }
                 if let Some(id) = feed.tick(cadence.suppress, &image, |item| send(&mut ws, item)).await? {
                     trial.frame_sent(now(), id);
                 }
@@ -1264,14 +1290,16 @@ async fn stream(
     Ok(ws)
 }
 
+fn arg_value(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
 /// `fd-daemon realtime [--models a,b] [--trials N] [--frame-ms MS] [--suppress-identical] [--max-usd USD] [--out DIR] [--raw]`
 pub async fn cli(args: Vec<String>) -> Result<(), Box<dyn Error>> {
-    let arg = |name: &str| {
-        args.iter()
-            .position(|a| a == name)
-            .and_then(|i| args.get(i + 1))
-            .cloned()
-    };
+    let arg = |name: &str| arg_value(&args, name);
     if args.first().map(String::as_str) == Some("summarize") {
         for path in &args[1..] {
             let events = bench::parse_jsonl(&std::fs::read_to_string(path)?)?;
@@ -1291,7 +1319,7 @@ pub async fn cli(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let key = std::env::var("OPENROUTER_API_KEY").map_err(|_| "set OPENROUTER_API_KEY")?;
     let slugs = arg("--models").unwrap_or_else(|| MODELS.map(|m| m.slug).join(","));
     let trials: u64 = arg("--trials").map_or(Ok(2), |v| v.parse())?;
-    let frame_ms: u64 = arg("--frame-ms").map_or(Ok(1000), |v| v.parse())?;
+    let cadence = FrameCadence::from_args(&args)?;
     let max_micro_usd = match arg("--max-usd") {
         None => 1_000_000,
         Some(v) => usd_to_micros(&v).ok_or("--max-usd must be a decimal USD amount")?,
@@ -1301,11 +1329,6 @@ pub async fn cli(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let audio_dir = out.join("audio");
     // Seeds repeat across runs; the batch keeps every run's IDs and files distinct.
     let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-    let suppress = args.iter().any(|a| a == "--suppress-identical");
-    let cadence = FrameCadence {
-        interval_ms: frame_ms,
-        suppress,
-    };
     let batch = cadence.batch_id(epoch.as_nanos());
     println!("batch {batch}");
     let mut spent = Some(0);
@@ -1363,7 +1386,8 @@ pub async fn cli(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         for task in ["click", "interrupt"] {
             let subset: Vec<_> = events.iter().filter(|e| e.task == task).cloned().collect();
             println!(
-                "{slug} task={task} frame_ms={frame_ms}\n{}",
+                "{slug} task={task} frame_ms={}\n{}",
+                cadence.interval_ms,
                 summarize(&subset)
             );
         }
@@ -1710,6 +1734,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn mixed_frame_modes_are_labelled_in_replayed_summaries() {
+        let mut events = click_trial(130., 108.).events;
+        let mut suppressed = events.clone();
+        for event in &mut suppressed {
+            event.run_id = "ff-suppress-identical-refresh3-333ms-mock-click-0".into();
+        }
+        events.extend(suppressed);
+        assert!(summarize(&events).to_string().contains("frame_mode=mixed"));
+    }
+
     #[tokio::test]
     async fn identical_frames_refresh_and_changes_always_send() {
         let a = image_item("A");
@@ -1783,6 +1818,13 @@ mod tests {
     }
 
     async fn mock_provider(plan: Plan) -> (Request, tokio::task::JoinHandle<Seen>) {
+        mock_provider_after_images(plan, 0).await
+    }
+
+    async fn mock_provider_after_images(
+        plan: Plan,
+        min_images: usize,
+    ) -> (Request, tokio::task::JoinHandle<Seen>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/", listener.local_addr().unwrap());
         let request = connect_request(&url, "test-key", &MODELS[1]).unwrap();
@@ -1795,6 +1837,7 @@ mod tests {
             };
             let mut script = plan.script.into_iter().peekable();
             let mut appends = 0;
+            let mut images = 0;
             while let Some(Ok(msg)) = ws.next().await {
                 let Message::Text(text) = msg else { continue };
                 let v: Value = serde_json::from_str(&text).unwrap();
@@ -1805,6 +1848,9 @@ mod tests {
                     let ready = json!({"type": "session.updated"});
                     ws.send(Message::text(ready.to_string())).await.unwrap();
                 }
+                if v["type"] == "conversation.item.create" {
+                    images += 1;
+                }
                 if v["type"] != "input_audio_buffer.append" {
                     continue;
                 }
@@ -1812,7 +1858,10 @@ mod tests {
                 if plan.drop_after == Some(appends) {
                     return seen; // drops the socket without a close handshake
                 }
-                while let Some((_, batch)) = script.next_if(|(n, _)| *n == appends) {
+                if images < min_images {
+                    continue;
+                }
+                while let Some((_, batch)) = script.next_if(|(n, _)| *n <= appends) {
                     for m in batch {
                         ws.send(Message::text(m.to_string())).await.unwrap();
                     }
@@ -1832,34 +1881,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn suppression_keeps_audio_and_records_only_wire_images() {
-        let plan = Plan {
-            ready_delay: Duration::ZERO,
-            script: vec![(20, reply("a", 130., 108.))],
-            drop_after: None,
-        };
-        let (request, server) = mock_provider(plan).await;
-        let trial = Trial::new("s".into(), 0, &CASES[0], &MODELS[1]);
-        let audio = [vec![1234i16; 10 * CHUNK]];
-        let cadence = FrameCadence {
-            interval_ms: 50,
-            suppress: true,
-        };
-        let trial = run_trial(request, &MODELS[1], trial, &audio, cadence, None).await;
-        let seen = server.await.unwrap();
-        let chunks = seen.appends();
-        assert!(chunks.len() >= 20);
-        for (i, (_, pcm)) in chunks.iter().take(20).enumerate() {
-            assert_eq!(pcm, &vec![if i < 10 { 0 } else { 1234 }; CHUNK]);
+    async fn cli_frame_modes_preserve_audio_and_count_wire_images() {
+        let opt_in = [
+            "--frame-ms".into(),
+            "50".into(),
+            "--suppress-identical".into(),
+        ];
+        for (args, interval_ms, stride, mode) in [
+            (&[][..], 1000, 1, "every-tick"),
+            (&opt_in[..], 50, 3, "suppress-identical-refresh3"),
+        ] {
+            let cadence = FrameCadence::from_args(args).unwrap();
+            assert_eq!(cadence.interval_ms, interval_ms);
+            let plan = Plan {
+                ready_delay: Duration::ZERO,
+                script: vec![(20, reply("a", 130., 108.))],
+                drop_after: None,
+            };
+            // Wait for a second send even if the mic runs ahead of the frame timer.
+            let (request, server) = mock_provider_after_images(plan, 2).await;
+            let trial = Trial::new(
+                format!("{}-mock-click-0", cadence.batch_id(1)),
+                0,
+                &CASES[0],
+                &MODELS[1],
+            );
+            let audio = [vec![1234i16; 10 * CHUNK]];
+            let trial = run_trial(request, &MODELS[1], trial, &audio, cadence, None).await;
+            let seen = server.await.unwrap();
+            let chunks = seen.appends();
+            assert!(chunks.len() >= 20);
+            for (i, (_, pcm)) in chunks.iter().take(20).enumerate() {
+                assert_eq!(pcm, &vec![if i < 10 { 0 } else { 1234 }; CHUNK]);
+            }
+            let images = seen
+                .messages
+                .iter()
+                .filter(|(_, v)| v["type"] == "conversation.item.create")
+                .count();
+            // The reply can race ticks. Use the number actually processed, independent
+            // of elapsed wall time or how many ticks ran while the reply was in flight.
+            assert!(images >= 2);
+            assert_eq!(images, trial.frame_ticks.div_ceil(stride), "{mode}");
+            let summary = summarize(&trial.events);
+            assert_eq!(summary.frames, images);
+            assert!(summary.to_string().contains(&format!("frame_mode={mode}")));
+            assert!(trial.done());
         }
-        let images = seen
-            .messages
-            .iter()
-            .filter(|(_, v)| v["type"] == "conversation.item.create")
-            .count();
-        assert!(images >= 2);
-        assert_eq!(summarize(&trial.events).frames, images);
-        assert!(trial.done());
     }
 
     #[tokio::test]
