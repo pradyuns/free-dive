@@ -176,6 +176,9 @@ pub struct Report {
     /// Dispatches after a denied or unresolved approval. Their attempts never count
     /// as successes or latency samples.
     pub invalid_dispatches: usize,
+    /// Effects seen in a prompted attempt before an approved approval was used by a
+    /// dispatch: after a denial, with no answer, or with no dispatch. Never a success.
+    pub unapproved_effects: usize,
     /// Approval waits, excluded from every latency above.
     pub human_wait_ns: u64,
 }
@@ -222,7 +225,8 @@ enum Approval {
 /// Latency samples come from succeeded steps only: step start to each milestone of the
 /// attempt that succeeded, minus approval waits that ended by then. Earlier failed
 /// attempts stay inside the measured time. An attempt succeeds only if it reached the
-/// effect with no `step_failed` and no invalid dispatch, in any event order.
+/// effect with no `step_failed`, no invalid dispatch and no unapproved effect, in any
+/// event order, and no approval prompt is left open.
 pub fn summarize(events: &[BenchEvent]) -> Report {
     // Grouped per attempt so events from another attempt can never reset this one's state.
     let mut by_step: BTreeMap<(&str, u32), BTreeMap<u32, Vec<&BenchEvent>>> = BTreeMap::new();
@@ -285,13 +289,21 @@ pub fn summarize(events: &[BenchEvent]) -> Report {
                             report.invalid_dispatches += 1;
                         }
                     },
-                    EventKind::EffectObserved {} => effect = true,
+                    EventKind::EffectObserved {} => match approval {
+                        Approval::NotRequired | Approval::Used => effect = true,
+                        _ => {
+                            invalid = true;
+                            report.unapproved_effects += 1;
+                        }
+                    },
                     EventKind::StepFailed { .. } => failed = true,
                     EventKind::Handoff {} => handed_off = true,
                     _ => {}
                 }
             }
-            if effect && !failed && !invalid {
+            // A prompt still open when the attempt ends means the attempt never completed.
+            let settled = matches!(approval, Approval::NotRequired | Approval::Used);
+            if effect && settled && !failed && !invalid {
                 succeeded_at = Some(reached);
             }
         }
@@ -321,13 +333,14 @@ impl fmt::Display for Report {
         let ms = |ns: u64| ns as f64 / 1e6;
         writeln!(
             f,
-            "steps={} first_try_successes={} retries={} prompts={} handoffs={} invalid_dispatches={} human_wait={:.1}ms (excluded from latencies)",
+            "steps={} first_try_successes={} retries={} prompts={} handoffs={} invalid_dispatches={} unapproved_effects={} human_wait={:.1}ms (excluded from latencies)",
             self.steps,
             self.first_try_successes,
             self.retries,
             self.prompts,
             self.handoffs,
             self.invalid_dispatches,
+            self.unapproved_effects,
             ms(self.human_wait_ns)
         )?;
         for (phase, all) in [
@@ -653,6 +666,74 @@ mod tests {
             );
             assert_eq!(report.later_steps[3], None);
         }
+    }
+
+    #[test]
+    fn effect_without_a_used_approval_is_flagged_not_credited() {
+        use EventKind::*;
+        let traces = [
+            // request, deny, effect
+            vec![
+                ev(0, 0, Observed {}),
+                ev(0, 10, ApprovalRequested {}),
+                ev(0, 20, ApprovalResolved { approved: false }),
+                ev(0, 30, EffectObserved {}),
+            ],
+            // request, effect, never answered
+            vec![
+                ev(0, 0, Observed {}),
+                ev(0, 10, ApprovalRequested {}),
+                ev(0, 30, EffectObserved {}),
+            ],
+            // dispatch, then request, deny, effect
+            vec![
+                ev(0, 0, Observed {}),
+                ev(0, 5, Dispatched {}),
+                ev(0, 10, ApprovalRequested {}),
+                ev(0, 20, ApprovalResolved { approved: false }),
+                ev(0, 30, EffectObserved {}),
+            ],
+            // approved but no dispatch used it before the effect
+            vec![
+                ev(0, 0, Observed {}),
+                ev(0, 10, ApprovalRequested {}),
+                ev(0, 20, ApprovalResolved { approved: true }),
+                ev(0, 30, EffectObserved {}),
+                ev(0, 40, Dispatched {}),
+            ],
+        ];
+        for events in traces {
+            let report = summarize(&events);
+            assert_eq!(report.unapproved_effects, 1, "{events:?}");
+            assert_eq!(
+                (report.first_try_successes, report.later_steps[3]),
+                (0, None)
+            );
+        }
+        // Unprompted steps and an approved, used approval still count.
+        let mut ok = green_attempt(0, 0);
+        ok.extend([
+            ev(0, 100, ApprovalRequested {}),
+            ev(0, 110, ApprovalResolved { approved: true }),
+            ev(0, 120, Dispatched {}),
+            ev(0, 130, EffectObserved {}),
+        ]);
+        let report = summarize(&ok);
+        assert_eq!(
+            (report.unapproved_effects, report.first_try_successes),
+            (0, 1)
+        );
+    }
+
+    #[test]
+    fn prompt_left_open_at_the_end_of_an_attempt_is_not_a_success() {
+        let mut events = green_attempt(0, 0);
+        events.push(ev(0, 50, EventKind::ApprovalRequested {}));
+        let report = summarize(&events);
+        assert_eq!(
+            (report.first_try_successes, report.later_steps[3]),
+            (0, None)
+        );
     }
 
     #[test]
