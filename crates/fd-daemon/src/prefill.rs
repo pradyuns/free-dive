@@ -878,6 +878,10 @@ fn frame_moves(seed: u64) -> bool {
     vision_case(seed).name == "name"
 }
 
+fn vision_run_id(batch: &str, condition: Condition, provider: &str, trial: u32) -> String {
+    format!("{batch}/{}-{provider}-{trial}", condition.name())
+}
+
 fn session_id(salt: u64, condition: Condition, trial: u32) -> u64 {
     let mut h = DefaultHasher::new();
     (salt, condition.name(), trial).hash(&mut h);
@@ -996,6 +1000,7 @@ fn record_step(
 
 async fn vision_trial(
     live: &Live,
+    batch: &str,
     condition: Condition,
     trial: u32,
     salt: u64,
@@ -1011,7 +1016,7 @@ async fn vision_trial(
     };
     let mut trace = Trace {
         events,
-        run_id: format!("{}-{}-{trial}", condition.name(), live.provider.label()),
+        run_id: vision_run_id(batch, condition, &live.provider.label(), trial),
         task: format!("{}:{}", condition.name(), live.provider.label()),
         seed: u64::from(trial),
         origin: Instant::now(),
@@ -1155,6 +1160,7 @@ async fn run_vision(
         .cloned()
         .map(Live::new)
         .collect::<Result<Vec<_>, _>>()?;
+    let batch = bench::batch_id();
     let salt = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1164,7 +1170,7 @@ async fn run_vision(
         for condition in CONDITIONS {
             for live in &lives {
                 check_budget(events)?;
-                if let Err(e) = vision_trial(live, condition, trial, salt, events).await {
+                if let Err(e) = vision_trial(live, &batch, condition, trial, salt, events).await {
                     eprintln!(
                         "{} {} trial {trial}: {e}",
                         condition.name(),
@@ -1284,6 +1290,7 @@ async fn run_stt(
     let audio = synthesize()?;
     let key = env_key("OPENROUTER_API_KEY")?;
     let http = http_client()?;
+    let batch = bench::batch_id();
     for trial in 0..trials {
         for spec in specs {
             let (model, endpoint) = spec.split_once('@').unwrap_or((spec, ""));
@@ -1292,7 +1299,7 @@ async fn run_stt(
                 check_budget(events)?;
                 let mut trace = Trace {
                     events: &mut *events,
-                    run_id: format!("{task}/{}/{trial}", case.name),
+                    run_id: format!("{batch}/{task}/{}/{trial}", case.name),
                     task: task.clone(),
                     seed: u64::from(trial),
                     origin: Instant::now(),
@@ -1355,6 +1362,28 @@ async fn run_stt(
     Ok(())
 }
 
+/// Joins trace files, refusing any run that appears in more than one, so separate trials
+/// can never be merged into one.
+fn merge_traces(files: Vec<(&str, Vec<BenchEvent>)>) -> Result<Vec<BenchEvent>, String> {
+    let mut owner: BTreeMap<String, &str> = BTreeMap::new();
+    let mut all = Vec::new();
+    for (file, events) in files {
+        for e in &events {
+            match owner.get(&e.run_id) {
+                Some(&first) if first != file => {
+                    return Err(format!("run {} is in both {first} and {file}", e.run_id));
+                }
+                Some(_) => {}
+                None => {
+                    owner.insert(e.run_id.clone(), file);
+                }
+            }
+        }
+        all.extend(events);
+    }
+    Ok(all)
+}
+
 const USAGE: &str = "usage: fd-daemon prefill vision <trials> <anthropic:MODEL | openrouter:MODEL@TAG[+mille]>...\n\
                      \x20      fd-daemon prefill stt <trials> <MODEL[@TAG]>...\n\
                      \x20      fd-daemon prefill report <trace.jsonl>...";
@@ -1383,12 +1412,13 @@ pub async fn cli(args: &[String]) -> Result<(), String> {
             ("stt", run_stt(trials()?, specs, &mut events).await)
         }
         Some("report") => {
-            let mut events = Vec::new();
+            let mut files = Vec::new();
             for path in &args[1..] {
                 let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-                events.extend(bench::parse_jsonl(&text).map_err(|e| format!("{path}: {e}"))?);
+                let events = bench::parse_jsonl(&text).map_err(|e| format!("{path}: {e}"))?;
+                files.push((path.as_str(), events));
             }
-            print_report(&events);
+            print_report(&merge_traces(files)?);
             return Ok(());
         }
         _ => return Err(USAGE.into()),
@@ -2044,6 +2074,27 @@ event: message_delta",
         );
         let stale = cache_report(&part(prefill, true));
         assert_eq!((stale.attempted, stale.stale), (2, 2));
+    }
+
+    #[test]
+    fn two_batches_of_the_same_trials_never_share_a_run_id() {
+        let label = anthropic().label();
+        let (a, b) = (bench::batch_id(), bench::batch_id());
+        let id = |batch: &str| vision_run_id(batch, Condition::Prefill, &label, 0);
+        assert_ne!(id(&a), id(&b));
+        let step = |batch: &str| ev(&id(batch), 0, EventKind::SpeechEnd {});
+        assert_eq!(bench::summarize(&[step(&a), step(&b)]).steps, 2);
+    }
+
+    #[test]
+    fn report_refuses_a_run_id_found_in_two_files() {
+        let sonnet =
+            bench::parse_jsonl(include_str!("../fixtures/live/cha7-vision-sonnet.jsonl")).unwrap();
+        let stt = bench::parse_jsonl(include_str!("../fixtures/live/cha7-stt.jsonl")).unwrap();
+        let merged = merge_traces(vec![("sonnet", sonnet.clone()), ("stt", stt.clone())]);
+        assert_eq!(merged.unwrap().len(), sonnet.len() + stt.len());
+        let twice = merge_traces(vec![("a", sonnet.clone()), ("b", sonnet)]).unwrap_err();
+        assert!(twice.contains("both a and b"), "{twice}");
     }
 
     #[test]

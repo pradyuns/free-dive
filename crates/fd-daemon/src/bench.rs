@@ -374,15 +374,20 @@ impl fmt::Display for Report {
     }
 }
 
-/// Click a seeded target per step through the real executor and the mock driver.
-/// The model is not involved yet, so `first_token` is stamped right after observing.
-pub fn run_mock(seeds: std::ops::Range<u64>, steps_per_run: u32) -> Vec<BenchEvent> {
+/// A namespace unique to one benchmark invocation. Seeds and trial numbers repeat across
+/// invocations, so every `run_id` starts with one of these.
+pub fn batch_id() -> String {
     static BATCHES: AtomicU64 = AtomicU64::new(0);
-    // Seeds repeat across invocations; a per-invocation namespace keeps their runs distinct.
     let epoch_ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let batch = format!("{epoch_ns:x}-{}", BATCHES.fetch_add(1, Ordering::Relaxed));
+    format!("{epoch_ns:x}-{}", BATCHES.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Click a seeded target per step through the real executor and the mock driver.
+/// The model is not involved yet, so `first_token` is stamped right after observing.
+pub fn run_mock(seeds: std::ops::Range<u64>, steps_per_run: u32) -> Vec<BenchEvent> {
+    let batch = batch_id();
     let mut events = Vec::new();
     for seed in seeds {
         let driver = MockOsDriver::default();
