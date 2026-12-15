@@ -15,7 +15,7 @@ private final class Inputs: ListeningInputs {
         var tick: (@Sendable () -> Void)?
         var changed: (@Sendable () -> Void)?
         var audio: AudioReceiver?
-        var time: UInt64 = 24_000_000
+        var time: UInt64 = 0
         var point: CGPoint? = CGPoint(x: -12, y: 90)
         var stops = 0
         var owner: UUID?
@@ -64,9 +64,12 @@ private final class Recorder: ListeningSink {
         var attempts = 0
     }
     let state = Box(State())
+    let onCancel: @Sendable () -> Void
     let beforeCommit: @Sendable () -> Void
     let failure: ListeningFailure?
-    init(failure: ListeningFailure? = nil, beforeCommit: @escaping @Sendable () -> Void = {}) {
+    init(failure: ListeningFailure? = nil, onCancel: @escaping @Sendable () -> Void = {},
+         beforeCommit: @escaping @Sendable () -> Void = {}) {
+        self.onCancel = onCancel
         self.failure = failure
         self.beforeCommit = beforeCommit
     }
@@ -81,7 +84,10 @@ private final class Recorder: ListeningSink {
         }
         if !accepted { throw .cancelled }
     }
-    func cancel() { state.update { $0.cancelled += 1; $0.approval = false } }
+    func cancel() {
+        onCancel()
+        state.update { $0.cancelled += 1; $0.approval = false }
+    }
     func close() { state.update { $0.closed += 1 } }
 }
 
@@ -110,6 +116,57 @@ func checkListeningSession() {
         session.stop()
         worker.sync {}
         precondition(sink.state.current.closed == 1)
+    }
+
+    // No first callback, or a stopped tap after valid silent PCM. A nil
+    // pointer and a suspended worker must not delay approval invalidation.
+    for startedAudio in [false, true] {
+        let source = Inputs()
+        let record = Recorder(onCancel: {
+            let state = source.state.current
+            precondition(state.audio != nil && state.tick != nil && state.stops == 0)
+        })
+        let live = make(source, record, identity: true)
+        source.state.update { $0.time = 10_000_000_000; $0.point = nil }
+        precondition(live.start())
+        let tick = source.state.current.tick!, audio = source.state.current.audio!
+        if startedAudio {
+            for _ in 0..<50 {
+                let stamp = source.state.current.time
+                source.state.update { $0.time += 20_000_000 }
+                audio(stamp, Array(repeating: 0, count: 320))
+                tick()
+                worker.sync {}
+            }
+            precondition(record.state.current.samples.count == 50)
+        }
+        worker.suspend()
+        source.state.update { $0.time += 319_999_999 }
+        tick()
+        precondition(live.running && record.state.current.approval)
+        source.state.update { $0.time += 1 }
+        tick()
+        precondition(!live.running && live.failure == .discontinuity && !record.state.current.approval)
+        precondition(source.state.current.audio == nil && source.state.current.tick == nil)
+        tick()
+        audio(source.state.current.time, frame)
+        live.stop()
+        precondition(record.state.current.cancelled == 1 && source.state.current.stops == 1)
+        worker.resume()
+        worker.sync {}
+        precondition(record.state.current.closed == 1)
+    }
+
+    for late in [false, true] {
+        let source = Inputs(), record = Recorder()
+        let live = make(source, record, identity: true)
+        source.state.update { $0.time = 10_000_000_000 }
+        precondition(live.start())
+        if late { source.state.update { $0.time += 320_000_000 } }
+        source.state.current.audio!(late ? source.state.current.time : 0, frame)
+        precondition(live.failure == (late ? .discontinuity : .clock) && !record.state.current.approval)
+        worker.sync {}
+        precondition(record.state.current.samples.isEmpty)
     }
 
     let shared = Inputs()
@@ -148,7 +205,7 @@ func checkListeningSession() {
     }
 
     let input = Inputs(), sink = Recorder()
-    let session = make(input, sink)
+    let session = make(input, sink, voice: false)
     precondition(session.start())
     let tick = input.state.current.tick!
     input.state.update { $0.point = nil }
@@ -243,6 +300,7 @@ func checkListeningSession() {
         audio(0, frame)
         for loss in losses {
             stamp += 20_000_000 + loss
+            source.state.update { $0.time = ticks(UInt64(stamp)) }
             audio(ticks(UInt64(stamp)), frame)
         }
         precondition(live.failure == .discontinuity && !record.state.current.approval)
@@ -256,9 +314,11 @@ func checkListeningSession() {
         precondition(live.start())
         let audio = source.state.current.audio!
         for stamp in [1_300_000, 21_637_500, 41_637_500] {
+            source.state.update { $0.time = ticks(UInt64(stamp)) }
             audio(ticks(UInt64(stamp)), frame)
             precondition(live.running)
         }
+        source.state.update { $0.time = ticks(62_575_000) }
         audio(ticks(62_575_000), frame)
         precondition(live.failure == .discontinuity && !record.state.current.approval)
     }
@@ -266,6 +326,7 @@ func checkListeningSession() {
     for ahead in [300_000, 400_000, 4_000_000] {
         let source = Inputs(), record = Recorder()
         let live = make(source, record)
+        source.state.update { $0.time = ticks(1_000_000_000) }
         precondition(live.start())
         source.state.current.audio!(ticks(1_000_000_000 + UInt64(ahead)), frame)
         precondition(ahead == 300_000 ? live.running : live.failure == .clock)
@@ -277,10 +338,40 @@ func checkListeningSession() {
     precondition(overlap.start())
     splice.state.current.audio!(0, Array(frame.prefix(160)))
     let tail = Array(repeating: Int16(2), count: 160)
+    splice.state.update { $0.time = ticks(8_000_000) }
     splice.state.current.audio!(ticks(8_000_000), Array(frame.prefix(32)) + tail)
     worker.sync {}
     precondition(joined.state.current.samples == [.pcm(0, Array(frame.prefix(160)) + tail)])
     overlap.stop()
+
+    // A 2 ms overlap needs matching samples and an integral sample offset.
+    for aligned in [false, true] {
+        let source = Inputs(), record = Recorder()
+        let live = make(source, record, identity: true)
+        precondition(live.start())
+        let audio = source.state.current.audio!
+        audio(0, frame)
+        source.state.update { $0.time = 18_000_000 }
+        audio(aligned ? 18_000_000 : 17_999_999, aligned ? tail : frame)
+        precondition(live.failure == .discontinuity && !record.state.current.approval)
+    }
+
+    // Two half frames. The second stamp forces a positive grid correction
+    // of 1,000 ns, but the first sample still belongs to the original grid.
+    do {
+        let source = Inputs(), record = Recorder()
+        let live = make(source, record, identity: true)
+        precondition(live.start())
+        let audio = source.state.current.audio!
+        audio(0, Array(frame.prefix(160)))
+        source.state.update { $0.time = 10_601_084 }
+        audio(10_601_084, tail + frame)
+        worker.sync {}
+        precondition(record.state.current.samples == [
+            .pcm(0, Array(frame.prefix(160)) + tail), .pcm(20_001_000, frame)
+        ])
+        live.stop()
+    }
 
     // Loss must revoke an armed decision even with the serial worker stalled.
     for (time, count, reason) in [(50_000_000, 320, ListeningFailure.discontinuity),
@@ -292,10 +383,15 @@ func checkListeningSession() {
         precondition(live.start())
         worker.suspend()
         let audio = source.state.current.audio!
+        source.state.update { $0.time = ticks(50_000_000) }
         audio(ticks(10_000_000), frame)
         audio(ticks(UInt64(time)), Array(repeating: 1, count: count))
         if live.running {
-            for n in 2...16 { audio(ticks(10_000_000 + UInt64(n) * 20_000_000), frame) }
+            for n in 2...16 {
+                let stamp = ticks(10_000_000 + UInt64(n) * 20_000_000)
+                source.state.update { $0.time = stamp }
+                audio(stamp, frame)
+            }
         }
         precondition(live.failure == reason && !record.state.current.approval)
         precondition(source.state.current.audio == nil)
@@ -316,10 +412,10 @@ func checkListeningSession() {
     }
 
     let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
-    let blocked = Inputs(), slow = Recorder {
+    let blocked = Inputs(), slow = Recorder(beforeCommit: {
         entered.signal()
         precondition(resume.wait(timeout: .now() + 5) == .success)
-    }
+    })
     let live = make(blocked, slow)
     precondition(live.start())
     blocked.state.current.audio!(0, frame + frame)
@@ -340,7 +436,7 @@ func checkListeningSession() {
 
     // Exercise the real timer with a stationary fake pointer while main waits.
     let polls = DispatchSemaphore(value: 0)
-    let timerSink = Recorder { polls.signal() }
+    let timerSink = Recorder(beforeCommit: { polls.signal() })
     let timerInputs = Inputs()
     let timer = ListeningSession(app: "Fixture", provider: "Offline", inputs: timerInputs, sink: timerSink)
     precondition(timer.start() && timerInputs.state.current.audio == nil)

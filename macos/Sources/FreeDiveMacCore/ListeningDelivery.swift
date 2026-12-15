@@ -34,7 +34,10 @@ final class ListeningDelivery: @unchecked Sendable {
     private let inputs: any ListeningInputs
     private let required: Set<ListeningPermission>
     private var ended = false
-    private var enabled = false
+    private var enabledAt: UInt64?
+    // 4096 samples at 16 kHz take 256 ms. Allow 64 ms for scheduling.
+    private static let audioTimeout: UInt64 = 320_000_000
+    private var lastAudioArrival: UInt64?
     private var reason: ListeningFailure?
     private var cancelTimer: ListeningSession.CancelTimer?
     private var pending = 0
@@ -50,7 +53,7 @@ final class ListeningDelivery: @unchecked Sendable {
         self.required = required
     }
 
-    var active: Bool { lock.withLock { enabled && !ended } }
+    var active: Bool { lock.withLock { enabledAt != nil && !ended } }
     var stopped: Bool { lock.withLock { ended } }
     var failure: ListeningFailure? { lock.withLock { reason } }
 
@@ -59,11 +62,30 @@ final class ListeningDelivery: @unchecked Sendable {
         return !stopped
     }
 
-    func enable() -> Bool {
+    func enable(now: UInt64) -> Bool {
         lock.withLock {
-            enabled = !ended
-            return enabled
+            guard !ended else { return false }
+            enabledAt = now
+            if required.contains(.microphone) { lastAudioArrival = now }
+            return true
         }
+    }
+
+    // Host arrival time, independent of stamp jitter, PCM amplitude and worker progress.
+    private func audioExpired(now: UInt64) -> Bool {
+        guard let lastAudioArrival, now >= lastAudioArrival else { return false }
+        return now - lastAudioArrival >= Self.audioTimeout
+    }
+
+    func checkAudioDeadline(now: UInt64) -> Bool {
+        lock.lock()
+        guard !ended else { lock.unlock(); return false }
+        if audioExpired(now: now) {
+            finishLocked(.discontinuity)
+            return false
+        }
+        lock.unlock()
+        return true
     }
 
     func install(_ cancel: @escaping ListeningSession.CancelTimer) {
@@ -100,7 +122,7 @@ final class ListeningDelivery: @unchecked Sendable {
 
     func pointer(_ time: UInt64, _ point: CGPoint, now: UInt64) {
         lock.withLock {
-            guard enabled, !ended, plausible(time, now: now),
+            guard enabledAt != nil, !ended, plausible(time, now: now),
                   point.x.isFinite, point.y.isFinite,
                   lastPointer.map({ time > $0 }) ?? true else { return }
             lastPointer = time
@@ -120,13 +142,16 @@ final class ListeningDelivery: @unchecked Sendable {
 
     func audio(_ time: UInt64, _ data: [Int16], now: UInt64) {
         lock.lock()
-        guard enabled, !ended else { lock.unlock(); return }
-        guard plausible(time, now: now) else { finishLocked(.clock); return }
+        guard let enabledAt, !ended else { lock.unlock(); return }
+        // A late callback must not revive capture between poll ticks.
+        guard !audioExpired(now: now) else { finishLocked(.discontinuity); return }
+        guard time >= enabledAt, plausible(time, now: now) else { finishLocked(.clock); return }
         guard data.count <= 4096, pending < 16 else { finishLocked(.overflow); return }
         guard let frames = packets.append(time, data) else {
             finishLocked(.discontinuity)
             return
         }
+        lastAudioArrival = now
         if !frames.isEmpty {
             pending += 1
             worker.async { [self] in

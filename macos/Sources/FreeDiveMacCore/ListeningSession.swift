@@ -104,11 +104,12 @@ public final class ListeningSession {
                 return false
             }
         }
-        guard delivery.checkPermissions(), delivery.enable() else { return false }
+        guard delivery.checkPermissions(), delivery.enable(now: clock.now) else { return false }
         let cancel = schedule { [weak delivery, inputs, clock] in
             guard let delivery, delivery.active, delivery.checkPermissions() else { return }
             let time = clock.now
-            guard let point = inputs.pointer(), delivery.checkPermissions() else { return }
+            guard delivery.checkAudioDeadline(now: time),
+                  let point = inputs.pointer(), delivery.checkPermissions() else { return }
             delivery.pointer(time, point, now: clock.now)
         }
         delivery.install(cancel)
