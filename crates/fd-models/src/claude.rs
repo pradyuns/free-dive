@@ -12,9 +12,9 @@
 //!   864-point region. A Retina display is fine once the host has resampled.
 //! - The provider must take that image unresized: at most 2576 px per edge and 4784
 //!   28 px patches. A 2560x1440-point display fits; 2560x1600 does not and is refused.
-//! - Each `Proposal` names the frame its turn was built on. The session discards a turn
-//!   only when the policy generation changes, not when a newer frame arrives under the same
-//!   policy. Before dispatch, the host revalidates each target against its latest frame.
+//! - Each `Proposal` names the frame and policy generation its turn was built on. A newer
+//!   frame under the same policy does not discard a turn. Before dispatch, the host drops
+//!   proposals from an older generation and revalidates each target against its latest frame.
 
 use crate::{
     ModelSession, ModelSessionError, VisionSttConfig, decode_ink_tool_call,
@@ -263,7 +263,10 @@ impl Stream {
     fn event(&mut self, e: &Value) {
         let index = e["index"].as_u64();
         let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
-        let kind = e["type"].as_str().unwrap_or_default();
+        // An event without a string type is malformed, not an unknown type.
+        let Some(kind) = e["type"].as_str() else {
+            return self.malformed("event without a type");
+        };
         let content = kind.starts_with("content_block_");
         if (content || matches!(kind, "message_delta" | "message_stop")) && !self.started {
             self.malformed("event before message_start");
@@ -298,12 +301,12 @@ impl Stream {
                     }
                     _ => Block::Dropped,
                 };
-                // A second start for an index would replace a block already read.
+                // Indices count up from 0: a repeat would replace a block, a gap means a lost one.
                 match index {
-                    Some(i) if !self.blocks.contains_key(&i) => {
+                    Some(i) if i == self.blocks.len() as u64 => {
                         self.blocks.insert(i, (block, false));
                     }
-                    _ => self.malformed("content block started twice or without an index"),
+                    _ => self.malformed("content block out of order"),
                 }
             }
             "content_block_delta" => {
@@ -333,12 +336,13 @@ impl Stream {
             },
             "message_delta" => {
                 // There may be several; one without a stop reason keeps the earlier one.
-                match (e["delta"]["stop_reason"].as_str(), &self.stop_reason) {
-                    (Some(new), Some(old)) if new != old => {
+                match (&e["delta"]["stop_reason"], &self.stop_reason) {
+                    (Value::Null, _) => {}
+                    (Value::String(new), Some(old)) if new != old => {
                         self.malformed("conflicting stop reasons");
                     }
-                    (Some(new), _) => self.stop_reason = Some(new.into()),
-                    (None, _) => {}
+                    (Value::String(new), _) => self.stop_reason = Some(new.clone()),
+                    _ => self.malformed("stop reason is not a string"),
                 }
                 self.add_usage(&e["usage"]);
                 self.usage.final_usage = true;
@@ -353,7 +357,9 @@ impl Stream {
                 self.error.get_or_insert(why);
                 self.ended = true;
             }
-            // Pings, and event types added to the API later, which change no block.
+            // A content-level event we don't know could change a block.
+            _ if content || index.is_some() => self.malformed("unknown content event"),
+            // Pings, and event types added to the API later outside the content.
             _ => {}
         }
     }
@@ -386,6 +392,9 @@ pub struct Proposal {
     /// The frame the turn was built on. A newer frame under the same policy does not discard
     /// the turn, so the host revalidates targets against its latest frame before dispatch.
     pub source_frame_id: u64,
+    /// The policy generation of that frame. A newer generation may reuse a frame id, so the
+    /// host identifies the observation by both and drops proposals from an older generation.
+    pub policy_generation: u64,
     pub event: ModelOutputEvent,
 }
 
@@ -602,6 +611,7 @@ impl ClaudeSession {
                     self.proposals.push(Proposal {
                         tool_use_id: None,
                         source_frame_id: frame_id,
+                        policy_generation,
                         event: ModelOutputEvent::NoOpChatterIgnored,
                     });
                 }
@@ -631,6 +641,7 @@ impl ClaudeSession {
                             self.proposals.push(Proposal {
                                 tool_use_id: Some(id.clone()),
                                 source_frame_id: frame_id,
+                                policy_generation,
                                 event,
                             });
                             ("dispatched; no result reported".to_owned(), false)
@@ -1530,6 +1541,17 @@ mod tests {
             s.push_frame(&frame(2, 2)),
             Err(ModelSessionError::Stale(_))
         ));
+        // Frame 3 under generation 2 is told apart from any frame 3 under generation 1.
+        let (turn, _) = s.begin_turn("Click the first contact.").unwrap();
+        let reply = tool_reply(&[("toolu_gen2", "execute_action_burst", &click_args(1., 1.))]);
+        feed(&mut s, turn, reply.as_bytes());
+        s.finish(turn).unwrap();
+        let sources: Vec<_> = s
+            .drain_proposals()
+            .iter()
+            .map(|p| (p.source_frame_id, p.policy_generation))
+            .collect();
+        assert_eq!(sources, vec![(3, 2)]);
     }
 
     #[test]
@@ -1546,6 +1568,7 @@ mod tests {
             vec![Proposal {
                 tool_use_id: Some("toolu_fixture_click".into()),
                 source_frame_id: 1,
+                policy_generation: 1,
                 event: click_burst("toolu_fixture_click"),
             }]
         );
@@ -1775,6 +1798,26 @@ mod tests {
             ),
             pre_delta(vec![json!({"type": "content_block_start",
                 "content_block": {"type": "text", "text": ""}})]),
+            // A gap in block indices: a whole block was lost.
+            base.replace(r#""index":0"#, r#""index":1"#),
+            pre_delta(vec![
+                start(2, "toolu_after_gap"),
+                args(2, &click_args(10., 10.)),
+                stop(2),
+            ]),
+            // Events whose type is missing or not a string, or data that is not an event.
+            pre_delta(vec![
+                json!({"index": 0, "delta": {"type": "input_json_delta", "partial_json": ""}}),
+            ]),
+            pre_delta(vec![json!({"type": 7})]),
+            pre_delta(vec![json!(5)]),
+            pre_delta(vec![json!([])]),
+            pre_delta(vec![Value::Null]),
+            // Unknown content-level events could change a block.
+            pre_delta(vec![json!({"type": "content_block_annotate", "index": 0})]),
+            pre_delta(vec![json!({"type": "mystery", "index": 0})]),
+            // A stop reason that is not a string.
+            before("event: message_stop", vec![final_delta(json!(["refusal"]))]),
             // A second start for index 0 would replace the terminated call.
             pre_delta(vec![
                 start(0, "toolu_other"),
@@ -1823,10 +1866,14 @@ mod tests {
             }
         }
 
-        // A later message_delta without a stop reason keeps the earlier one.
+        // A later message_delta without a stop reason keeps the earlier one, and an unknown
+        // event type outside the content is ignored.
         let mut s = session();
         let (turn, _) = s.begin_turn("Click the first contact.").unwrap();
-        let extra = before("event: message_stop", vec![final_delta(Value::Null)]);
+        let extra = before(
+            "event: message_stop",
+            vec![final_delta(Value::Null), json!({"type": "mystery"})],
+        );
         feed(&mut s, turn, extra.as_bytes());
         s.finish(turn).unwrap();
         assert_eq!(s.drain_events(), vec![click_burst("toolu_fixture_click")]);
