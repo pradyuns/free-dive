@@ -1,7 +1,8 @@
+import CoreAudio
 import Foundation
 import FreeDiveMacCore
 
-private final class Box<Value>: @unchecked Sendable {
+final class Box<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Value
     init(_ value: Value) { self.value = value }
@@ -15,6 +16,8 @@ private final class Inputs: ListeningInputs {
         var tick: (@Sendable () -> Void)?
         var changed: (@Sendable () -> Void)?
         var audio: AudioReceiver?
+        var report: (@Sendable (ListeningFailure) -> Void)?
+        var cleanup: (@Sendable () -> Void)?
         var time: UInt64 = 0
         var point: CGPoint? = CGPoint(x: -12, y: 90)
         var stops = 0
@@ -47,6 +50,11 @@ private final class Inputs: ListeningInputs {
             throw CancellationError()
         }
     }
+    func startMicrophone(_ id: UUID, _ receive: @escaping AudioReceiver,
+                         onFailure: @escaping @Sendable (ListeningFailure) -> Void) throws {
+        try startMicrophone(id, receive)
+        state.update { if $0.owner == id { $0.report = onFailure } }
+    }
     func stop(_ id: UUID) {
         state.update {
             guard $0.owner == id else { return }
@@ -54,7 +62,40 @@ private final class Inputs: ListeningInputs {
             $0.owner = nil
             $0.changed = nil
             $0.audio = nil
+            $0.report = nil
+            // Gate callbacks first. Cleanup only enqueues work, even when
+            // stop was called by the converter itself.
+            $0.cleanup?()
+            $0.cleanup = nil
         }
+    }
+}
+
+// Synthetic adapter. Only queue touches converter after initialization.
+private final class PCMWorker: @unchecked Sendable {
+    let queue = DispatchQueue(label: "test.converter")
+    private let converter: ListeningPCMConverter
+
+    init(_ source: Inputs, beforeReceive: @escaping @Sendable () -> Void = {}) {
+        let registration = source.state.current
+        let id = registration.owner!
+        converter = try! ListeningPCMConverter(rate: 48_000, channels: 1, onFailure: registration.report!) {
+            ticks, pcm in
+            beforeReceive()
+            let current = source.state.current
+            if current.owner == id { current.audio?(AudioConvertHostTimeToNanos(ticks), pcm) }
+        }
+        source.state.update { state in
+            precondition(state.owner == id)
+            state.cleanup = { [self] in queue.async { [self] in converter.stop() } }
+        }
+    }
+
+    func append(_ position: Int64) throws(ListeningFailure) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        try converter.append(ListeningPCM(rate: 48_000, channels: 1, position: position,
+                                           ticks: AudioConvertNanosToHostTime(UInt64(position) * 1_000_000 / 48),
+                                           samples: Array(repeating: 0, count: 1200)))
     }
 }
 
@@ -115,6 +156,83 @@ func checkListeningSession() {
                          })
     }
     func ticks(_ ns: UInt64) -> UInt64 { ns * 3 / 125 }
+    try! checkListeningPCM()
+    do {
+        let source = Inputs(), sink = Recorder()
+        let session = make(source, sink, identity: true)
+        precondition(session.start())
+        let stale = source.state.current
+        let pcm = PCMWorker(source)
+        let done = DispatchSemaphore(value: 0)
+        worker.suspend() // Keep a complete packet queued until after cancellation.
+        pcm.queue.async {
+            try! pcm.append(0)
+            do { try pcm.append(1201); fatalError() }
+            catch { precondition(error as? ListeningFailure == .discontinuity) }
+            precondition(sink.state.current.cancelled == 1 && source.state.current.owner == nil)
+            stale.audio!(0, Array(repeating: 1, count: 320))
+            stale.report!(.clock)
+            done.signal()
+        }
+        // Neither main nor the watchdog can help the converter stop delivery.
+        precondition(done.wait(timeout: .now() + 5) == .success)
+        worker.resume()
+        worker.sync {}
+        session.stop()
+        precondition(!session.running && session.failure == .discontinuity)
+        precondition(source.state.current.stops == 1 && sink.state.current.cancelled == 1)
+        precondition(sink.state.current.attempts == 0 && sink.state.current.closed == 1)
+
+        let fresh = Recorder(), next = make(source, fresh, identity: true)
+        precondition(next.start())
+        stale.report!(.invalid)
+        source.stop(stale.owner!)
+        let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+        let active = PCMWorker(source) {
+            entered.signal()
+            precondition(resume.wait(timeout: .now() + 5) == .success)
+        }
+        active.queue.async { try! active.append(0) }
+        precondition(entered.wait(timeout: .now() + 5) == .success)
+        precondition(next.running && fresh.state.current.cancelled == 0)
+        next.stop() // Another thread is still inside append.
+        precondition(source.state.current.owner == nil)
+        resume.signal()
+        active.queue.sync {
+            do { try active.append(1200); fatalError() }
+            catch { precondition(error as? ListeningFailure == .cancelled) }
+        }
+        worker.sync {}
+        precondition(fresh.state.current.attempts == 0 && fresh.state.current.cancelled == 1)
+    }
+    for rate in [44_100, 48_000] {
+        let source = Inputs(), record = Recorder()
+        let session = make(source, record, identity: true)
+        precondition(session.start())
+        let audio = source.state.current.audio!
+        let converter = try! ListeningPCMConverter(rate: rate, channels: 1) { ticks, pcm in
+            audio(AudioConvertHostTimeToNanos(ticks), pcm)
+        }
+        // 100 ppm over ten seconds exceeds the stamp noise budget. Delivery
+        // must see and follow that drift without dropping a frame.
+        let silence = [Float](repeating: 0, count: rate / 50)
+        for i in 0...500 {
+            let ns = UInt64(i) * 20_002_000
+            source.state.update { $0.time = ns + 20_002_000 }
+            try! converter.append(ListeningPCM(rate: rate, channels: 1, position: Int64(i * silence.count),
+                                               ticks: AudioConvertNanosToHostTime(ns), samples: silence))
+            worker.sync {}
+        }
+        let frames = record.state.current.samples
+        precondition(session.running && frames.count == 500)
+        for (i, frame) in frames.enumerated() {
+            guard case .pcm(let time, let pcm) = frame else { fatalError() }
+            precondition(pcm.count == 320 && pcm.allSatisfy { $0 == 0 })
+            precondition(abs(Int64(time) - Int64(i) * 20_002_000) < 610_000)
+        }
+        session.stop()
+        converter.stop()
+    }
     let frame = Array(repeating: Int16(1), count: 320)
     for voice in [false, true] {
         let input = Inputs(), sink = Recorder()

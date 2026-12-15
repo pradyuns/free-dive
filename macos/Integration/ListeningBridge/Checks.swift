@@ -1,3 +1,4 @@
+import CoreAudio
 import Foundation
 import os
 import FreeDiveMacCore
@@ -17,11 +18,17 @@ private final class Inputs: ListeningInputs {
     nonisolated func stop(_ id: UUID) { stops.withLock { $0 += 1 } }
     nonisolated func pointer() -> CGPoint? { CGPoint(x: -42, y: 7) }
     var receive: AudioReceiver?
+    var report: (@Sendable (ListeningFailure) -> Void)?
     var changed: (@Sendable () -> Void)?
     func observePermissions(_ id: UUID, _ callback: @escaping @Sendable () -> Void) {
         changed = callback
     }
     func startMicrophone(_ id: UUID, _ receive: @escaping AudioReceiver) { self.receive = receive }
+    func startMicrophone(_ id: UUID, _ receive: @escaping AudioReceiver,
+                         onFailure: @escaping @Sendable (ListeningFailure) -> Void) {
+        startMicrophone(id, receive)
+        report = onFailure
+    }
     func revoke() {
         allowed.withLock { $0 = [] }
         changed?()
@@ -209,6 +216,45 @@ enum Checks {
             worker.sync {}
             precondition(inputs.stopCount == 1 && probe.log == ["send", "send", "send", "cancel", "close"])
         }
+        try checkSourceGap()
         print("PASS Swift ListeningSession → Rust fd-core mock (synthetic inputs)")
+    }
+
+    @MainActor
+    private static func checkSourceGap() throws {
+        let inputs = Inputs()
+        let probe = Probe(try MockListeningSink(generation: 3))
+        let worker = DispatchQueue(label: "check.gap.delivery")
+        let start: UInt64 = 1_000_000_000
+        let now = OSAllocatedUnfairLock(initialState: start)
+        let session = ListeningSession(
+            app: "Fixture", provider: "Offline", voice: true, inputs: inputs, sink: probe,
+            worker: worker, clock: ListeningClock(ticks: { now.withLock { $0 } }, nanoseconds: { $0 })
+        ) { _ in {} } // No watchdog ticks.
+        precondition(session.start())
+        let receive = inputs.receive!
+        let converter = try ListeningPCMConverter(rate: 48_000, channels: 1, onFailure: inputs.report!) {
+            ticks, pcm in
+            precondition(pcm.count >= 320)
+            receive(AudioConvertHostTimeToNanos(ticks), pcm)
+        }
+        func chunk(_ position: Int64) -> ListeningPCM {
+            ListeningPCM(rate: 48_000, channels: 1, position: position,
+                         ticks: AudioConvertNanosToHostTime(start + UInt64(position) * 1_000_000 / 48),
+                         samples: Array(repeating: 0, count: 1200))
+        }
+        worker.suspend() // Hold a complete packet and prevent close from cancelling the handle.
+        now.withLock { $0 += 25_000_000 }
+        try converter.append(chunk(0))
+        precondition(session.running && probe.log.isEmpty)
+        expect(.discontinuity) { try converter.append(chunk(1201)) }
+        precondition(!session.running && session.failure == .discontinuity && probe.log == ["cancel"])
+        probe.sink.verifyCoreCancellation()
+        receive(start + 25_000_000, Array(repeating: 0, count: 320))
+        inputs.report!(.clock)
+        worker.resume()
+        worker.sync {}
+        precondition(session.failure == .discontinuity && inputs.stopCount == 1)
+        precondition(probe.log == ["cancel", "close"])
     }
 }

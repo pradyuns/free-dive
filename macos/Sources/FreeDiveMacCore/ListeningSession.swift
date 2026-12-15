@@ -27,8 +27,20 @@ public protocol ListeningInputs: AnyObject, Sendable {
     /// Global top-left logical points. Return nil for synthetic or uncertain origin.
     func pointer() -> CGPoint?
     @MainActor func startMicrophone(_ id: UUID, _ receive: @escaping AudioReceiver) throws
-    /// Nonblocking, safe from inside a callback and after partial startup.
+    /// Report terminal errors directly from the worker using this registration's callback.
+    @MainActor func startMicrophone(_ id: UUID, _ receive: @escaping AudioReceiver,
+                                    onFailure: @escaping @Sendable (ListeningFailure) -> Void) throws
+    /// May run on any thread, including inside receive or onFailure. Revoke the
+    /// matching registration under lock, then enqueue cleanup on its serial
+    /// worker. Never wait for that queue or mutate a converter during append.
     func stop(_ id: UUID)
+}
+
+public extension ListeningInputs {
+    @MainActor func startMicrophone(_ id: UUID, _ receive: @escaping AudioReceiver,
+                                    onFailure: @escaping @Sendable (ListeningFailure) -> Void) throws {
+        try startMicrophone(id, receive)
+    }
 }
 
 private final class PollTimer: @unchecked Sendable {
@@ -101,6 +113,8 @@ public final class ListeningSession {
                 try inputs.startMicrophone(delivery.id) { [weak delivery, clock] time, samples in
                     guard let delivery, delivery.active, delivery.checkPermissions() else { return }
                     delivery.audio(clock.nanoseconds(time), samples, now: clock.now)
+                } onFailure: { [weak delivery] reason in
+                    delivery?.stop(reason)
                 }
             } catch {
                 delivery.stop(.capture)
