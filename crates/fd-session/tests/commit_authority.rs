@@ -113,6 +113,67 @@ fn prompt(
 }
 
 #[test]
+fn clear_send_intent_and_a_recipient_choice_still_need_host_approval() {
+    let mock = MockOsDriver::default();
+    let mut driver = ScopedDriver::new(&mock);
+    let vad = AtomicBool::new(false);
+    let mut session = Session::new(&mut driver, &vad, 1);
+    let mut monitor = IntentMonitor::new(0);
+    let request = "Send the notes to Chandhan";
+    let reply = "the work one";
+    let send = LogicalPoint::new(30., 40.);
+    *mock.next_hit_label.lock().unwrap() = Some("Send".into());
+    assert_eq!(
+        monitor.hear(TextSource::User, 1, request),
+        Ok(Heard::Applied)
+    );
+    let epoch = monitor.epoch();
+
+    // The host supplies DraftOnly while the recipient is unresolved.
+    let turn = session.begin_task(request, TaskScope::DraftOnly).unwrap();
+    let report = session
+        .on_model_event(turn, burst(vec![click(send)]))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        report.aborted,
+        Some(AbortReason::SafetyBlocked { .. })
+    ));
+    assert!(mock.injected_steps.lock().unwrap().is_empty());
+    assert!(mock.host_ui_commands.lock().unwrap().is_empty());
+
+    assert_eq!(
+        monitor.hear(TextSource::User, 2, reply),
+        Ok(Heard::NoDirective)
+    );
+    assert_eq!(monitor.epoch(), epoch);
+    // Supply the resolved effect and MayCommit scope as host fixtures. The
+    // monitor checks the action kind and cannot choose between contacts.
+    let summary = "Send to Chandhan (work)";
+    let effect = ActionEffect::Commit {
+        summary: summary.into(),
+        revision: 1,
+    };
+    assert_eq!(monitor.assess(epoch, &effect), IntentVerdict::Continue);
+    *mock.effect_override.lock().unwrap() = Some(effect);
+    let token = prompt(
+        &mut session,
+        &mock,
+        &format!("{request}\n{reply}"),
+        send,
+        summary,
+    );
+    assert!(mock.injected_steps.lock().unwrap().is_empty());
+    session.resolve_confirmation(&token, true).unwrap();
+    assert_eq!(*mock.injected_steps.lock().unwrap(), [click(send)]);
+    assert_eq!(
+        session.resolve_confirmation(&token, true),
+        Err(SessionError::Stale)
+    );
+    assert_eq!(*mock.injected_steps.lock().unwrap(), [click(send)]);
+}
+
+#[test]
 fn each_commit_needs_its_own_host_callback_even_when_intent_matches() {
     let mock = MockOsDriver::default();
     let mut driver = ScopedDriver::new(&mock);
