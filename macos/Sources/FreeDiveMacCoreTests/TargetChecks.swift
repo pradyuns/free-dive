@@ -3,7 +3,7 @@ import CoreGraphics
 import FreeDiveMacCore
 
 func checkMacTargets() {
-    let root = DocumentPin(pid: getpid() + 1, window: 11, document: 1)
+    let root = DocumentPin(pid: getpid() + 1, processLifetime: 1, window: 11, document: 1)
     let start = CGPoint(x: -40, y: 30)
     let end = CGPoint(x: 80, y: 10)
     let click = MacCommand.click(start)
@@ -12,6 +12,7 @@ func checkMacTargets() {
     var control = MacControl(window: 11, pid: root.pid, identity: 40, secure: false)
     var destination = MacControl(window: 12, pid: root.pid, identity: 41, secure: false)
     var fields = EffectVersions(recipient: 1, content: 1, attachments: 1, amount: 1, account: 1, selection: 1)
+    checkResolverGuards(root, start, end, fields)
     var binding: CommandBinding = .review
     var now = 0.0
     var delay = 0.0
@@ -91,47 +92,121 @@ func checkMacTargets() {
     bindingDelay = 0.13
     precondition(resolver.resolve(drag) == nil)
     bindingDelay = 0
-    precondition(resolver.resolve(.click(CGPoint(x: CGFloat.nan, y: 0))) == nil)
     let focused = resolver.resolve(.shortcut(36, 0))!
     control.identity += 1
     precondition(!resolver.recheck(focused))
     control.identity -= 1
 
-    for finalMove in [false, true] {
+    enum Drift { case invalidation, inventory, destination }
+    for drift in [Drift.invalidation, .inventory, .destination] {
         let attempt = resolver.resolve(drag)!
         var moves = 0
         var releases = 0
-        var last = start
-        let completed = resolver.simulateDrag(attempt, tag: 99, interrupted: { false }) { event in
+        let result = resolver.simulateDrag(attempt, tag: 99, interrupted: { false }) { event in
             if event.type == .leftMouseDragged {
                 moves += 1
-                last = event.location
-                if finalMove && last == end { destination.identity += 1 }
-                if !finalMove && moves == 2 { resolver.invalidate() }
+                switch drift {
+                case .invalidation where moves == 2: resolver.invalidate()
+                case .inventory where moves == 2: scope.attached.insert(13)
+                case .destination where event.location == end: destination.identity += 1
+                default: break
+                }
             }
             if event.type == .leftMouseUp {
                 releases += 1
-                precondition(event.location == last)
             }
         }
-        precondition(!completed && releases == 1 && moves == (finalMove ? 12 : 2),
+        precondition(result == .uncertain && releases == 1 && moves == (drift == .destination ? 12 : 2),
                      "Drag continued after invalidation or destination replacement")
+        scope.attached = [12]
         destination.identity = 41
     }
-    for stop in [0, 1, 5, 99] {
+    for stop in [0, 1, 5, 13, 14, 99] {
         let evidence = resolver.resolve(drag)!
         var events: [CGEventType] = []
         let finished = resolver.simulateDrag(evidence, tag: 99, interrupted: { events.count >= stop }) { event in
             precondition(SyntheticEventTagging.isTagged(event, magicTag: 99))
             events.append(event.type)
         }
-        precondition(finished == (stop == 99))
+        precondition(finished == (stop == 0 ? .notStarted : stop == 99 ? .completed : .uncertain))
+        precondition(resolver.simulateDrag(evidence, tag: 99, interrupted: { false }) { _ in
+            preconditionFailure("Consumed drag replayed")
+        } == .notStarted)
         if stop == 0 { precondition(events.isEmpty) }
         else {
             precondition(events.first == .leftMouseDown && events.last == .leftMouseUp)
             precondition(events.filter { $0 == .leftMouseUp }.count == 1)
-            if stop < 99 { precondition(events.count == stop + 1) }
+            precondition(events.count == min(stop + 1, 14))
         }
     }
     print("Mac target, effect revision and simulated drag checks passed.")
+}
+
+private func checkResolverGuards(_ root: DocumentPin, _ start: CGPoint, _ end: CGPoint,
+                                 _ fields: EffectVersions) {
+    let click = MacCommand.click(start)
+    let drag = MacCommand.drag(start, end)
+    var scope = TargetScope(root: root, attached: [12], terminal: false)
+    var window = root.window
+    var identity: UInt64 = 40
+    var binding = CommandBinding.review
+    var onLookup: () -> Void = {}
+    func makeResolver(_ pin: DocumentPin) -> MacTargetResolver {
+        MacTargetResolver(root: pin, clock: { 0 }, inventory: { scope },
+            owner: { _ in pin.pid }, lookup: { _, _ in
+                onLookup()
+                return MacControl(window: window, pid: pin.pid, identity: identity, secure: false)
+            }, binding: { _, _ in binding })
+    }
+    let resolver = makeResolver(root)
+    let cached = resolver.resolve(click)!
+    precondition(cached.command == click && resolver.resolve(click) == cached)
+    for value in [CGFloat.nan, .infinity, -.infinity] {
+        precondition(resolver.resolve(.click(CGPoint(x: value, y: 0))) == nil)
+        precondition(resolver.resolve(.click(CGPoint(x: 0, y: value))) == nil)
+    }
+    window = 13
+    precondition(resolver.resolve(click) == nil)
+    window = 0
+    scope.attached.insert(0) // membership alone would pass
+    precondition(resolver.resolve(click) == nil)
+    scope.attached.remove(0)
+    window = root.window
+    identity = 0
+    precondition(resolver.resolve(click) == nil)
+    identity = 40
+    for pin in [DocumentPin(pid: getpid(), processLifetime: 1, window: window, document: 1),
+                DocumentPin(pid: root.pid, processLifetime: 0, window: window, document: 1)] {
+        scope.root = pin
+        precondition(makeResolver(pin).resolve(click) == nil)
+    }
+    scope.root = DocumentPin(pid: root.pid, processLifetime: 2, window: window, document: 1)
+    precondition(resolver.resolve(click) == nil)
+    scope.root = root
+
+    let commit = CommandBinding.commit(.send, fields)
+    let cases: [(MacCommand, [CommandBinding])] = [
+        (click, [.review, commit]), (drag, [.move]), (.edit(1), [.edit]),
+        (.shortcut(36, 0), [.review, .edit, commit])
+    ]
+    for (command, allowed) in cases {
+        for candidate in [CommandBinding.unknown, .review, .edit, .move, commit] {
+            binding = candidate
+            precondition((resolver.resolve(command) != nil) == allowed.contains(candidate))
+        }
+    }
+    binding = .edit
+    precondition(resolver.resolve(.edit(0)) == nil)
+
+    binding = .review
+    onLookup = { scope.attached.insert(13) }
+    precondition(resolver.resolve(click) == nil)
+    scope.attached.remove(13)
+    onLookup = { resolver.invalidate() }
+    precondition(resolver.resolve(click) == nil)
+    onLookup = {}
+    let pending = resolver.resolve(click)!
+    onLookup = { resolver.invalidate() }
+    precondition(!resolver.recheck(pending))
+    onLookup = {}
 }

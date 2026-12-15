@@ -4,10 +4,12 @@ import Foundation
 // Package-local evidence for the Swift host. None of these values come from the model.
 package struct DocumentPin: Equatable {
     package let pid: pid_t
+    package let processLifetime: UInt64 // trusted host token, changes on PID reuse
     package let window: CGWindowID
     package var document: UInt64
-    package init(pid: pid_t, window: CGWindowID, document: UInt64) {
+    package init(pid: pid_t, processLifetime: UInt64, window: CGWindowID, document: UInt64) {
         self.pid = pid
+        self.processLifetime = processLifetime
         self.window = window
         self.document = document
     }
@@ -83,6 +85,7 @@ package struct TargetEvidence: Equatable {
     fileprivate let id = UUID()
     package let effect: ResolvedEffect
     package let revision: UInt64
+    package var command: MacCommand { observation.command }
     package var targets: [MacControl] { observation.controls }
 }
 
@@ -119,7 +122,8 @@ package final class MacTargetResolver {
 
     private func observe(_ command: MacCommand) -> Observation? {
         let deadline = clock() + SafeAXPolicy.proposedTotalWalkDeadlineSeconds
-        guard root.pid > 0, root.pid != getpid(), root.window != 0, root.document != 0,
+        guard root.pid > 0, root.pid != getpid(), root.processLifetime != 0,
+              root.window != 0, root.document != 0,
               let scope = inventory(), scope.root == root, scope.terminal == false else { return nil }
         if case .edit(0) = command { return nil }
         var controls: [MacControl] = []
@@ -167,11 +171,17 @@ package final class MacTargetResolver {
         return observe(evidence.observation.command) == evidence.observation && pending == evidence
     }
 
+    package enum DragResult {
+        case notStarted
+        case completed // simulated sequence only
+        case uncertain // cleanup may click or drop, never retry automatically
+    }
+
     /// Offline rehearsal only. No posting, waiting or global event monitors.
     package func simulateDrag(_ evidence: TargetEvidence, tag: Int64,
-                              interrupted: () -> Bool, record: (CGEvent) -> Void) -> Bool {
+                              interrupted: () -> Bool, record: (CGEvent) -> Void) -> DragResult {
         guard case let .drag(start, end) = evidence.observation.command, tag != 0,
-              recheck(evidence) else { return false }
+              recheck(evidence) else { return .notStarted }
         let started = epoch
         func current() -> Bool { !interrupted() && started == epoch }
         func event(_ type: CGEventType, _ point: CGPoint) -> CGEvent? {
@@ -180,17 +190,26 @@ package final class MacTargetResolver {
             SyntheticEventTagging.tag(e, magicTag: tag)
             return e
         }
-        guard let up = event(.leftMouseUp, start), let down = event(.leftMouseDown, start), current() else { return false }
+        guard let up = event(.leftMouseUp, start), let down = event(.leftMouseDown, start), current() else { return .notStarted }
         record(down)
-        defer { record(up) }
+        // Keep cleanup distinct from an intended drop. This trace is never a
+        // live cancellation strategy, even at a previously validated point.
+        func cleanup() -> DragResult {
+            record(up)
+            return .uncertain
+        }
         for index in 1...12 {
-            guard inventory() == evidence.observation.scope, current() else { return false }
+            guard inventory() == evidence.observation.scope, current() else { return cleanup() }
             let t = CGFloat(index) / 12
             let point = CGPoint(x: start.x * (1 - t) + end.x * t, y: start.y * (1 - t) + end.y * t)
-            guard let move = event(.leftMouseDragged, point) else { return false }
+            guard let move = event(.leftMouseDragged, point) else { return cleanup() }
             up.location = point
             record(move)
         }
-        return current() && observe(evidence.observation.command) == evidence.observation && current()
+        guard current(), observe(evidence.command) == evidence.observation, current() else {
+            return cleanup()
+        }
+        record(up)
+        return current() ? .completed : .uncertain
     }
 }
