@@ -7,12 +7,12 @@ if CommandLine.arguments.contains("--check") {
 }
 
 let app = NSApplication.shared
-let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 590, height: 452),
+let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 428, height: 322),
                       styleMask: [.titled, .closable], backing: .buffered, defer: false)
 window.title = "Free Dive Setup Demo"
-window.appearance = NSAppearance(named: .aqua)
 
 if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--screenshots" {
+    window.appearance = NSAppearance(named: .aqua)
     let directory = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     var state = Setup()

@@ -6,8 +6,8 @@ Run `swift run --package-path macos FreeDiveSetupDemo`. This separate developer 
 
 1. Choose Mail or Notes. Start with voice off. Compare the typed disclosure with voice enabled on each provider. Cove receives audio and Reef receives a transcript in the simulated flow. Review which images would leave the Mac.
 2. Continue and simulate access. Microphone access should only appear for voice. Granting access must leave capture off. Select Start new session.
-3. Check the app and microphone indicators. Cost starts unavailable. Use the simulation menu to inject a sample cumulative cost in USD. Stop with Escape or Stop session and confirm the cost clears.
-4. Start again and use the simulation menu for each recovery condition below. Confirm capture and microphone turn off immediately. Simulate recovery. Check that you must explicitly start a new session. Back to settings must let you change the scope and provider.
+3. Check the app and microphone indicators. Cost starts unavailable. Use the Demo events menu to inject a sample cumulative cost in USD. Stop with Escape or Stop session and confirm the cost clears.
+4. Start again and use the Demo events menu for each recovery condition below. Confirm capture and microphone turn off immediately. Simulate recovery. Check that you must explicitly start a new session. Back to settings must let you change the scope and provider.
 
 | Condition | Recovery to verify on a signed build |
 | --- | --- |

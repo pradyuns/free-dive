@@ -3,163 +3,168 @@ import SwiftUI
 struct SetupView: View {
     @State var session: Setup
     @State var permissions = false
-    private let violet = Color(red: 0.31, green: 0.22, blue: 0.78)
-    private let ink = Color(red: 0.11, green: 0.1, blue: 0.21)
 
     private var heading: String {
         if let issue = session.issue { return issue.title }
         if session.running { return session.voice ? "Listening" : "Ready for text" }
         if session.restarted { return "Ready to restart" }
-        if permissions { return "Mac access" }
-        return "Set up Free Dive"
+        return permissions ? "Mac permissions" : "New session"
     }
 
-    private var bloom: some View {
-        ZStack {
-            ForEach(0..<8, id: \.self) { i in
-                Ellipse()
-                    .fill(LinearGradient(colors: [i.isMultiple(of: 2) ? .pink : .cyan, violet],
-                                         startPoint: .top, endPoint: .bottom))
-                    .frame(width: 32, height: 58).rotationEffect(.degrees(14))
-                    .offset(y: -26).rotationEffect(.degrees(Double(i) * 45)).opacity(0.8)
-            }
-            Circle().fill(.white).frame(width: 23, height: 23)
-        }.frame(width: 118, height: 118).saturation(session.issue == nil ? 1 : 0.24)
-            .shadow(color: violet.opacity(0.18), radius: 14, y: 8).accessibilityHidden(true)
+    private func row<Content: View>(_ symbol: String, _ title: String,
+                                    @ViewBuilder trailing: () -> Content) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol).frame(width: 18).foregroundStyle(.secondary).accessibilityHidden(true)
+            Text(title)
+            Spacer(minLength: 8)
+            trailing()
+        }.frame(height: 42)
     }
 
-    private var status: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Free Dive").font(.title3.bold())
-            Spacer()
-            bloom.frame(maxWidth: .infinity)
-            Spacer()
-            Label(session.running ? (session.scope?.rawValue ?? "Window") + " shared" : "Capture off",
-                  systemImage: session.running ? "macwindow" : "eye.slash")
-            Label(session.microphoneOn ? "Mic on" : "Mic off",
-                  systemImage: session.microphoneOn ? "mic.fill" : "mic.slash")
-        }.font(.body.weight(.medium)).padding(26).frame(width: 208)
-        .background(LinearGradient(colors: [Color(red: 0.8, green: 0.94, blue: 1),
-                                            Color(red: 0.9, green: 0.87, blue: 1),
-                                            Color(red: 1, green: 0.9, blue: 0.82)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing))
-    }
-
-    private func primary(_ text: String, action: @escaping () -> Void) -> some View {
+    private func primary(_ title: String, enabled: Bool = true,
+                         action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(text).font(.headline).frame(maxWidth: .infinity).padding(.vertical, 11)
-                .foregroundStyle(.white).background(violet, in: RoundedRectangle(cornerRadius: 12))
+            Text(title).fontWeight(.medium).padding(.horizontal, 16).frame(height: 32)
+                .foregroundStyle(Color(nsColor: .textBackgroundColor))
+                .background(Color.primary.opacity(enabled ? 1 : 0.38), in: RoundedRectangle(cornerRadius: 8))
                 .contentShape(Rectangle())
-        }.buttonStyle(.plain)
+        }.buttonStyle(.plain).disabled(!enabled)
     }
 
     private var configuration: some View {
-        VStack(alignment: .leading, spacing: 17) {
-            Text("Choose a window").font(.headline)
-            HStack(spacing: 12) {
-                ForEach(Scope.allCases, id: \.self) { window in
-                    let selected = session.scope == window
-                    Button {
-                        session.select(window)
-                    } label: {
-                        Label(window.rawValue, systemImage: window.symbol)
-                            .frame(maxWidth: .infinity).padding(.vertical, 12)
-                            .background(selected ? violet.opacity(0.09) : Color.white)
-                            .overlay(RoundedRectangle(cornerRadius: 10)
-                                .stroke(selected ? violet : ink.opacity(0.18), lineWidth: selected ? 2 : 1))
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+        Group {
+            row("macwindow", "Window") {
+                SetupMenu(label: "Window", titles: ["Choose a window"] + Scope.allCases.map(\.rawValue),
+                          value: session.scope?.rawValue ?? "Choose a window") { value in
+                    if let scope = Scope(rawValue: value) { session.select(scope) }
                 }
             }
-            HStack {
-                Text("Provider")
-                Spacer()
-                Picker("Provider", selection: Binding(get: { session.provider }, set: { session.choose($0) })) {
-                    ForEach(Provider.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.labelsHidden().fixedSize()
+            row("server.rack", "Provider") {
+                SetupMenu(label: "Provider", titles: Provider.allCases.map(\.rawValue),
+                          value: session.provider.rawValue) { value in
+                    if let provider = Provider(rawValue: value) { session.choose(provider) }
+                }
             }
-            Toggle("Use voice", isOn: Binding(get: { session.voice }, set: { session.setVoice($0) }))
-                .toggleStyle(.switch).tint(violet)
-            Divider()
-            Text(session.disclosure).foregroundStyle(ink.opacity(0.75)).fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-            primary("Continue") { permissions = true }
-                .disabled(session.scope == nil).opacity(session.scope == nil ? 0.45 : 1)
+            row("mic", "Use voice") {
+                Toggle("Use voice", isOn: Binding(get: { session.voice }, set: { session.setVoice($0) }))
+                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
+            }
         }
     }
 
     private var access: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(session.disclosure).fixedSize(horizontal: false, vertical: true)
-            ForEach(session.required, id: \.self) { item in
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(item.rawValue).font(.headline)
-                        Text(item == .screen ? "See the chosen window" : item == .access ?
-                             "Click and type for you" : "Hear your commands").foregroundStyle(ink.opacity(0.75))
-                    }
-                    Spacer()
-                    Image(systemName: session.available.contains(item) ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(violet).accessibilityLabel(session.available.contains(item) ? "Allowed" : "Required")
+        ForEach(session.required, id: \.self) { item in
+            let granted = session.available.contains(item)
+            row(item == .screen ? "macwindow" : item == .access ? "accessibility" : "mic", item.rawValue) {
+                if granted {
+                    Label("Allowed", systemImage: "checkmark").foregroundStyle(.secondary)
+                } else {
+                    Text(item == .screen ? "See this window" : item == .access ?
+                         "Click and type" : "Hear commands").foregroundStyle(.secondary)
                 }
             }
-            Spacer(minLength: 0)
-            if session.ready {
-                primary("Start new session") { session.start() }
-            } else {
-                primary("Simulate granting access") { session.grantRequired() }
-            }
-            Button("Back to settings") { session.stop(); permissions = false }.buttonStyle(.plain).foregroundStyle(violet)
         }
     }
 
     private var active: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Text(session.disclosure).fixedSize(horizontal: false, vertical: true)
-            Divider()
-            HStack {
-                Text(session.cost == nil ? "Session cost" : "Sample session cost")
-                Spacer()
+        Group {
+            row("macwindow", "Shared window") { Text(session.scope?.rawValue ?? "Unavailable") }
+            row("mic", "Microphone") { Text(session.microphoneOn ? "On" : "Off") }
+            row("dollarsign.circle", session.cost == nil ? "Session cost" : "Sample cost") {
                 if let cost = session.cost {
                     Text((Decimal(cost) / 1_000_000).formatted(.currency(code: "USD").precision(.fractionLength(2...6))))
-                } else { Text("Unavailable").foregroundStyle(ink.opacity(0.75)) }
+                } else { Text("Unavailable").foregroundStyle(.secondary) }
             }
-            Text("Stop ends sharing and cancels pending actions.").foregroundStyle(ink.opacity(0.75))
+        }
+    }
+
+    @ViewBuilder private var footer: some View {
+        if let issue = session.issue {
+            Button("Close demo") { NSApplication.shared.terminate(nil) }.buttonStyle(.plain)
             Spacer()
-            Menu("Simulate interruption") {
+            primary("Simulate recovery") { session.clear(issue) }
+        } else if session.running {
+            Menu("Demo events") {
                 ForEach(Health.allCases, id: \.self) { issue in
                     if session.voice || issue != .microphone {
                         Button(issue.rawValue) { session.simulate(issue) }
                     }
                 }
                 Button("Sample cost event") { session.receive(costMicros: 12500, session: session.id) }
-            }
+            }.fixedSize()
+            Spacer()
             primary("Stop session") { session.stop(); permissions = false }
                 .keyboardShortcut(.cancelAction).accessibilityHint("Stops sharing and microphone input")
+        } else if permissions || session.restarted {
+            Button("Back") { session.stop(); permissions = false }.buttonStyle(.plain)
+            Spacer()
+            if session.ready { primary("Start session") { session.start() } }
+            else { primary("Simulate access") { session.grantRequired() } }
+        } else {
+            Text("Capture and mic off").foregroundStyle(.secondary)
+            Spacer()
+            primary("Continue", enabled: session.scope != nil) { permissions = true }
         }
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            status
-            VStack(alignment: .leading, spacing: 17) {
-                Text("DEMO  /  NO LIVE ACCESS").font(.caption.bold()).tracking(1.2).foregroundStyle(violet)
-                Text(heading).font(.system(size: 27, weight: .semibold))
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(heading).font(.system(size: 21, weight: .semibold))
+                Spacer()
+                Text("Free Dive demo").font(.callout).foregroundStyle(.secondary)
+            }.padding(.bottom, 14)
+            Divider()
+            VStack(alignment: .leading, spacing: 0) {
                 if let issue = session.issue {
-                    Text("Sharing has stopped. Pending actions are canceled.").fontWeight(.medium)
-                    Text(issue.remedy).fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    primary("Simulate recovery") { session.clear(issue) }
-                    Button("Close demo") { NSApplication.shared.terminate(nil) }.buttonStyle(.plain)
-                } else if session.running {
-                    active
-                } else if permissions || session.restarted {
-                    access
-                } else {
-                    configuration
-                }
-            }.padding(30).frame(width: 382)
-        }.frame(width: 590, height: 452).background(Color.white).foregroundStyle(ink)
-            .environment(\.colorScheme, .light)
+                    Text(issue.remedy).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                } else if session.running { active }
+                else if permissions || session.restarted { access }
+                else { configuration }
+            }.frame(maxWidth: .infinity, minHeight: 138, alignment: .leading)
+            Divider()
+            Text(session.issue == nil ? session.disclosure :
+                "Capture and mic are off. Pending actions have been canceled.")
+                .font(.callout).foregroundStyle(.secondary).lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true).frame(height: 62, alignment: .leading)
+            HStack { footer }
+        }.padding(24).frame(width: 428, height: 322)
+            .background(Color(nsColor: .textBackgroundColor))
+    }
+}
+
+private struct SetupMenu: NSViewRepresentable {
+    let label: String
+    let titles: [String]
+    let value: String
+    let select: (String) -> Void
+
+    final class Coordinator: NSObject {
+        var select: ((String) -> Void)?
+        @MainActor @objc func changed(_ sender: NSPopUpButton) {
+            if let value = sender.titleOfSelectedItem { select?(value) }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSPopUpButton {
+        let button = NSPopUpButton()
+        button.addItems(withTitles: titles)
+        button.setAccessibilityLabel(label)
+        button.target = context.coordinator
+        button.action = #selector(Coordinator.changed(_:))
+        button.autoenablesItems = false
+        if titles.first == "Choose a window" { button.item(at: 0)?.isEnabled = false }
+        return button
+    }
+
+    func updateNSView(_ view: NSPopUpButton, context: Context) {
+        context.coordinator.select = select
+        view.selectItem(withTitle: value)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSPopUpButton, context: Context) -> CGSize? {
+        CGSize(width: 194, height: nsView.intrinsicContentSize.height)
     }
 }
