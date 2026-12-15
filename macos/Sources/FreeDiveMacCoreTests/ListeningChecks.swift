@@ -200,6 +200,78 @@ func checkListeningSession() {
         live.stop()
     }
 
+    // Ten minutes at either clock extreme. Compare every frame with the
+    // unjittered host timeline and distinguish individual samples across seams.
+    let ramp = (0..<(65_536 + 320)).map { Int16(truncatingIfNeeded: $0) }
+    for ppm in [-100, 100] {
+        let source = Inputs(), record = Recorder()
+        let live = make(source, record)
+        precondition(live.start())
+        let audio = source.state.current.audio!
+        var last: Int?
+        for n in 0..<30_000 {
+            let host = 1_000_017 + n * (20_000_000 + ppm * 20)
+            let stamp = host + (n.isMultiple(of: 2) ? 300_000 : -300_000)
+            let index = n * 320 % 65_536
+            let samples = Array(ramp[index..<(index + 320)])
+            source.state.update { $0.time = ticks(UInt64(host + 20_000_000)) }
+            audio(ticks(UInt64(stamp)), samples)
+            worker.sync {}
+            precondition(live.running, "Clock drift stopped capture at packet \(n), \(ppm) ppm")
+            let batch = record.state.update { state in
+                defer { state.samples.removeAll(keepingCapacity: true) }
+                return state.samples
+            }
+            guard batch.count == 1, case .pcm(let time, let pcm) = batch[0] else {
+                preconditionFailure("Expected one frame")
+            }
+            precondition(pcm == samples && abs(Int(time) - host) <= 601_000)
+            if let last { precondition(abs(Int(time) - last - 20_000_000) <= 3_000) }
+            last = Int(time)
+        }
+        live.stop()
+    }
+
+    // Timestamp errors persist across callbacks, including intervening
+    // on-time packets. No new jitter allowance per packet.
+    for losses in [[500_000, 500_000], [937_500, 0, 937_500], [2_000_000]] {
+        let source = Inputs(), record = Recorder()
+        let live = make(source, record)
+        precondition(live.start())
+        let audio = source.state.current.audio!
+        var stamp = 0
+        audio(0, frame)
+        for loss in losses {
+            stamp += 20_000_000 + loss
+            audio(ticks(UInt64(stamp)), frame)
+        }
+        precondition(live.failure == .discontinuity && !record.state.current.approval)
+    }
+
+    // Opposing jitter hides the first 15 missing samples. Even after a
+    // clean interval the second such loss must invalidate the approval.
+    do {
+        let source = Inputs(), record = Recorder()
+        let live = make(source, record)
+        precondition(live.start())
+        let audio = source.state.current.audio!
+        for stamp in [1_300_000, 21_637_500, 41_637_500] {
+            audio(ticks(UInt64(stamp)), frame)
+            precondition(live.running)
+        }
+        audio(ticks(62_575_000), frame)
+        precondition(live.failure == .discontinuity && !record.state.current.approval)
+    }
+
+    for ahead in [300_000, 400_000, 4_000_000] {
+        let source = Inputs(), record = Recorder()
+        let live = make(source, record)
+        precondition(live.start())
+        source.state.current.audio!(ticks(1_000_000_000 + UInt64(ahead)), frame)
+        precondition(ahead == 300_000 ? live.running : live.failure == .clock)
+        live.stop()
+    }
+
     let splice = Inputs(), joined = Recorder()
     let overlap = make(splice, joined)
     precondition(overlap.start())

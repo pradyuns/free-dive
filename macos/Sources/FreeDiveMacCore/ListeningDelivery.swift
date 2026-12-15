@@ -14,7 +14,10 @@ public enum ListeningFailure: Error, Sendable {
 /// cancel MUST atomically invalidate the handle and all approvals, without
 /// waiting for send. Even a send admitted before cancellation must check the
 /// terminal state at commit and reject subsequent effects. A caller-side
-/// active check cannot provide this guarantee. Close follows both calls.
+/// active check cannot provide this guarantee. Cancellation runs first to
+/// invalidate pending approvals immediately. A nonconforming blocking cancel
+/// delays timer and microphone teardown and close, even though admission has
+/// stopped. Close follows both send and cancel.
 public protocol ListeningSink: Sendable {
     func send(_ sample: ListeningSample) throws(ListeningFailure)
     func cancel()
@@ -92,7 +95,7 @@ final class ListeningDelivery: @unchecked Sendable {
     }
 
     private func plausible(_ time: UInt64, now: UInt64) -> Bool {
-        time != .max && (time <= now || time - now <= 5_000_000)
+        time != .max && (time <= now || time - now <= Packets.jitter)
     }
 
     func pointer(_ time: UInt64, _ point: CGPoint, now: UInt64) {
@@ -146,41 +149,79 @@ final class ListeningDelivery: @unchecked Sendable {
 
 private struct Packets {
     private static let step: UInt64 = 62_500
-    // Two stamps may each be off by 0.3 ms. Keep the original sample grid.
-    private static let jitter: UInt64 = 1_000_000
+    // ±0.3 ms per stamp plus one tick of 125/3 ns conversion uncertainty.
+    static let jitter: UInt64 = 300_042
     private var next: UInt64?
     private var previousTime: UInt64?
     private var previous: [Int16] = []
     private var partial: [Int16] = []
+    private var partialStart: UInt64?
+
+    // Possible true start offsets relative to the predicted sample grid.
+    // Expand only by elapsed sample time at 128 ppm, then intersect with
+    // each measurement. Loss inside this envelope cannot be distinguished
+    // from clock skew or stamp noise without an independent sample counter.
+    private var lower = -Int64(jitter)
+    private var upper = Int64(jitter)
+    private var drift: Int64 = 0
 
     mutating func append(_ time: UInt64, _ data: [Int16]) -> [ListeningSample]? {
-        guard !data.isEmpty, previousTime.map({ time > $0 }) ?? true else { return nil }
-        let grid = next ?? time
+        guard !data.isEmpty else { return nil }
         var trim = 0
-        if time > grid {
-            guard time - grid <= Self.jitter else { return nil }
-        } else if grid - time > Self.jitter {
-            // Only splice a provable repeated prefix. Never guess missing speech.
-            let overlap = grid - time
-            guard overlap % Self.step == 0, overlap / Self.step < data.count else { return nil }
-            trim = Int(overlap / Self.step)
-            guard previous.suffix(trim).elementsEqual(data.prefix(trim)) else { return nil }
+        if let previousTime {
+            guard time > previousTime else { return nil }
+            let elapsed = time - previousTime
+            let expected = UInt64(previous.count) * Self.step
+            if elapsed < expected, expected - elapsed > 1_000_000 {
+                // Only splice an exact repeated prefix measured against the
+                // previous capture stamp, independent of output slew.
+                let overlap = expected - elapsed
+                guard overlap % Self.step == 0, overlap / Self.step < data.count else { return nil }
+                trim = Int(overlap / Self.step)
+                guard previous.suffix(trim).elementsEqual(data.prefix(trim)) else { return nil }
+            }
         }
+        let prefix = UInt64(trim) * Self.step
+        guard time <= UInt64.max - prefix else { return nil }
+        let observed = time + prefix
+        let predicted = next ?? observed
+        let distance = max(predicted, observed) - min(predicted, observed)
+        // Bound the unsigned difference before converting to signed offsets.
+        guard distance <= UInt64(Int64.max) - Self.jitter else { return nil }
+        let error = observed >= predicted ? Int64(distance) : -Int64(distance)
+        let noise = Int64(Self.jitter)
+        lower = max(lower - drift, error - noise)
+        upper = min(upper + drift, error + noise)
+        guard lower <= upper else { return nil }
+
+        // Preserve a quiet grid while within one stamp of the feasible range.
+        // Slew timestamps only. Never resample or discard PCM to correct drift.
+        let target = max(lower - noise, min(0, upper + noise))
+        let adjustment = max(-drift, min(drift, target))
+        guard predicted <= UInt64.max - adjustment.magnitude else { return nil }
+        let grid = adjustment < 0 ? predicted - adjustment.magnitude : predicted + adjustment.magnitude
+        lower -= adjustment
+        upper -= adjustment
         let duration = UInt64(data.count - trim) * Self.step
         guard grid <= UInt64.max - duration else { return nil }
+        drift = Int64(data.count - trim) * 8 // 8 ns per 62,500 ns sample
         previousTime = time
         previous = data
         next = grid + duration
-        var start = grid - UInt64(partial.count) * Self.step
+
+        // A frame spanning callbacks retains its original first-sample time.
+        var start = partialStart ?? grid
+        let carried = partial.count
         partial.append(contentsOf: data.dropFirst(trim))
         var frames: [ListeningSample] = []
         var offset = 0
         while partial.count - offset >= 320 {
             frames.append(.pcm(start, Array(partial[offset..<(offset + 320)])))
-            start += 320 * Self.step
             offset += 320
+            start = grid + UInt64(offset - carried) * Self.step
         }
         partial.removeFirst(offset)
+        partialStart = partial.isEmpty ? nil : start
         return frames
     }
 }
