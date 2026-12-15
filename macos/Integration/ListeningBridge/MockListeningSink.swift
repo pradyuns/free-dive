@@ -54,6 +54,16 @@ public final class MockListeningSink: ListeningSink, @unchecked Sendable {
         }
     }
 
+    #if BRIDGE_CHECKS
+    // Probe the still-open C session on the serial worker before close can cancel it.
+    func verifyCoreCancellation() {
+        worker.withLock {
+            guard let current = state.withLock({ handle }) else { fatalError("Already closed") }
+            precondition(fd_mock_pointer(current, generation, 1_000_000_000, 0, 0) == FD_CANCELLED)
+        }
+    }
+    #endif
+
     public func close() {
         worker.withLock {
             cancel()

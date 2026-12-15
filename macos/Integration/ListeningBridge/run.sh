@@ -14,7 +14,7 @@ swiftc "${flags[@]}" "$tmp/Geometry.swift" -emit-module -emit-library -static -m
     -emit-module-path "$tmp/FreeDiveMacCore.swiftmodule" "$sources"/Listening*.swift \
     -o "$tmp/libFreeDiveMacCore.a"
 cargo build --offline --locked -p fd-core --target "$target"
-swiftc "${flags[@]}" -I "$tmp" -import-objc-header crates/fd-core/include/fd_core.h \
+swiftc "${flags[@]}" -D BRIDGE_CHECKS -I "$tmp" -import-objc-header crates/fd-core/include/fd_core.h \
     "$bridge/MockListeningSink.swift" "$bridge/Checks.swift" "$tmp/libFreeDiveMacCore.a" \
     "${CARGO_TARGET_DIR:-target}/$target/debug/libfd_core.a" -o "$tmp/check"
 "$tmp/check"

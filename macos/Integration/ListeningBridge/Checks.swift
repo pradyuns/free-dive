@@ -43,6 +43,7 @@ private final class Probe: ListeningSink {
         events.withLock { $0.append("cancel") }
     }
     func close() {
+        sink.verifyCoreCancellation()
         sink.close()
         events.withLock { $0.append("close") }
     }
@@ -77,12 +78,14 @@ enum Checks {
         }
         expect(.cancelled) { try sink.send(audio) }
 
-        for scenario in ["stop", "loss", "denied", "stale"] {
+        let start: UInt64 = 80_000_000
+        let packet: UInt64 = 20_000_000
+        for scenario in ["stop", "loss", "denied", "stale", "preSession", "noStartup", "silentThenLost"] {
             let inputs = Inputs()
             let probe = Probe(try MockListeningSink(generation: 2))
             let worker = DispatchQueue(label: "check.delivery")
             var tick: (@Sendable () -> Void)?
-            let now = OSAllocatedUnfairLock(initialState: UInt64(80_000_000))
+            let now = OSAllocatedUnfairLock(initialState: start)
             let session = ListeningSession(
                 app: "Fixture", provider: "Offline", voice: true, inputs: inputs, sink: probe,
                 worker: worker, clock: ListeningClock(ticks: { now.withLock { $0 } }, nanoseconds: { $0 })
@@ -98,40 +101,74 @@ enum Checks {
                 continue
             }
             precondition(session.start())
-            if scenario == "stale" {
-                try probe.sink.send(audio)
+            if scenario == "preSession" {
                 inputs.receive!(1, frame)
+                worker.sync {}
+                precondition(!session.running && session.failure == .clock)
+                precondition(inputs.stopCount == 1 && probe.log == ["cancel", "close"])
+                continue
+            }
+            if scenario == "noStartup" || scenario == "silentThenLost" {
+                // Silent callbacks keep capture alive beyond the initial deadline.
+                let packets = scenario == "noStartup" ? 0 : 17
+                let silence = [Int16](repeating: 0, count: 320)
+                for index in 0..<packets {
+                    let stamp = start + UInt64(index) * packet
+                    now.withLock { $0 = stamp + packet }
+                    inputs.receive!(stamp, silence)
+                    worker.sync {}
+                }
+                now.withLock { $0 += 319_999_999 }
+                tick!()
+                worker.sync {}
+                let sends = Array(repeating: "send", count: packets + 1)
+                precondition(session.running && probe.log == sends)
+                now.withLock { $0 += 1 }
+                tick!()
+                worker.sync {}
+                precondition(!session.running && session.failure == .discontinuity)
+                precondition(inputs.stopCount == 1 && probe.log == sends + ["cancel", "close"])
+                continue
+            }
+            let first = ListeningSample.pcm(start, frame)
+            if scenario == "stale" {
+                try probe.sink.send(first)
+                now.withLock { $0 += packet }
+                inputs.receive!(start, frame)
                 worker.sync {}
                 worker.sync {} // close enqueued by the failed send
                 precondition(session.failure == .stale && probe.log == ["send", "cancel", "close"])
                 continue
             }
-            inputs.receive!(1, Array(frame.prefix(160)))
-            inputs.receive!(10_000_001, Array(frame.suffix(160)))
+            // Each callback stamps its first sample and arrives at the end of the buffer.
+            now.withLock { $0 += packet / 2 }
+            inputs.receive!(start, Array(frame.prefix(160)))
+            now.withLock { $0 += packet / 2 }
+            inputs.receive!(start + packet / 2, Array(frame.suffix(160)))
             tick!()
             worker.sync {}
-            now.withLock { $0 += 20_000_000 }
+            now.withLock { $0 += packet }
             tick!() // same position one poll later
             worker.sync {}
             precondition(session.running && probe.log == ["send", "send", "send"])
             // Rust maintains independent high-water marks. Bracket each to one ns.
-            expect(.stale) { try probe.sink.send(audio) }
-            try probe.sink.send(.pcm(2, frame))
-            expect(.stale) { try probe.sink.send(.pointer(100_000_000, .zero)) }
-            try probe.sink.send(.pointer(100_000_001, .zero))
+            expect(.stale) { try probe.sink.send(first) }
+            try probe.sink.send(.pcm(start + 1, frame))
+            expect(.stale) { try probe.sink.send(.pointer(start + 2 * packet, .zero)) }
+            try probe.sink.send(.pointer(start + 2 * packet + 1, .zero))
 
             let gate = DispatchSemaphore(value: 0)
             worker.async { precondition(gate.wait(timeout: .now() + 5) == .success) }
-            now.withLock { $0 += 20_000_000 }
+            now.withLock { $0 += packet }
             tick!()
-            inputs.receive!(20_000_001, frame)
+            inputs.receive!(start + packet, frame)
             if scenario == "loss" { inputs.revoke() }
             session.stop()
             session.stop()
             precondition(!session.running && session.failure == (scenario == "loss" ? .denied : nil))
             precondition(probe.log == ["send", "send", "send", "cancel"])
-            expect(.cancelled) { try probe.sink.send(audio) }
-            inputs.receive!(40_000_001, frame)
+            expect(.cancelled) { try probe.sink.send(first) }
+            inputs.receive!(start + 2 * packet, frame)
             gate.signal()
             worker.sync {}
             precondition(inputs.stopCount == 1 && probe.log == ["send", "send", "send", "cancel", "close"])

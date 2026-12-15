@@ -26,6 +26,10 @@ The check feeds split synthetic PCM and a stationary pointer on one clock.
 It probes Rust's per-stream timestamps, checks invalid inputs and error
 propagation, races teardown, and blocks the worker to verify that stop
 and permission loss discard queued samples. Initial denial skips capture.
+Pre-session PCM fails the clock check. Missing callbacks at startup or after
+silent PCM trigger a discontinuity at 320 ms since enable or last arrival.
+Before close, the check calls the C mock directly to verify cancellation
+independently of the Swift sink's local flag.
 
 The mock validates packet length and timestamps but does not inspect PCM
 content or record coordinates. This check exercises no signed app, real
