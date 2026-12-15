@@ -2,7 +2,7 @@ import Foundation
 
 // A fixture-only baseline, not a model benchmark. Segment dark label/icon
 // strokes using the four known row bands. Never read the evaluation layout.
-private struct Glyph {
+struct Glyph {
     let center: CGPoint
     let samples: [Int]
 
@@ -13,12 +13,13 @@ private struct Glyph {
     }
 }
 
-private extension ProbeImage {
+extension ProbeImage {
     func glyphs() -> [Glyph] {
         var result = [Glyph]()
         for (top, bandHeight) in [(190, 66), (269, 66), (348, 66), (450, 34)] {
             let left = top == 450 ? 125 : 66
             let bounds = pixelBounds(CGRect(x: left, y: top, width: 560 - left, height: bandHeight))
+            guard !bounds.isEmpty else { continue }
             let scale = CGFloat(width) / region.width
             let gap = Int(7 * scale)
             var groups = [CGRect]()

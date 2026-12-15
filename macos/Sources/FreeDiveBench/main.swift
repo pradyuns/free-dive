@@ -1,6 +1,11 @@
 import AppKit
 
 var args = Array(CommandLine.arguments.dropFirst())
+if args == ["--offscreen-partial"] { runPartialRouting(parity: false) }
+if args == ["--offscreen-partial-parity"] { runPartialRouting(parity: true) }
+if args == ["--offscreen-routing-parity"] { runOffscreenRouting(parityOnly: true) }
+if args == ["--offscreen-routing-veto"] { runOffscreenRouting(vetoPair: true) }
+if args == ["--offscreen-routing"] { runOffscreenRouting() }
 if args == ["--offscreen-targets"] { runOffscreenTargets() }
 var seed: UInt64 = 42
 if let index = args.firstIndex(of: "--seed"), index + 1 < args.count,

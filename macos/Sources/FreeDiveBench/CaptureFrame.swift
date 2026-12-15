@@ -63,6 +63,17 @@ struct ProbeImage {
     // No alpha channel. Mask before resampling to avoid bleeding source pixels
     // into adjacent samples, and round out again at the destination resolution.
     static func views(_ raw: CGImage, content: CGSize, mask: CGRect?, crop: CGRect) -> (ProbeImage, ProbeImage)? {
+        guard let result = prepare(raw, content: content, mask: mask, crop: crop, includeOverview: true),
+              let overview = result.overview else { return nil }
+        return (overview, result.crop)
+    }
+
+    static func cropOnly(_ raw: CGImage, content: CGSize, mask: CGRect?, crop: CGRect) -> ProbeImage? {
+        prepare(raw, content: content, mask: mask, crop: crop, includeOverview: false)?.crop
+    }
+
+    private static func prepare(_ raw: CGImage, content: CGSize, mask: CGRect?, crop: CGRect,
+                                includeOverview: Bool) -> (overview: ProbeImage?, crop: ProbeImage)? {
         func context(_ w: Int, _ h: Int) -> CGContext? {
             CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
                       space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
@@ -94,8 +105,12 @@ struct ProbeImage {
         }
         let scale = min(1, 1024 / CGFloat(raw.width))
         let actualCrop = nativeCrop.applying(CGAffineTransform(scaleX: 1 / sx, y: 1 / sy))
-        guard let overview = raster(clean, full, Int(CGFloat(raw.width) * scale), Int(CGFloat(raw.height) * scale)),
-              let zoom = raster(detail, actualCrop, detail.width, detail.height) else { return nil }
+        var overview: ProbeImage?
+        if includeOverview {
+            overview = raster(clean, full, Int(CGFloat(raw.width) * scale), Int(CGFloat(raw.height) * scale))
+            guard overview != nil else { return nil }
+        }
+        guard let zoom = raster(detail, actualCrop, detail.width, detail.height) else { return nil }
         return (overview, zoom)
     }
 }
