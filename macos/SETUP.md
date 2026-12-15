@@ -1,13 +1,33 @@
-# Setup and recovery demo
+# Free Dive Home and setup
 
-Run `swift run --package-path macos FreeDiveSetupDemo`. This separate developer executable uses synthetic windows, permissions, provider profiles and cost events. It never reads the screen, microphone, credentials or permission database, opens a provider connection or injects input. Cove and Reef are fictional. The demo has no pending action queue.
+Run `swift run --package-path macos FreeDiveSetupDemo --preview` to try the approved Home design with disposable sample data. This mode never needs an account. Select **Start session**, then **Stop session**, or hold Control–Option–Space for quick use. Scope, mic, permissions, cost, capture and execution are simulated. The demo never submits a model request or posts input. The live overlay belongs to CHA-18.
 
-## Reproduce the flow
+## Configure the standalone demo
 
-1. On first launch, continue from Welcome, choose the provider and optional voice input, then finish the simulated permissions step. This saves only provider and voice preferences. The setup window closes and the menu bar popover appears.
-2. On later launches look for the waves icon in the menu bar. Click **Start session**. The popover closes and a small strip appears above the current app without taking keyboard focus. Click **Stop** on the strip or click the menu bar icon again. Settings and Quit live under the ellipsis when idle.
-3. Hold Control–Option–Space from another app, then release to stop. Pressing and releasing during continuous use should keep the strip visible. If another app owns the shortcut, the menu bar remains available.
-4. Check that relaunch leaves no setup window, capture or pending action. The demo uses Mail as the active foreground fixture. Cost and recovery events are exercised by the checks and screenshot generator, outside the everyday controls.
+Run `swift run --package-path macos FreeDiveSetupDemo` without the preview flag to start with Provider. This mode writes real Keychain items and opens browser sign-in only when requested. Use a test account for development.
+
+1. Choose ChatGPT for [OpenAI’s open-source sign-in flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in). It requires an eligible plan with plan usage granted. Alternatively, choose OpenAI API, Anthropic or OpenRouter and save a provider-specific key. Saving a key does not validate it with a provider.
+2. Choose optional voice input. Review the intended data sharing and allow simulated permissions once. Mic access appears only for voice. Finish setup to open Home. Reopening starts idle.
+3. Start and stop from Home. The quick shortcut is registered only while this demo runs. Releasing it never stops continuous mode. Settings are locked during use.
+4. Use Provider to replace or remove a key or disconnect ChatGPT locally. Keychain actions take effect immediately. Removing local credentials does not revoke remote access. Preferences contain provider and voice choices. OAuth host, client and subject identifiers persist locally. Tokens and keys use the demo’s separate Keychain service.
+
+## Verification
+
+Run these commands from the repository root. Only the local check touches Keychain, under a unique test service, and it deletes its temporary item.
+
+```sh
+swift run --package-path macos FreeDiveSetupDemo --check
+swift run --package-path macos FreeDiveSetupDemo --check-flow
+swift run --package-path macos FreeDiveSetupDemo --check-shortcut
+swift run --package-path macos FreeDiveSetupDemo --check-local
+swift run --package-path macos FreeDiveSetupDemo --screenshots macos/docs/setup
+```
+
+The state checks include a disposable RSA signature fixture, nonce and audience checks, and malformed callbacks. The local check exercises a loopback HTTP callback. The shortcut check uses app-local events and needs the chord to be available. Offscreen renders use synthetic accounts and injected faults.
+
+## Before enabling live sessions
+
+The signed host must check real permissions and capability events, refresh credentials with rotating tokens, revalidate plan access, handle expiry, and establish exactly which media each provider supports. A saved connection alone cannot prove inference access. Confirm the sign-in path with an eligible account before release. Do not reuse the demo credential namespace for a shipping app.
 
 | Condition | Recovery to verify on a signed build |
 | --- | --- |
@@ -15,8 +35,6 @@ Run `swift run --package-path macos FreeDiveSetupDemo`. This separate developer 
 | Input monitor disabled | Stop input. Check Input Monitoring and verify the event tap is actually running before allowing restart. |
 | Provider offline | Check connectivity and configuration. Revalidate the endpoint without sending user content. Check for an uncertain previous effect before retrying. |
 | Private step | Let the user finish manually. Require fresh evidence of a safe window and an explicit restart. |
-
-Run `swift run --package-path macos FreeDiveSetupDemo --check` for the state checks. Run `swift run --package-path macos FreeDiveSetupDemo --check-shortcut` on a Mac to briefly register the chord and exercise press and release using app-local Carbon notifications. No system keystrokes are posted. Run `swift run --package-path macos FreeDiveSetupDemo --check-flow` to briefly display the real menu bar popover and live strip using disposable state. This needs a free shortcut and a window server. Regenerate the offscreen review images with `swift run --package-path macos FreeDiveSetupDemo --screenshots macos/docs/setup` on a Mac with a window server.
 
 ## Live release checklist
 

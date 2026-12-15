@@ -10,7 +10,7 @@
 flowchart TD
     Setup["One-time Mac setup<br/>Provider, voice and permissions"] --> Idle["Ready · Capture off"]
     Idle --> Quick["Hold shortcut"]
-    Idle --> Live["Menu bar → Start session"]
+    Idle --> Live["Home → Start session"]
     Quick --> Scope["Check active window and permissions"]
     Live --> Scope
     Listen --> End["Release shortcut in quick mode<br/>or Stop in either mode"]
@@ -31,9 +31,9 @@ flowchart TD
     Done -->|Still live| Listen
 ```
 
-1. **Set up once.** Choose a provider and optional voice input in the Mac app. Explain what leaves the device before requesting permissions. Close onboarding when setup finishes. On later launches, show only a menu bar icon. Keep Settings under the menu bar’s ellipsis. Recheck permissions silently on later starts. Never restore an active session or approval.
+1. **Set up once.** Choose a provider and optional voice input in the Mac app. Explain what leaves the device before requesting permissions. Open Home after setup and on subsequent launches. Keep Provider, Voice & shortcuts and Permissions in the sidebar. Offer ChatGPT sign-in separately from OpenAI API, Anthropic and OpenRouter keys. Recheck permissions silently on later starts. Never restore an active session or approval.
    - **Quick use.** Hold the shortcut to activate Free Dive from another app. Release to end quick capture. The demo uses Control–Option–Space.
-   - **Continuous use.** From the menu bar, click **Start session** once. The popover closes and a compact strip stays visible across commands. Click **Stop** to end. Releasing the shortcut does not end this mode. Keep the active app, microphone state and Stop control visible.
+   - **Continuous use.** On Home, click **Start session** once. Bloom indicates activity across commands. Click **Stop session** to end. Releasing the shortcut does not end this mode. Keep the active app, microphone state and Stop control visible.
    - **Automatic scope.** Use the current eligible app without a picker. Revalidate permissions, document identity and privacy before sharing a changed window. Discard stale actions. Pause on unknown or protected context. Starting never authorizes a commitment.
 2. **Give one instruction.** The status orb shows listening, then acting. A brief caption reflects the goal, such as “Drafting a reply to Sam.” The assistant responds visually. It never speaks back.
 3. **Watch or steer.** The cursor and click-through annotations show progress without stealing focus. Scrolling, changing fields, editing text and opening review pages need no confirmation. If the user says “actually, make it shorter,” stop the old plan and use the current draft.

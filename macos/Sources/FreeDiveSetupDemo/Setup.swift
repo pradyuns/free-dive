@@ -1,13 +1,34 @@
 import Foundation
 import Observation
 
-// Closed demo inventory. Raw endpoint URLs, provider errors and keys never enter view state.
+// Closed demo inventory. Keep raw provider errors and credentials out of the session model.
 enum Scope: String, CaseIterable {
     case mail = "Mail", notes = "Notes"
     var symbol: String { self == .mail ? "envelope" : "note.text" }
 }
 enum Provider: String, CaseIterable {
-    case stream = "Cove · Live audio", relay = "Reef · Local transcript"
+    case chatGPT = "ChatGPT", openAI = "OpenAI API", anthropic = "Anthropic", openRouter = "OpenRouter"
+
+    var keyURL: URL? {
+        switch self {
+        case .chatGPT: nil
+        case .openAI: URL(string: "https://platform.openai.com/api-keys")
+        case .anthropic: URL(string: "https://console.anthropic.com/settings/keys")
+        case .openRouter: URL(string: "https://openrouter.ai/settings/keys")
+        }
+    }
+}
+
+enum Page: String, CaseIterable {
+    case home = "Home", provider = "Provider", voice = "Voice & shortcuts", permissions = "Permissions"
+    var icon: String {
+        switch self {
+        case .home: "house"
+        case .provider: "powerplug"
+        case .voice: "mic"
+        case .permissions: "checkmark.shield"
+        }
+    }
 }
 
 enum Health: String, CaseIterable {
@@ -36,16 +57,22 @@ enum Health: String, CaseIterable {
     }
 }
 
-enum Surface { case setup, launcher, strip, recovery }
+enum Surface { case setup, idle, active, recovery }
 
 enum Activation { case quick, continuous }
 
 @MainActor @Observable
 final class Setup {
+    private(set) var page = Page.provider
+    private(set) var connecting = false
+    private(set) var signInMessage: String?
+    private let keys: ProviderKeys
+    private(set) var hasKey = false
+    private(set) var keyError = false
     private let store: UserDefaults?
     private static let key = "FreeDive.SetupDemo.preferences.v1"
     private(set) var scope: Scope? = .mail // verified foreground fixture
-    private(set) var provider = Provider.stream
+    private(set) var provider = Provider.chatGPT
     private(set) var voice = false
     private(set) var settings = true
     private(set) var configured = false
@@ -58,12 +85,14 @@ final class Setup {
     var surface: Surface {
         if issue != nil { return .recovery }
         if settings { return .setup }
-        return running ? .strip : .launcher
+        return running ? .active : .idle
     }
     private var held = false
     var shortcutAvailable = true
 
-    init(store: UserDefaults? = nil) {
+    init(store: UserDefaults? = nil, keys: ProviderKeys) {
+        self.keys = keys
+        hasKey = keys.contains(.chatGPT)
         self.store = store
         guard let values = store?.dictionary(forKey: Self.key),
               let name = values["provider"] as? String, let profile = Provider(rawValue: name),
@@ -71,7 +100,9 @@ final class Setup {
         provider = profile
         voice = enabled
         configured = true
-        settings = false
+        hasKey = keys.contains(provider)
+        settings = !hasKey
+        page = settings ? .provider : .home
         // This demo assumes a healthy Mac at launch. Never persist TCC state.
         available = Set(required)
     }
@@ -79,34 +110,100 @@ final class Setup {
     var required: [Health] { [.screen, .access] + (voice ? [.microphone] : []) }
     var missing: [Health] { required.filter { !available.contains($0) } }
     var issue: Health? { Health.allCases.first(where: faults.contains) }
-    var ready: Bool { !settings && configured && scope != nil && missing.isEmpty && faults.isEmpty }
+    var ready: Bool { !settings && hasKey && configured && scope != nil && missing.isEmpty && faults.isEmpty }
     var running: Bool { mode != nil }
     var microphoneOn: Bool { running && voice }
     var disclosure: String {
-        let input = !voice ? "typed instructions" : provider == .stream ? "microphone audio" : "a local transcript"
-        let name = provider == .stream ? "Cove" : "Reef"
+        let input = !voice ? "typed instructions" : provider == .openRouter ? "microphone audio" : "a local transcript"
+        let name = provider.rawValue
         return "\(name) receives \(input) and masked images of the active window while Free Dive is on."
     }
 
+    func navigate(_ destination: Page) {
+        guard !running, !connecting, faults.isEmpty else { return }
+        if destination == .home {
+            if settings && hasKey && missing.isEmpty { save() }
+            else if settings { cancelSettings() }
+            return
+        }
+        if !settings { openSettings() }
+        page = destination
+    }
+
+    func signIn() async {
+        guard settings, provider == .chatGPT, !connecting, !hasKey else { return }
+        if keys is MemoryKeys {
+            hasKey = keys.write("preview", for: .chatGPT)
+            return
+        }
+        connecting = true
+        signInMessage = nil
+        defer { connecting = false }
+        do {
+            let record = try await ChatGPTLogin.connect()
+            try Task.checkCancellation()
+            hasKey = keys.write(record, for: .chatGPT)
+            keyError = !hasKey
+        } catch LoginFailure.noPlan {
+            signInMessage = "ChatGPT plan access wasn’t granted. Check eligibility or choose an API key."
+        } catch {
+            signInMessage = "Sign-in didn’t finish. Please try again."
+        }
+    }
+
     func openSettings() {
-        guard surface == .launcher else { return }
+        guard surface == .idle else { return }
+        page = .provider
         previous = (provider, voice)
         settings = true
     }
     func cancelSettings() {
-        guard let previous else { return }
+        guard !connecting, let previous else { return }
         (provider, voice) = previous
         self.previous = nil
-        settings = false
+        hasKey = keys.contains(provider)
+        keyError = false
+        settings = !hasKey
+        page = settings ? .provider : .home
     }
     func setVoice(_ enabled: Bool) { if settings { voice = enabled } }
-    func choose(_ choice: Provider) { if settings { provider = choice } }
+    func choose(_ choice: Provider) {
+        guard settings, !connecting else { return }
+        signInMessage = nil
+        provider = choice
+        hasKey = keys.contains(provider)
+        keyError = false
+    }
+    func storeKey(_ input: String) -> Bool {
+        let key = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard settings, provider != .chatGPT, !key.isEmpty, key.utf8.count <= 4096,
+              !key.contains(where: { $0.isWhitespace || $0.isNewline }),
+              keys.write(key, for: provider) else {
+            keyError = true
+            return false
+        }
+        keyError = false
+        hasKey = true
+        return true
+    }
+    func removeKey() {
+        guard settings, !connecting else { return }
+        keyError = !keys.remove(provider)
+        if !keyError {
+            hasKey = false
+            if provider == .chatGPT && !(keys is MemoryKeys) {
+                UserDefaults.standard.removeObject(forKey: "fd.oauth.client")
+                UserDefaults.standard.removeObject(forKey: "fd.oauth.subject")
+            }
+        }
+    }
     func save() {
-        guard settings, missing.isEmpty, faults.isEmpty else { return }
+        guard settings, !connecting, hasKey, missing.isEmpty, faults.isEmpty else { return }
         previous = nil
         store?.set(["provider": provider.rawValue, "voice": voice], forKey: Self.key)
         configured = true
         settings = false
+        page = .home
     }
 
     func stop() {
@@ -114,15 +211,24 @@ final class Setup {
         mode = nil
         cost = nil
     }
+    private func checkConnection() -> Bool {
+        guard keys.contains(provider) else {
+            hasKey = false
+            settings = true
+            page = .provider
+            return false
+        }
+        return true
+    }
     func start() {
-        guard ready, !running else { return }
+        guard ready, !running, checkConnection() else { return }
         id = UUID()
         mode = .continuous
     }
     func press() {
         guard !held else { return }
         held = true
-        guard shortcutAvailable, ready, !running else { return }
+        guard shortcutAvailable, ready, !running, checkConnection() else { return }
         id = UUID()
         mode = .quick
     }
@@ -142,6 +248,9 @@ final class Setup {
     }
 
     // Only the demo can synthesize permission and health observations.
+    func grant(_ permission: Health) {
+        if settings && required.contains(permission) { available.insert(permission) }
+    }
     func grantRequired() {
         guard settings, faults.isEmpty else { return }
         available.formUnion(required)
