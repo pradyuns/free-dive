@@ -53,6 +53,43 @@ fn stale_policy_cannot_exhaust_the_active_generation() {
 }
 
 #[test]
+fn tool_cannot_use_a_frame_rejected_for_a_stale_timestamp() {
+    let session = open();
+    let handle = Some(session.as_ref());
+    let stale = Frame {
+        monotonic_ns: 1,
+        ..frame(2)
+    };
+    // SAFETY: both frames borrow the static JPEG.
+    unsafe {
+        assert_eq!(fd_mock_frame(handle, frame(1)), OK);
+        assert_eq!(fd_mock_frame(handle, stale), STALE);
+    }
+    assert_eq!(submit(&session, 2), STALE);
+}
+
+#[test]
+fn bad_jpeg_markers_allow_recovery_with_a_newer_frame() {
+    for bytes in [[0, 0, 255, 217], [255, 216, 0, 0]] {
+        let session = open();
+        let handle = Some(session.as_ref());
+        let bad = Frame {
+            jpeg: bytes.as_ptr(),
+            length: bytes.len(),
+            ..frame(2)
+        };
+        // SAFETY: bytes and the static JPEG remain readable throughout the calls.
+        unsafe {
+            assert_eq!(fd_mock_frame(handle, frame(1)), OK);
+            assert_eq!(fd_mock_frame(handle, bad), INVALID);
+            assert_eq!(submit(&session, 2), STALE);
+            assert_eq!(fd_mock_frame(handle, frame(3)), OK);
+        }
+        assert_eq!(submit(&session, 3), DENIED);
+    }
+}
+
+#[test]
 fn malformed_buffers_revoke_without_ending_the_session() {
     let session = open();
     let handle = Some(session.as_ref());

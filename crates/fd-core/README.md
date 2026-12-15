@@ -33,7 +33,7 @@ does not link this probe. Existing fd-protocol types and semantics are unchanged
 
 | Input | v1 probe contract |
 | --- | --- |
-| Time | Monotonic capture nanoseconds on the same clock. Strict increase within each stream. |
+| Time | Monotonic capture nanoseconds on the same clock. Strict increase within each stream. Each PCM timestamp marks the capture time of the first sample in the buffer. |
 | Frame | Pre-masked overview JPEG, 4 bytes to 8 MiB. The probe checks markers only. Host owns redaction. Use strictly increasing IDs from 1 through UINT64_MAX − 1. A newer invalid frame revokes the prior observation and consumes its own ID. Recover with a higher ID and a timestamp newer than the last accepted frame. |
 | Window | Mock PID 999, window 101, top-left logical bounds [0,1512) × [0,982). A different owner or window or newer policy frame cancels this session. |
 | PCM | Exactly 320 signed native-endian int16 samples, mono at 16 kHz. Only envelope and ordering checked. |
