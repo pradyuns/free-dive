@@ -1,40 +1,5 @@
 import AppKit
 
-final class IntentBridge {
-    private let child = Process()
-    private let input = Pipe()
-    private let output = Pipe()
-
-    init(path: String) throws {
-        child.executableURL = URL(fileURLWithPath: path)
-        child.standardInput = input
-        child.standardOutput = output
-        try child.run()
-    }
-
-    func newTarget() throws {
-        try input.fileHandleForWriting.write(contentsOf: Data("new-target\n".utf8))
-    }
-
-    func assess(_ final: Final) throws -> String {
-        let timestamp = (final.speechEnd ?? final.received) / 1_000_000
-        let text = final.text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-        let line = "\(timestamp)\t\(text)\n"
-        try input.fileHandleForWriting.write(contentsOf: Data(line.utf8))
-        var bytes = Data()
-        while let byte = try output.fileHandleForReading.read(upToCount: 1)?.first {
-            if byte == 10 { return String(decoding: bytes, as: UTF8.self) }
-            bytes.append(byte)
-        }
-        throw Failure("intent bridge closed")
-    }
-
-    func close() {
-        try? input.fileHandleForWriting.close()
-        child.waitUntilExit()
-    }
-}
-
 enum Mode: String { case transcript, fixtures, file, paced, dictation }
 enum Intervention { case none, changeThread, approve }
 
