@@ -516,6 +516,9 @@ extension Pilot {
         let token = turn
         work = Task {
             do {
+                #if FD_LIVE_FIXTURES
+                if let file = LiveTrial.current?.speechFile { await selected.restrict(to: file) }
+                #endif
                 let state = try await selected.connect()
                 guard token == turn else { return }
                 attach(selected, state: state, kind: kind)

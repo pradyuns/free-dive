@@ -20,6 +20,10 @@ enum PilotTarget: String, CaseIterable, Sendable {
 actor MacSurface: DesktopSurface {
     let pid: pid_t
     let kind: PilotTarget
+    #if FD_LIVE_FIXTURES
+    private var fixtureFile: URL?
+    func restrict(to file: URL) { fixtureFile = file.resolvingSymlinksInPath() }
+    #endif
     private let app: AXUIElement
     private let windowIdentity = UUID()
     private var window: AXUIElement?
@@ -110,6 +114,13 @@ actor MacSurface: DesktopSurface {
               read(root, "AXSubrole") as? String == "AXStandardWindow",
               read(root, "AXMinimized") as? Bool == false,
               try elements(root, "AXSheets").isEmpty else { throw DesktopError.window }
+        #if FD_LIVE_FIXTURES
+        if let fixtureFile {
+            guard kind == .textEdit, let path = read(root, "AXDocument") as? String,
+                  let file = URL(string: path), file.isFileURL,
+                  file.resolvingSymlinksInPath() == fixtureFile else { throw DesktopError.changed }
+        }
+        #endif
         if let window, !CFEqual(window, root) { throw DesktopError.changed }
         return root
     }

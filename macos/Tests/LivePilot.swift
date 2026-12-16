@@ -24,13 +24,20 @@ func label(_ node: AXUIElement) -> String {
 func check() throws {
   guard AXIsProcessTrusted() else { throw CheckError("Runner needs Accessibility") }
   let process = Process()
-  let arguments = Array(CommandLine.arguments.dropFirst())
+  var arguments = Array(CommandLine.arguments.dropFirst())
+  let speech = arguments.first == "--speech-fixture"
+  let tag = UUID().uuidString
+  if speech {
+    arguments.removeFirst()
+    guard arguments.count == 2 else { throw CheckError("Speech fixture requires an explicit test bundle") }
+    process.arguments = ["pilot-fixture", "speech", tag]
+  }
   let bundle: URL
   if arguments.isEmpty {
     bundle = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Free Dive Local.app")
   } else if arguments.count == 2, arguments[0] == "--app" {
     bundle = URL(fileURLWithPath: arguments[1])
-  } else { throw CheckError("Usage: LivePilot [--app PATH]") }
+  } else { throw CheckError("Usage: LivePilot [--speech-fixture] [--app PATH]") }
   process.executableURL = bundle.appendingPathComponent("Contents/MacOS/FreeDiveLocal")
   var environment = ProcessInfo.processInfo.environment
   environment["FD_PILOT_UI_TEST"] = "1"
@@ -56,14 +63,24 @@ func check() throws {
     throw CheckError("Missing " + title)
   }
   func press(_ title: String) throws {
-    let n = try find(title)
-    guard AXUIElementPerformAction(n, "AXPress" as CFString) == .success else {
-      throw CheckError("Press failed " + title)
-    }
+    let end = ContinuousClock.now + .seconds(5)
+    repeat {
+      if let n = nodes().first(where: {
+        let role = read($0, "AXRole") as? String
+        return (role == "AXButton" || role == "AXRadioButton")
+          && label($0) == title && read($0, "AXEnabled") as? Bool == true
+      }) {
+        let result = AXUIElementPerformAction(n, "AXPress" as CFString)
+        guard result == .success else { throw CheckError("Press failed \(title) \(result.rawValue)") }
+        break
+      }
+      Thread.sleep(forTimeInterval: 0.03)
+      guard ContinuousClock.now < end else { throw CheckError("Missing enabled button " + title) }
+    } while true
     Thread.sleep(forTimeInterval: 0.08)
   }
   let url = FileManager.default.temporaryDirectory.appendingPathComponent(
-    "FreeDive-\(UUID().uuidString).txt")
+    "FreeDive-\(tag).txt")
   let contents = String(repeating: "Free Dive scroll test\n", count: 300)
   try contents.write(to: url, atomically: true, encoding: .utf8)
   let opener = Process()
@@ -104,63 +121,90 @@ func check() throws {
       }
     }
   }
-  func position() throws -> Double {
+  func scrollbar() throws -> AXUIElement {
     guard let current = target(), CFEqual(w, current),
       let bar = tree(w).first(where: {
         read($0, "AXRole") as? String == "AXScrollBar"
           && read($0, "AXOrientation") as? String == "AXVerticalOrientation"
-      }),
-      let value = read(bar, "AXValue") as? NSNumber
+      })
     else { throw CheckError("No fixture scrollbar") }
+    return bar
+  }
+  func position() throws -> Double {
+    guard let value = read(try scrollbar(), "AXValue") as? NSNumber else { throw CheckError("No scroll value") }
     return value.doubleValue
   }
   _ = NSRunningApplication(processIdentifier: process.processIdentifier)?.activate()
   Thread.sleep(forTimeInterval: 0.4)
 
-  try press("Sample")
-  try press("Send to Ben")
-  try press("Run")
-  _ = try find("Simulate send to Ben")
-  try press("Cancel")
-  guard !nodes().contains(where: { label($0) == "Simulate send to Ben" }) else {
-    throw CheckError("Sample approval survived cancel")
+  if speech {
+    // This control exists only on a separately compiled synthetic-audio bundle.
+    // Never press Speak or request microphone access in a live test.
+    _ = try find("Play test voice")
+  } else {
+    try press("Sample")
+    try press("Send to Ben")
+    try press("Run")
+    _ = try find("Simulate send to Ben")
+    try press("Cancel")
+    guard !nodes().contains(where: { label($0) == "Simulate send to Ben" }) else {
+      throw CheckError("Sample approval survived cancel")
+    }
+    print("Sample pending approval cancellation passed")
+    try press("Notes")
+    try press("Create a note saying pick up coffee")
+    try press("Run")
+    _ = try find("Create note")
+    _ = try find("pick up coffee")
+    try press("Discard")
+    guard !nodes().contains(where: { label($0) == "Create note" }) else {
+      throw CheckError("Discard failed")
+    }
+    print("Notes preview and discard passed")
+    try press("TextEdit")
+    try press("Draft text hello world")
+    try press("Run")
+    _ = try find("Create document")
+    try press("Stop")
+    guard !nodes().contains(where: { label($0) == "Create document" }) else {
+      throw CheckError("Stop failed")
+    }
+    print("TextEdit preview and Stop passed")
   }
-  print("Sample pending approval cancellation passed")
-  try press("Notes")
-  try press("Create a note saying pick up coffee")
-  try press("Run")
-  _ = try find("Create note")
-  _ = try find("pick up coffee")
-  try press("Discard")
-  guard !nodes().contains(where: { label($0) == "Create note" }) else {
-    throw CheckError("Discard failed")
-  }
-  print("Notes preview and discard passed")
-  try press("TextEdit")
-  try press("Draft text hello world")
-  try press("Run")
-  _ = try find("Create document")
-  try press("Stop")
-  guard !nodes().contains(where: { label($0) == "Create document" }) else {
-    throw CheckError("Stop failed")
-  }
-  print("TextEdit preview and Stop passed")
   let initial = try position()
   guard initial == 0 else { throw CheckError("Initial scroll position must be zero") }
   try press("Connect existing window")
   _ = try find("Disconnect")
   for action in ["Scroll down", "Scroll up"] {
     let before = try position()
-    try press(action)
-    _ = try position()
-    try press("Run")
+    if speech {
+      try press("Play test voice")
+    } else {
+      try press(action)
+      _ = try position()
+      try press("Run")
+    }
+    let limit = ContinuousClock.now + .seconds(8)
+    while try abs(position() - before) < 0.001, ContinuousClock.now < limit {
+      Thread.sleep(forTimeInterval: 0.02)
+    }
     _ = try find("Verified 1 of 1 steps.")
     let actual = try position()
     print(action, before, actual)
     let expected = action == "Scroll down" ? initial + 0.15 : initial
     guard abs(expected - actual) < 0.015 else { throw CheckError("Independent scroll mismatch") }
   }
-  print("Live TextEdit round trip passed")
+  if !speech {
+    guard AXUIElementSetAttributeValue(try scrollbar(), "AXValue" as CFString, NSNumber(value: 0.42)) == .success,
+          abs(try position() - 0.42) < 0.01 else { throw CheckError("Manual change did not take") }
+    try press("Scroll up")
+    _ = try position()
+    try press("Run")
+    _ = try find("Verified 1 of 1 steps.")
+    guard abs(try position() - 0.27) < 0.015 else { throw CheckError("Manual scroll broke the next command") }
+    print("Manual scroll followed by a fresh command passed")
+  }
+  print(speech ? "Paced synthetic speech to live TextEdit passed" : "Live TextEdit round trip passed")
 }
 do { try check() } catch {
   print(error)

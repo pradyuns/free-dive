@@ -47,6 +47,12 @@ struct PilotView: View {
         return "Mic off"
     }
 
+    private var speak: some View {
+        Button(model.listening ? "Finish" : "Speak") {
+            if model.listening { model.finish() } else { model.listen() }
+        }.disabled((model.busy && !model.listening) || model.creating)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
@@ -70,9 +76,13 @@ struct PilotView: View {
                         .disabled(model.busy || model.creating)
                     Button("Run") { run() }.disabled(model.command.isEmpty || model.busy || model.creating)
                         .buttonStyle(.borderedProminent)
-                    Button(model.listening ? "Finish" : "Speak") {
-                        if model.listening { model.finish() } else { model.listen() }
-                    }.disabled((model.busy && !model.listening) || model.creating)
+                    #if FD_LIVE_FIXTURES
+                    if let trial = LiveTrial.current, trial.speechFile != nil {
+                        Button("Play test voice") { Task { trial.play(model) } }.disabled(model.busy)
+                    } else { speak }
+                    #else
+                    speak
+                    #endif
                 }.controlSize(.large)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
