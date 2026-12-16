@@ -1,5 +1,5 @@
 #!/bin/bash
-# Usage: macos/build-pilot [output.app] [--release]
+# Usage: macos/build-pilot [output.app] [--release [--identity SIGNING_IDENTITY]]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out="$PWD/macos/.build/Free Dive Local.app"
@@ -11,10 +11,17 @@ if [[ $# -gt 0 && $1 != --* ]]; then
     shift
 fi
 profile=debug
-if [[ $# == 1 && $1 == --release ]]; then
+identity=-
+if [[ $# -ge 1 && $1 == --release ]]; then
     profile=release
-elif [[ $# != 0 ]]; then
-    echo "usage: macos/build-pilot [output.app] [--release]" >&2
+    shift
+    if [[ $# == 2 && $1 == --identity && -n $2 ]]; then
+        identity=$2
+        shift 2
+    fi
+fi
+if [[ $# != 0 ]]; then
+    echo "usage: macos/build-pilot [output.app] [--release [--identity SIGNING_IDENTITY]]" >&2
     exit 64
 fi
 if [[ $profile == release && ${FD_LIVE_FIXTURES:-0} != 0 ]]; then
@@ -88,6 +95,13 @@ cat > "$contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 plutil -lint "$contents/Info.plist"
+if [[ $profile == release ]]; then
+    # Seal nested code first. The default ad hoc signature needs no account
+    # or network. It cannot supply stable identity for permission retention.
+    codesign --force --sign "$identity" --timestamp=none --identifier "$identifier.intent" "$contents/MacOS/spoken_intent"
+    codesign --force --sign "$identity" --timestamp=none "$stage/Pilot.app"
+    codesign --verify --deep --strict "$stage/Pilot.app"
+fi
 if [[ -d $out ]]; then
     mv "$out" "$stage/previous.app"
 fi

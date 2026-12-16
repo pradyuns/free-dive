@@ -16,9 +16,12 @@ bin_dir = contents / "MacOS"
 main = bin_dir / "FreeDiveLocal"
 helper = bin_dir / "spoken_intent"
 plist = contents / "Info.plist"
-expected = {contents, plist, bin_dir, main, helper}
+seal = contents / "_CodeSignature"
+expected = {contents, plist, bin_dir, main, helper, seal, seal / "CodeResources"}
 if set(app.rglob("*")) != expected or any(path.is_symlink() for path in expected):
     sys.exit("Unexpected bundle layout")
+
+subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], check=True, timeout=30)
 
 info = plistlib.loads(plist.read_bytes())
 for key, value in {
