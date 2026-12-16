@@ -8,7 +8,14 @@ final class Pilot: ObservableObject {
     private let bridge: IntentBridge
     private let driver = Driver(Conversation(names: ["Alice", "Ben", "Sam", "Sam"]))
     @Published var command = ""
-    @Published private(set) var target: PilotTarget = .sample
+    @Published private(set) var target: PilotTarget = .home
+    @Published private(set) var draft: ComposeDraft?
+    @Published private(set) var reviewID: UUID?
+    private let handoff: ComposeHandoff
+    @Published private(set) var guidance: VisualGuidance?
+    @Published var phrase = ""
+    @Published var automaticFinish = false
+    private var endedAutomatically = false
     @Published private(set) var connection: DesktopState?
     @Published private(set) var watching = false
     @Published private(set) var changes = 0
@@ -26,7 +33,7 @@ final class Pilot: ObservableObject {
     @Published private(set) var message = Message(thread: "", body: "")
     @Published private(set) var sent: Message?
     @Published private(set) var review = false
-    @Published private(set) var status = "Try a sample request or type your own."
+    @Published private(set) var status = "Type a request or click Speak. Your microphone is off."
     @Published private(set) var busy = false
     @Published private(set) var startingMic = false
     @Published private(set) var listening = false
@@ -44,7 +51,8 @@ final class Pilot: ObservableObject {
     private let start = now()
     private var sequence = 0
 
-    init(path: String, log: URL) throws {
+    init(path: String, log: URL, handoff: ComposeHandoff = ComposeHandoff()) throws {
+        self.handoff = handoff
         self.log = log
         let fd = open(log.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Failure("Cannot create log") }
@@ -54,6 +62,8 @@ final class Pilot: ObservableObject {
     }
 
     private enum Event: String {
+        case focusLost, editing, selectedTarget, draftReady, composerRequested, composerUnavailable, autoEndpoint, previewOnly, routed, clarified
+        case visualSearch, visualMatch, visualAmbiguous, visualMiss, visualLost
         case createRequested, createVerified, createDenied, createShared, createUncertain
         case navigate, attached, detached, watchOn, watchOff, planStart, planReady, planFailed
         case actionStart, stepVerified, targetChanged, actionFailed, confirmedInsert, insertVerified
@@ -82,7 +92,31 @@ final class Pilot: ObservableObject {
         marked = logging
     }
 
+    var hasPendingWork: Bool {
+        review || busy || draft != nil || !pendingText.isEmpty || !proposal.isEmpty
+    }
+
+    func replaceCommand(_ text: String) {
+        // macOS can write the unchanged value back on field resignation.
+        guard !text.utf8.elementsEqual(command.utf8) else { return }
+        if hasPendingWork { record(.editing); stop() }
+        command = text
+    }
+
+    func resignFocus() {
+        if watching { stopVisual() }
+        // A permission sheet can steal focus before capture starts. During
+        // creation the single request may already be inside the other app.
+        guard !creating, !checkingAccess, hasPendingWork else { return }
+        record(.focusLost)
+        stop()
+    }
+
     private func invalidate() {
+        handoff.cancel()
+        draft = nil
+        reviewID = nil
+        endedAutomatically = false
         proposal = ""
         pendingText = ""
         remote = false
@@ -120,6 +154,7 @@ final class Pilot: ObservableObject {
     }
 
     func submit() {
+        guard !creating else { return }
         invalidate()
         record(.typed)
         let text = command
@@ -134,13 +169,30 @@ final class Pilot: ObservableObject {
         busy = false
         listening = false
         finalText = text
-        guard !text.isEmpty, text.utf8.count <= 1024,
-              !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || CharacterSet.illegalCharacters.contains($0) })
+        guard LocalRequest.accepts(text)
         else { status = "Use one short request."; record(.withheld); return }
         let t = now()
         do {
-            let newBody = NewDocument.body(text, target: target, connected: connection != nil)
-            let intent = newBody.map { "draft text " + $0 } ?? text
+            let request = LocalRequest.parse(text, target: target, connected: connection != nil)
+            if case .cancel = request {
+                stop()
+                return
+            }
+            if case .clarify(let hint) = request {
+                status = hint
+                record(.clarified)
+                return
+            }
+            if let destination = request.destination, target != destination {
+                try bridge.newTarget()
+                stopVisual()
+                phrase = ""
+                connection = nil
+                surface = nil
+                target = destination
+                record(.routed)
+            }
+            let intent = request.assessment(text)
             let scope = try bridge.assess(Final(text: intent, start: t, speechEnd: nil, received: t, maxLateMs: nil))
             switch scope {
             case "navigate": record(.navigate)
@@ -150,10 +202,24 @@ final class Pilot: ObservableObject {
             default: record(.hold)
             }
             if target != .sample {
-                if let newBody, scope == "prepare" {
-                    stage(newBody, new: true)
-                } else {
+                if scope == "cancel" { stop(); return }
+                switch request {
+                case .create(_, let body) where scope == "prepare":
+                    stage(body, new: true)
+                case .compose(let draft) where scope == "prepare":
+                    stageComposer(draft)
+                case .navigation(let kind, _) where scope == "navigate":
+                    guard kind != nil else {
+                        status = "Choose Safari or TextEdit, or name the app in your request."
+                        record(.clarified)
+                        return
+                    }
+                    routeDesktop(intent, scope: scope, isVoice: voice)
+                case .other where target.hasWindow:
                     routeDesktop(text, scope: scope, isVoice: voice)
+                default:
+                    status = "Held. Try a single, specific request. No action taken."
+                    record(.withheld)
                 }
                 return
             }
@@ -210,6 +276,7 @@ final class Pilot: ObservableObject {
     }
 
     func listen() {
+        guard !creating else { return }
         invalidate()
         busy = true
         finalText = ""
@@ -252,7 +319,11 @@ final class Pilot: ObservableObject {
             status = "Starting microphone… Wait for Listening."
             record(.starting)
             timeout(token, seconds: 8)
-            let mic = Microphone()
+            let endpoint: (@MainActor @Sendable () -> Void)?
+            if automaticFinish {
+                endpoint = { [weak self] in self?.finishIfCurrent(token) }
+            } else { endpoint = nil }
+            let mic = Microphone(onEndpoint: endpoint)
             microphone = mic
             var opening = true
             do {
@@ -262,7 +333,8 @@ final class Pilot: ObservableObject {
                 startingMic = false
                 listening = true
                 record(.listening)
-                status = "Listening on this Mac. Click Finish after speaking."
+                status = endpoint == nil ? "Listening on this Mac. Click Finish after speaking." :
+                    "Listening. Pause to finish or click Finish now."
                 timeout(token, seconds: 18)
                 let text = try await mic.recognize()
                 guard token == turn else { mic.cancel(); return }
@@ -303,6 +375,13 @@ final class Pilot: ObservableObject {
         }
     }
 
+    func finishIfCurrent(_ token: Int) {
+        guard token == turn, listening, automaticFinish else { return }
+        endedAutomatically = true
+        record(.autoEndpoint)
+        finish()
+    }
+
     func finish() {
         guard listening else { return }
         listening = false
@@ -315,22 +394,35 @@ final class Pilot: ObservableObject {
 
 extension Pilot {
     func choose(_ destination: PilotTarget) {
-        stop()
+        if hasPendingWork { record(.selectedTarget) }
+        stopVisual()
+        invalidate()
         surface = nil
         connection = nil
         do { try bridge.newTarget() }
         catch { status = "Local intent check failed. Restart the app."; return }
         target = destination
+        phrase = ""
         finalText = ""
         command = ""
-        status = destination == .notes ? "Ready to draft a new note." : destination == .textEdit ? "Draft a new document or connect an existing window." : destination == .sample ? "Simulation only." : "Open the intended window, then click Connect."
+        status = switch destination {
+        case .home: "What would you like to do?"
+        case .notes: "Ready to draft a new note."
+        case .textEdit: "Create a document or connect an existing window."
+        case .safari: "Open the intended Safari window, then click Connect."
+        case .compose: "Use an email address or international phone number. You control Send."
+        case .sample: "Simulation only."
+        }
         record(.detached)
     }
 
     func connect() {
         let kind = target
+        guard kind.hasWindow, !busy, !creating else { return }
+        let prior = proposal
         choose(kind)
-        guard kind != .sample, AXIsProcessTrusted() else { failed(DesktopError.permission, turn); return }
+        proposal = prior
+        guard AXIsProcessTrusted() else { failed(DesktopError.permission, turn); return }
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: kind.bundle)
         guard apps.count == 1, let app = apps.first else { failed(DesktopError.window, turn); return }
         let selected = MacSurface(pid: app.processIdentifier, kind: kind)
@@ -361,6 +453,7 @@ extension Pilot {
         visual.stop()
         if watching { record(.watchOff) }
         watching = false
+        guidance = nil
         changes = 0
     }
 
@@ -369,18 +462,33 @@ extension Pilot {
         guard let mac = surface as? MacSurface, let baseline = connection, target == .textEdit else { return }
         watchGeneration += 1
         let generation = watchGeneration
+        let query = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard query.isEmpty || (LocalRequest.accepts(query) && query.utf8.count <= 120) else {
+            status = "Use a single short phrase."
+            return
+        }
         watching = true
+        if !query.isEmpty { guidance = .checking; record(.visualSearch) }
         record(.watchOn)
         visualWork = Task {
             do {
                 let id = try await mac.visualID()
                 try Task.checkCancellation()
-                try await visual.start(pid: mac.pid, windowID: id, validate: {
+                try await visual.start(pid: mac.pid, windowID: id, phrase: query, onGuidance: { [weak self] value in
+                    guard let self, generation == watchGeneration, watching, guidance != value else { return }
+                    guidance = value
+                    switch value {
+                    case .found: record(.visualMatch)
+                    case .ambiguous: record(.visualAmbiguous)
+                    case .missing: record(.visualMiss)
+                    case .checking: break
+                    }
+                }, validate: {
                     await mac.matchesVisualScope(baseline, windowID: id)
                 }) { [weak self] changed in
                     guard let self, generation == watchGeneration else { return }
                     if changed { changes += 1 }
-                    else { stopVisual(); status = "Window observation stopped. Check scope and Screen Recording permission." }
+                    else { record(.visualLost); stopVisual(); status = "Window observation stopped. Check scope and Screen Recording permission." }
                 }
                 try await Task.sleep(for: .seconds(30))
                 guard generation == watchGeneration, !Task.isCancelled else { return }
@@ -408,13 +516,24 @@ extension Pilot {
     }
 
     private func routeDesktop(_ text: String, scope: String, isVoice: Bool) {
-        guard surface != nil, connection != nil else { status = "Connect a window first."; return }
+        guard surface != nil, connection != nil else {
+            if scope == "navigate", DesktopStep.parse(text) != nil {
+                proposal = text
+                status = "Connect the intended window to review these steps."
+                record(.previewOnly)
+            } else {
+                status = "Connect a compatible window or create a new document."
+                record(.withheld)
+            }
+            return
+        }
         if scope == "cancel" || ["stop", "cancel"].contains(text.lowercased()) { stop(); return }
         if scope == "navigate", let steps = DesktopStep.parse(text) {
             // Spoken "tap" has previously decoded as "tab". Require a separate choice.
-            if isVoice && steps.contains(where: \.tab) {
+            if isVoice && (endedAutomatically || steps.contains(where: \.tab)) {
                 proposal = steps.map(\.rawValue).joined(separator: " then ")
-                status = "Check the tab request before running it."
+                status = "Check the spoken steps before running them."
+                record(.previewOnly)
                 return
             }
             execute(steps)
@@ -432,7 +551,49 @@ extension Pilot {
         record(.withheld)
     }
 
+    private func stageComposer(_ value: ComposeDraft) {
+        handoff.prepare(value)
+        draft = value
+        let token = turn
+        let until = ContinuousClock.now + .seconds(60)
+        insertUntil = until
+        deadline = Task { [weak self] in
+            do { try await Task.sleep(until: until, clock: .continuous) } catch { return }
+            guard let self, turn == token, draft?.id == value.id else { return }
+            expireInsert()
+        }
+        status = "Check the recipient and text. Opening a draft never presses Send."
+        record(.draftReady)
+    }
+
+    func editRequest() {
+        let text = finalText
+        stop()
+        command = text
+        status = "Edit the request, then choose Run to review again."
+    }
+
+    func openComposer(_ id: UUID) {
+        guard let current = draft, current.id == id, !busy, !creating else { return }
+        guard let insertUntil, ContinuousClock.now < insertUntil else { expireInsert(); return }
+        deadline?.cancel()
+        draft = nil
+        self.insertUntil = nil
+        let token = turn
+        let result = handoff.open(id)
+        guard token == turn else { return }
+        switch result {
+        case .requested:
+            status = "Requested an unsent draft. Check the recipient and text in the other app before sending."
+            record(.composerRequested)
+        case .unavailable, .stale:
+            status = "Composer unavailable. Check the app and its account settings."
+            record(.composerUnavailable)
+        }
+    }
+
     private func stage(_ body: String, new: Bool) {
+        reviewID = UUID()
         createsNew = new
         pendingText = body
         let token = turn
@@ -449,12 +610,13 @@ extension Pilot {
 
     private func expireInsert() {
         invalidate()
-        status = "Insert expired. Repeat the request to try again."
+        status = "Review expired. Repeat the request to try again."
         record(.expired)
     }
 
-    func insertDraft() {
-        guard !pendingText.isEmpty, !busy, !creating else { return }
+    func insertDraft(_ id: UUID) {
+        guard id == reviewID, !pendingText.isEmpty, !busy, !creating else { return }
+        reviewID = nil
         guard let insertUntil, ContinuousClock.now < insertUntil else { expireInsert(); return }
         deadline?.cancel()
         self.insertUntil = nil
@@ -543,7 +705,7 @@ extension Pilot {
 
     func suggest(_ text: String, apiModel: String, key: String,
                  planner: @escaping Planner = PilotPlanner.plan(request:model:key:)) {
-        guard !text.isEmpty, text.utf8.count <= 1024, target != .sample, !key.isEmpty, !busy else { return }
+        guard !text.isEmpty, text.utf8.count <= 1024, target.hasWindow, connection != nil, !key.isEmpty, !busy, !creating else { return }
         invalidate()
         let token = turn
         finalText = text

@@ -7,7 +7,7 @@ struct DesktopPanel: View {
     @State private var providerModel = ""
     @State private var showCloud = false
 
-    private var request: String { model.command.isEmpty ? model.finalText : model.command }
+    private var request: String { model.command }
     private var capabilities: String {
         guard let state = model.connection else { return "Disconnected" }
         var found = [String]()
@@ -17,9 +17,46 @@ struct DesktopPanel: View {
         return found.isEmpty ? "No supported controls" : found.joined(separator: "  ·  ")
     }
 
+    private func help(_ icon: String, _ title: String, _ request: String) -> some View {
+        Button { model.replaceCommand(request) } label: {
+            HStack(spacing: 12) {
+                Image(systemName: icon).font(.title3).foregroundStyle(.teal).frame(width: 22)
+                Text(title).fontWeight(.medium)
+                Spacer()
+                Text(request).foregroundStyle(.secondary).lineLimit(1)
+                Image(systemName: "arrow.up.left").font(.caption).foregroundStyle(.secondary)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain).disabled(model.busy)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if model.target == .notes {
+            if model.target == .home {
+                Label("One request at a time", systemImage: "sparkles").font(.headline)
+                help("note.text", "Create a note", "Make a note that says bring the camera")
+                help("doc.badge.plus", "Start a document", "Create a document saying Weekend plans")
+                help("safari", "Navigate Safari", "Go to the next tab in Safari")
+                help("envelope", "Prepare an unsent draft", "Email alex@example.com saying hello")
+            } else if model.target == .compose {
+                if let draft = model.draft {
+                    Label(draft.channel == .email ? "Unsent email" : "Unsent message",
+                          systemImage: draft.channel == .email ? "envelope" : "message").font(.headline)
+                    Text(verbatim: "To  " + draft.recipient).textSelection(.enabled)
+                    Text(verbatim: draft.body).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    Text("Opens the system composer. Check its fields before sending. Review expires in 60 seconds.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Button("Discard") { model.stop() }
+                        Button(draft.channel == .email ? "Open email draft" : "Open message draft") {
+                            model.openComposer(draft.id)
+                        }.buttonStyle(.borderedProminent)
+                    }
+                } else {
+                    Label("Draft in Mail or Messages", systemImage: "square.and.pencil").font(.headline)
+                    Text("Give one email address or international number. Check the draft here, then finish it in the other app. Free Dive doesn’t press Send.")
+                    Text("Example  ·  Message +12025550124 saying hello").foregroundStyle(.secondary)
+                }
+            } else if model.target == .notes {
                 Label("New Apple Note", systemImage: "note.text").font(.headline)
                 Text("Uses your default Notes folder and may sync to your account. Existing notes stay untouched.")
             } else if model.createsNew {
@@ -31,11 +68,6 @@ struct DesktopPanel: View {
                         .font(.headline)
                     Spacer()
                     if model.connection != nil {
-                        if model.target == .textEdit {
-                            Button(model.watching ? "Stop watching (\(model.changes))" : "Watch for 30s") {
-                                model.toggleVisual()
-                            }
-                        }
                         Button("Disconnect") { model.choose(model.target) }
                     } else {
                         Button("Accessibility settings") {
@@ -50,6 +82,20 @@ struct DesktopPanel: View {
                     Text(verbatim: window.title.isEmpty ? "Main window · Title unavailable" : window.title)
                         .font(.headline).lineLimit(2).truncationMode(.middle)
                 }
+                if model.target == .textEdit, model.connection != nil {
+                    HStack {
+                        TextField("Optional phrase to find on screen", text: $model.phrase)
+                            .disabled(model.watching || model.busy)
+                        Button(model.watching ? "Stop watching" : "Watch for 30s") {
+                            model.toggleVisual()
+                        }.disabled(!model.watching && model.busy)
+                    }
+                    if let guidance = model.guidance {
+                        Text(guidance.summary).fontWeight(.medium)
+                    } else if model.watching {
+                        Text("Watching this window · \(model.changes) changes").fontWeight(.medium)
+                    }
+                }
                 Text(model.connection == nil
                      ? model.target == .textEdit ? "Draft text creates a new document. Connect only to work in an existing window." : "Connect to the main window of \(model.target.rawValue). Use a test document or tabs."
                      : model.target == .textEdit
@@ -57,12 +103,12 @@ struct DesktopPanel: View {
                         : "Navigation uses native controls only. Web page buttons are excluded.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if !model.pendingText.isEmpty {
+            if let id = model.reviewID, !model.pendingText.isEmpty {
                 Text("Review expires in 30 seconds.").font(.caption)
-                Text(model.pendingText).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: model.pendingText).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Discard") { model.stop() }
-                    Button(model.createsNew ? (model.target == .notes ? "Create note" : "Create document") : "Insert into empty TextEdit document") { model.insertDraft() }.buttonStyle(.borderedProminent)
+                    Button(model.createsNew ? (model.target == .notes ? "Create note" : "Create document") : "Insert into empty TextEdit document") { model.insertDraft(id) }.buttonStyle(.borderedProminent)
                 }
             }
             if !model.proposal.isEmpty {
@@ -73,7 +119,7 @@ struct DesktopPanel: View {
                     Button("Run these steps") { model.useProposal() }.disabled(model.busy || model.connection == nil)
                 }
             }
-            if model.target != .notes {
+            if model.target.hasWindow && model.connection != nil {
                 Divider()
                 DisclosureGroup("Ask OpenRouter for a navigation plan", isExpanded: $showCloud) {
                     VStack(alignment: .leading, spacing: 8) {

@@ -37,6 +37,16 @@ enum ScopedNavigationChecks {
                 throw Fault.checkFailed
             } catch DesktopError.unavailable {}
         }
+        let chain = ["AXWindow", "AXSplitGroup", "AXTabGroup", "AXGroup"]
+        func bridge(_ kind: PilotTarget = .safari, path: [String]? = nil, role: String = "AXGroup",
+                    children: [String] = ["AXScrollArea"], app: Bool = true, window: Bool = true) -> Bool {
+            MacSurface.allowsPageBridge(kind, path: path ?? chain, role: role, children: children,
+                                        sameApp: app, sameWindow: window)
+        }
+        guard bridge(), !bridge(.textEdit), !bridge(path: chain + ["AXWebArea"]),
+              !bridge(role: "AXButton"), !bridge(children: ["AXRadioButton"]),
+              !bridge(children: ["AXScrollArea", "AXGroup"]), !bridge(app: false),
+              !bridge(window: false) else { throw Fault.checkFailed }
         let window = UUID()
         func state(_ title: String = "A", selection: Int = 0, position: Double = 0.5) -> DesktopState {
             DesktopState(title: title, document: 7, tabs: [1, 2], selection: selection,

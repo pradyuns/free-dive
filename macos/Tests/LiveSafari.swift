@@ -228,13 +228,7 @@ func exercise(_ fixture: Fixture, executable: URL) throws {
   let initial = try wait("No unique Safari page scrollbar") { fixture.position(expected) }
   guard initial < 0.015 else { throw Failure("Fixture did not start at the top") }
   for (command, target) in [("Scroll down", initial + 0.15), ("Scroll up", initial)] {
-    // The Safari example combines both steps. Split them to observe each result.
-    let example = "Scroll down then scroll up"
-    try press(example)
-    let input = try field(example)
-    try fixture.require(expected)
-    guard AXUIElementSetAttributeValue(input, "AXValue" as CFString, command as CFString) == .success
-    else { throw Failure("Cannot set Free Dive command") }
+    try press(command)
     try run(command)
     _ = try wait("Unexpected Safari position after " + command) {
       fixture.position(expected).flatMap { abs($0 - target) < 0.015 ? $0 : nil }
@@ -258,9 +252,9 @@ func live(_ bundle: URL) throws {
   }
   var pages = [String: URL]()
   for letter in ["A", "B", "C"] {
-    let name = "\(id.prefix(8))-\(letter)-\(UUID().uuidString)"
-    let title = "Free Dive \(id.prefix(8)) \(letter)"
-    let url = directory.appendingPathComponent(name + ".html")
+    // Safari can use the filename stem instead of the page title on a tab.
+    let title = "FreeDive-\(id.prefix(12))-\(letter)"
+    let url = directory.appendingPathComponent(title + ".html")
     try "<!doctype html><title>\(title)</title><body style='height:10000px'>\(letter)"
       .write(to: url, atomically: true, encoding: .utf8)
     pages[title] = url

@@ -24,8 +24,14 @@ func label(_ node: AXUIElement) -> String {
 func check() throws {
   guard AXIsProcessTrusted() else { throw CheckError("Runner needs Accessibility") }
   let process = Process()
-  process.executableURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
-    "Applications/Free Dive Local.app/Contents/MacOS/FreeDiveLocal")
+  let arguments = Array(CommandLine.arguments.dropFirst())
+  let bundle: URL
+  if arguments.isEmpty {
+    bundle = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Free Dive Local.app")
+  } else if arguments.count == 2, arguments[0] == "--app" {
+    bundle = URL(fileURLWithPath: arguments[1])
+  } else { throw CheckError("Usage: LivePilot [--app PATH]") }
+  process.executableURL = bundle.appendingPathComponent("Contents/MacOS/FreeDiveLocal")
   var environment = ProcessInfo.processInfo.environment
   environment["FD_PILOT_UI_TEST"] = "1"
   process.environment = environment
@@ -111,6 +117,7 @@ func check() throws {
   _ = NSRunningApplication(processIdentifier: process.processIdentifier)?.activate()
   Thread.sleep(forTimeInterval: 0.4)
 
+  try press("Sample")
   try press("Send to Ben")
   try press("Run")
   _ = try find("Simulate send to Ben")

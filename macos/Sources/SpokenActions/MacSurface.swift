@@ -2,12 +2,14 @@ import AppKit
 import ApplicationServices
 
 enum PilotTarget: String, CaseIterable, Sendable {
-    case sample = "Sample", notes = "Notes", textEdit = "TextEdit", safari = "Safari"
+    case home = "Home", notes = "Notes", textEdit = "TextEdit", safari = "Safari", compose = "Compose", sample = "Sample"
+
+    var hasWindow: Bool { self == .safari || self == .textEdit }
     var bundle: String {
         switch self {
         case .textEdit: "com.apple.TextEdit"
         case .safari: "com.apple.Safari"
-        case .sample: ""
+        case .sample, .home, .compose: ""
         case .notes: "com.apple.Notes"
         }
     }
@@ -101,7 +103,7 @@ actor MacSurface: DesktopSurface {
     private func root() throws -> AXUIElement {
         try Task.checkCancellation()
         guard AXIsProcessTrusted() else { throw DesktopError.permission }
-        guard kind != .sample, kind != .notes, pid > 0, pid != getpid(),
+        guard kind.hasWindow, pid > 0, pid != getpid(),
               let running = NSRunningApplication(processIdentifier: pid), !running.isTerminated,
               running.bundleIdentifier == kind.bundle, !running.isHidden,
               let root = child(app, "AXMainWindow"), owned(root),
@@ -197,17 +199,55 @@ actor MacSurface: DesktopSurface {
             (actions as? [String])?.contains("AXPress") == true
     }
 
+    // Safari can host one layout group in the web process between its tab
+    // container and the native page scroll area. Never treat that foreign
+    // element as a control or descend into arbitrary web content.
+    static func allowsPageBridge(_ kind: PilotTarget, path: [String], role: String,
+                                 children: [String], sameApp: Bool, sameWindow: Bool) -> Bool {
+        kind == .safari && path == ["AXWindow", "AXSplitGroup", "AXTabGroup", "AXGroup"] &&
+            role == "AXGroup" && children == ["AXScrollArea"] && sameApp && sameWindow
+    }
+
+    private func pageBridge(_ node: AXUIElement, root: AXUIElement, path: [String], role: String) throws -> AXUIElement {
+        var owner: pid_t = 0
+        guard kind == .safari, role == "AXGroup",
+              AXUIElementGetPid(node, &owner) == .success, owner > 0, owner != getpid() else {
+            throw DesktopError.unavailable
+        }
+        let children = try elements(node, "AXChildren", required: true)
+        guard children.count == 1, let page = children.first,
+              let pageRole = read(page, "AXRole") as? String, let window = child(page, "AXWindow"),
+              Self.allowsPageBridge(kind, path: path, role: role, children: [pageRole],
+                                    sameApp: owned(page), sameWindow: CFEqual(window, root))
+        else { throw DesktopError.unavailable }
+        let contents = try elements(page, "AXChildren", required: true)
+        guard !contents.isEmpty, contents.count <= 4 else { throw DesktopError.unavailable }
+        var webAreas = 0
+        for item in contents {
+            guard owned(item), let itemRole = read(item, "AXRole") as? String,
+                  itemRole == "AXWebArea" || itemRole == "AXScrollBar" else { throw DesktopError.unavailable }
+            if itemRole == "AXWebArea" { webAreas += 1 }
+        }
+        guard webAreas == 1 else { throw DesktopError.unavailable }
+        return page
+    }
+
     private func scan() throws -> DesktopState {
         let root = try root()
         guard window != nil else { throw DesktopError.window }
         let initial = try document(root)
-        var pending = [root], visited = 0
+        var pending: [(AXUIElement, [String])] = [(root, [])], visited = 0
         var bars = [AXUIElement](), fields = [AXUIElement](), groups = [[AXUIElement]]()
-        while let node = pending.popLast() {
+        while let (node, path) = pending.popLast() {
             try Task.checkCancellation()
             visited += 1
-            guard visited <= 180, ContinuousClock.now < deadline, owned(node),
+            guard visited <= 180, ContinuousClock.now < deadline,
                   let role = read(node, "AXRole") as? String else { throw DesktopError.unavailable }
+            if !owned(node) {
+                let page = try pageBridge(node, root: root, path: path, role: role)
+                pending.append((page, path + [role]))
+                continue
+            }
             switch role {
             case "AXSheet", "AXDialog": throw DesktopError.window
             case "AXWebArea", "AXToolbar", "AXMenu", "AXTextField", "AXButton", "AXStaticText": continue
@@ -240,7 +280,8 @@ actor MacSurface: DesktopSurface {
             }
             let children = try elements(node, "AXChildren")
             guard children.count + pending.count + visited <= 180 else { throw DesktopError.unavailable }
-            pending.append(contentsOf: children)
+            let nested = path + [role]
+            pending.append(contentsOf: children.map { ($0, nested) })
         }
         var tabs = [Int](), selected: Int?, bar: Int?, position: Double?, editor: Int?
         if groups.count == 1, let group = groups.first, group.count <= 64 {

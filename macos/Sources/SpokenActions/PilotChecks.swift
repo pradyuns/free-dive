@@ -6,6 +6,7 @@ func checkPilot(_ bridge: String) async throws {
     let log = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: log) }
     let model = try Pilot(path: bridge, log: log)
+    model.choose(.sample)
     // Stop synchronously before the permission task can run. No device access.
     model.listen()
     model.stop()
@@ -61,6 +62,9 @@ func checkPilot(_ bridge: String) async throws {
     }
     model.shutdown()
     try await checkDesktop(bridge)
+    try await checkMicrophoneEndpoint()
+    try await PilotVisual.checkVision()
+    try await checkUnifiedRequests(bridge)
     print("Connected workflow, interruption, stale result, one-shot approval and log checks passed")
 }
 
@@ -71,6 +75,7 @@ func checkAudioPilot(_ bridge: String) async throws {
     defer { try? FileManager.default.removeItem(at: dir) }
     let model = try Pilot(path: bridge, log: dir.appendingPathComponent("events.jsonl"))
     defer { model.shutdown() }
+    model.choose(.sample)
     let target = TestSurface()
     for (i, request) in ["Draft a message to Alice saying see you soon", "Send a message to Ben saying hello", "Scroll down"].enumerated() {
         let clip = try DictationClip(request, directory: dir, index: i)

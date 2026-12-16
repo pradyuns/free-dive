@@ -32,37 +32,40 @@ extension PilotVisual {
             else { throw Failure.recognition }
         }
         let image = try render([a])
-        var events: [VisualGuidance] = []
-        var losses = 0
+        @MainActor final class Observations {
+            var events: [VisualGuidance] = []
+            var losses = 0
+        }
+        let observed = Observations()
         func watch(_ validate: @escaping @MainActor () async -> Bool) -> VisualWatch {
             VisualWatch(phrase: "blue harbor", freshness: .seconds(10), validate: validate,
-                        publish: { events.append($0) }, lost: { losses += 1 })
+                        publish: { observed.events.append($0) }, lost: { observed.losses += 1 })
         }
         let changedScope = watch { false }
         changedScope.submit(image, began: .now)
         await changedScope.worker?.value
-        guard events == [.checking], losses == 1 else { throw Failure.recognition }
+        guard observed.events == [.checking], observed.losses == 1 else { throw Failure.recognition }
 
         let stopped = watch { true }
         stopped.submit(image, began: .now)
         let work = stopped.worker
         stopped.stop()
         await work?.value
-        guard events == [.checking, .checking], losses == 1 else { throw Failure.cancellation }
+        guard observed.events == [.checking, .checking], observed.losses == 1 else { throw Failure.cancellation }
 
-        events = []
+        observed.events = []
         let latest = watch { true }
         latest.submit(image, began: .now)
         latest.submit(try render([a, b]), began: .now)
         latest.submit(try render([b]), began: .now)
         await latest.worker?.value
-        guard events == [.checking, .found(location: "bottom right")], losses == 1
+        guard observed.events == [.checking, .found(location: "bottom right")], observed.losses == 1
         else { throw Failure.recognition }
-        events = []
+        observed.events = []
         let stale = watch { true }
         stale.submit(image, began: .now.advanced(by: .seconds(-11)))
         await stale.worker?.value
-        guard events == [.checking], losses == 2 else { throw Failure.recognition }
+        guard observed.events == [.checking], observed.losses == 2 else { throw Failure.recognition }
 
         let cancelled = Task { try await VisualRecognition.read(image, phrase: "blue harbor") }
         cancelled.cancel()
