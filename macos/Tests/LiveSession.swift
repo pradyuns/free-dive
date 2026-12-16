@@ -113,7 +113,7 @@ let hint = "Use one explicit email address or international number starting with
 
 enum Outcome {
     case preview(String, String, String?, String)
-    case negative, cancel, clarify, scroll(Int)
+    case negative, cancel, clarify, scroll(Int), recipient
 
     var events: [[String]] {
         switch self {
@@ -121,6 +121,7 @@ enum Outcome {
         case .negative: [["prepare", "withheld"], ["hold", "withheld"], ["cancel", "stopped"]]
         case .cancel: [["stopped"]]
         case .clarify: [["clarified"]]
+        case .recipient: [["prepare", "awaitingRecipient"]]
         case .scroll: [["navigate", "actionStart", "stepVerified", "actionComplete"]]
         }
     }
@@ -142,7 +143,8 @@ let previews = [
     Request("Email alex@example.com saying can you send the report", .preview("Compose", "can you send the report", "alex@example.com", "Discard")),
     Request("Message +12025550124 saying All set", .preview("Compose", "All set", "+12025550124", "Stop")),
     Request("No, email alex@example.com saying hello", .clarify),
-    Request("Email Alice saying hi", .clarify),
+    Request("Email Alice and Bob saying hi", .clarify),
+    Request("Email Alice saying hi", .recipient),
     Request("Make a new document that says Meet me here", .preview("TextEdit", "Meet me here", nil, "Discard")),
     Request("Message +12025550124 saying call me tomorrow", .preview("Compose", "call me tomorrow", "+12025550124", "Discard")),
     Request("Email alex@example.com saying call me wait cancel that", .cancel),
@@ -299,7 +301,12 @@ struct Fixture {
         else { throw Failure("E_EDITED") }
         try check()
         guard AXUIElementPerformAction(close, "AXPress" as CFString) == .success else { throw Failure("E_CLOSE") }
-        _ = try wait(4, "E_STILL_OPEN") { try Set(windows(editor)) == previous ? true : nil }
+        // Closing a document can briefly make the application busy. Only
+        // repeat reads, never the close. Require the prior window set back.
+        _ = try wait(4, "E_STILL_OPEN") {
+            guard let remaining = try? windows(editor) else { return nil as Bool? }
+            return Set(remaining) == previous ? true : nil
+        }
         try removeOwned(url, file)
     }
 }
@@ -340,7 +347,7 @@ func openFixture() throws -> Fixture {
 
 extension Controls {
     func clearReview() throws -> Bool {
-        for name in ["Discard", "Create note", "Create document", "Open email draft", "Open message draft",
+        for name in ["Discard", "Review draft", "Create note", "Create document", "Open email draft", "Open message draft",
                      "Insert into empty TextEdit document", "Run these steps", "Cancel"] {
             if try button(name) != nil { return false }
         }
@@ -375,7 +382,7 @@ func exercise(_ fixture: Fixture, _ process: Process, _ app: NSRunningApplicatio
 
     @discardableResult
     func press(_ name: String) throws -> ContinuousClock.Instant {
-        guard ["Run", "Stop", "Discard", "TextEdit", "Connect existing window"].contains(name),
+        guard ["Run", "Stop", "Discard", "Review draft", "TextEdit", "Connect existing window"].contains(name),
               let node = try ui().button(name), read(node, "AXEnabled") as? Bool == true
         else { throw Failure("E_CONTROL_" + name) }
         try owned(node, by: app)
@@ -390,14 +397,14 @@ func exercise(_ fixture: Fixture, _ process: Process, _ app: NSRunningApplicatio
     // Pin the command field before Connect adds the optional watch field.
     var commandField: AXUIElement?
     func command(_ controls: Controls) throws -> AXUIElement {
+        let matches = controls.fields.filter { read($0, "AXIdentifier") as? String == "command" }
+        if matches.count == 1 { return matches[0] }
         if !connected, controls.fields.count == 1, let field = controls.fields.first { return field }
         if connected, let field = commandField, controls.fields.contains(field) { return field }
         throw Failure("E_COMMAND_FIELD")
     }
-    func submit(_ request: Request) throws {
-        print("Request", times.count + 1)
-        let before = try ui()
-        let original = try command(before)
+    func enter(_ value: String, into original: AXUIElement, enabling button: String) throws {
+        try owned(original, by: app)
         // Connecting briefly disables the SwiftUI field. Reacquire its field
         // editor before setting AXValue, just as a user would click to type.
         if read(original, "AXFocused") as? Bool != true {
@@ -407,17 +414,28 @@ func exercise(_ fixture: Fixture, _ process: Process, _ app: NSRunningApplicatio
                 read(original, "AXFocused") as? Bool == true ? true : nil
             }
         }
-        guard try before.clearReview(),
-              read(original, "AXValue") as? String == "", read(original, "AXEnabled") as? Bool == true,
-              AXUIElementSetAttributeValue(original, "AXValue" as CFString, request.text as CFString) == .success
+        guard read(original, "AXValue") as? String == "", read(original, "AXEnabled") as? Bool == true,
+              AXUIElementSetAttributeValue(original, "AXValue" as CFString, value as CFString) == .success
         else { throw Failure("E_FIELD") }
         _ = try wait(3, "E_BINDING") { () -> Bool? in
             let current = try ui()
-            guard let run = try current.button("Run"), read(run, "AXEnabled") as? Bool == true,
-                  read(original, "AXValue") as? String == request.text else { return nil }
+            guard let run = try current.button(button), read(run, "AXEnabled") as? Bool == true,
+                  read(original, "AXValue") as? String == value else { return nil }
             return true
         }
+    }
+    func submit(_ request: Request, correcting: Bool = false) throws {
+        print("Request", times.count + 1)
+        let before = try ui()
+        guard try before.clearReview() != correcting else { throw Failure("E_PRIOR_REVIEW") }
+        let original = try command(before)
+        try enter(request.text, into: original, enabling: "Run")
+        if correcting {
+            try expect([[Event("editing", target), Event("reviewInvalidated", target)]])
+            guard try ui().clearReview() else { throw Failure("E_STALE_APPROVAL") }
+        }
         var prefix = [Event("typed", target)]
+        if correcting { prefix.append(Event("editedDraft", target)) }
         if case let .preview(destination, _, _, _) = request.outcome, destination != target {
             target = destination
             prefix.append(Event("routed", target))
@@ -438,6 +456,11 @@ func exercise(_ fixture: Fixture, _ process: Process, _ app: NSRunningApplicatio
                       current.shows(body), to.map({ current.shows("To  " + $0) }) ?? true else { return nil }
                 return true
             case .scroll: status = "Verified 1 of 1 steps."
+            case .recipient:
+                guard current.shows("Who is Alice?"), current.shows("hi"),
+                      try current.button("Review draft") != nil, try current.button("Open email draft") == nil
+                else { return nil }
+                return true
             case .clarify: status = hint
             case .cancel: status = stopped
             case .negative: status = history.last?.name == "stopped" ? stopped : held
@@ -451,6 +474,21 @@ func exercise(_ fixture: Fixture, _ process: Process, _ app: NSRunningApplicatio
         let ms = Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15
         times.append(ms)
         print("Verified", times.count, "ms", Int(ms), "scroll", last.value)
+        if case .recipient = request.outcome {
+            let fields = try ui().fields.filter { $0 != original }
+            guard fields.count == 1 else { throw Failure("E_ADDRESS_FIELD") }
+            try enter("alex@example.com", into: fields[0], enabling: "Review draft")
+            try press("Review draft")
+            try expect([[Event("recipientResolved", target), Event("draftReady", target)]])
+            _ = try wait(3, "E_ADDRESS_RESULT") { () -> Bool? in
+                let current = try ui()
+                guard current.shows("To  alex@example.com"), current.shows("hi"),
+                      try current.button("Open email draft") != nil, try current.button("Review draft") == nil
+                else { return nil }
+                return true
+            }
+            try submit(Request("Change it to buy milk", .preview("Compose", "buy milk", "alex@example.com", "Discard")), correcting: true)
+        }
         if case .preview(_, let body, _, let dismiss) = request.outcome {
             try press(dismiss)
             try expect([[Event("stopped", target)]])
@@ -484,6 +522,7 @@ func exercise(_ fixture: Fixture, _ process: Process, _ app: NSRunningApplicatio
     let later = times.dropFirst()
     let counts = Dictionary(grouping: history, by: \.name).mapValues(\.count)
     guard times.count >= 20, counts["typed"] == times.count, counts["attached"] == 1,
+          counts["recipientResolved"] == 1, counts["reviewInvalidated"] == 1, counts["editedDraft"] == 1,
           let first = times.first, let worst = later.max() else { throw Failure("E_COUNT") }
     print("requests", times.count, "creation_previews", counts["drafted", default: 0],
           "composer_previews", counts["draftReady", default: 0], "scrolls", counts["actionComplete", default: 0],
