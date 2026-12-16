@@ -57,6 +57,8 @@ func launchPilot(path: String) throws {
     let model = try Pilot(path: path, log: directory.appendingPathComponent(UUID().uuidString + ".jsonl"))
     if check { try FileManager.default.removeItem(at: model.log); try FileManager.default.removeItem(at: directory) }
     let controller = PilotWindow(model: model)
+    let menu = PilotMenu.make()
+    if check { PilotMenu.check(menu) } else { app.mainMenu = menu }
     app.delegate = controller
     withExtendedLifetime(controller) { app.run() }
 }
