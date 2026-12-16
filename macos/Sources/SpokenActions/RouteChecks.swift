@@ -124,7 +124,7 @@ func checkUnifiedRequests(_ path: String) async throws {
     model.attach(linked, state: await linked.inspect(), kind: .safari)
     // A second human request must be later than the original millisecond.
     try await Task.sleep(for: .milliseconds(3))
-    model.useProposal()
+    model.useProposal(model.proposalID)
     try await Task.sleep(for: .milliseconds(30))
     guard await linked.actions == [.next] else { throw Failure("Canonical navigation failed") }
     try await request("Please scroll down twice in Safari")

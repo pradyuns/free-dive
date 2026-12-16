@@ -23,7 +23,10 @@ final class Pilot: ObservableObject {
     @Published private(set) var connection: DesktopState?
     @Published private(set) var watching = false
     @Published private(set) var changes = 0
-    @Published private(set) var proposal = ""
+    @Published private(set) var proposal = "" {
+        didSet { proposalID = UUID() }
+    }
+    private(set) var proposalID = UUID()
     @Published private(set) var pendingText = ""
     @Published private(set) var remote = false
     private var surface: (any DesktopSurface)?
@@ -66,7 +69,7 @@ final class Pilot: ObservableObject {
     }
 
     private enum Event: String {
-        case shortcutStart, shortcutRelease, shortcutAbandoned, shortcutUnavailable, actionComplete
+        case proposalAccepted, shortcutStart, shortcutRelease, shortcutAbandoned, shortcutUnavailable, actionComplete
         case focusLost, editing, selectedTarget, draftReady, composerRequested, composerUnavailable, autoEndpoint, previewOnly, routed, clarified
         case visualSearch, visualMatch, visualAmbiguous, visualMiss, visualLost
         case createRequested, createVerified, createDenied, createShared, createUncertain
@@ -173,7 +176,7 @@ final class Pilot: ObservableObject {
         accept(text, for: turn)
     }
 
-    func accept(_ text: String, for token: Int, voice: Bool = false) {
+    func accept(_ text: String, for token: Int, voice: Bool = false, reviewed: Bool = false) {
         guard token == turn else { record(.stale); return }
         deadline?.cancel()
         microphone = nil
@@ -227,7 +230,7 @@ final class Pilot: ObservableObject {
                         record(.clarified)
                         return
                     }
-                    routeDesktop(intent, scope: scope, isVoice: voice)
+                    routeDesktop(intent, scope: scope, isVoice: voice, reviewed: reviewed)
                 default:
                     status = "Held. Try a single, specific request. No action taken."
                     record(.withheld)
@@ -500,9 +503,11 @@ extension Pilot {
     func connect() {
         let kind = target
         guard kind.hasWindow, !busy, !creating else { return }
-        let prior = proposal
+        // Only a local, unbound request can survive its first connection.
+        // Never transfer a previously reviewed or cloud plan to another window.
+        let prior = connection == nil && surface == nil ? proposal : ""
         choose(kind)
-        proposal = prior
+        guard target == kind else { return }
         guard AXIsProcessTrusted() else { failed(DesktopError.permission, turn); return }
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: kind.bundle)
         guard apps.count == 1, let app = apps.first else { failed(DesktopError.window, turn); return }
@@ -514,6 +519,7 @@ extension Pilot {
                 let state = try await selected.connect()
                 guard token == turn else { return }
                 attach(selected, state: state, kind: kind)
+                proposal = prior
             } catch { failed(error, token) }
         }
     }
@@ -596,7 +602,7 @@ extension Pilot {
         record(.actionFailed, desktopFault: reason)
     }
 
-    private func routeDesktop(_ text: String, scope: String, isVoice: Bool) {
+    private func routeDesktop(_ text: String, scope: String, isVoice: Bool, reviewed: Bool) {
         guard surface != nil, connection != nil else {
             if scope == "navigate", DesktopStep.parse(text) != nil {
                 proposal = text
@@ -617,7 +623,7 @@ extension Pilot {
                 record(.previewOnly)
                 return
             }
-            execute(steps)
+            execute(steps, reviewed: reviewed)
             return
         }
         status = "Held. Try a listed command or request a navigation suggestion."
@@ -749,14 +755,22 @@ extension Pilot {
         }
     }
 
-    private func execute(_ steps: [DesktopStep]) {
+    private func execute(_ steps: [DesktopStep], reviewed: Bool) {
         guard let surface, let before = connection else { return }
         let token = turn
         busy = true
         record(.actionStart)
         work = Task {
             do {
-                let after = try await DesktopPlan.execute(steps, on: surface, starting: before) { [weak self] count in
+                // Direct commands are relative to the current view. The surface
+                // pins its process and main AX window across inspections. A plan
+                // shown for review remains bound to the exact reviewed state.
+                let start = try await surface.inspect()
+                try Task.checkCancellation()
+                guard token == turn, start.windowIdentity == before.windowIdentity,
+                      start == before || (!reviewed && before.windowIdentity != nil)
+                else { throw DesktopError.changed }
+                let after = try await DesktopPlan.execute(steps, on: surface, starting: start) { [weak self] count in
                     guard let self, token == self.turn else { return }
                     self.status = "Verified \(count) of \(steps.count) steps."
                     self.record(.stepVerified)
@@ -769,10 +783,14 @@ extension Pilot {
         }
     }
 
-    func useProposal() {
-        guard !proposal.isEmpty, !busy else { return }
-        command = proposal
-        submit()
+    func useProposal(_ id: UUID) {
+        guard id == proposalID, !busy, !creating, connection != nil, surface != nil,
+              DesktopStep.parse(proposal) != nil else { return }
+        let steps = proposal
+        invalidate()
+        command = ""
+        record(.proposalAccepted)
+        accept(steps, for: turn, reviewed: true)
     }
 
     typealias Planner = @Sendable (String, String, String) async throws -> [String]

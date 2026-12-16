@@ -78,7 +78,7 @@ func checkVoiceRoutes(_ bridge: String, directory: URL) async throws {
     guard pilot.proposal == "scroll down", await surface.actions.isEmpty else {
         throw Failure("A pause may propose a scroll but cannot execute it")
     }
-    pilot.useProposal()
+    pilot.useProposal(pilot.proposalID)
     try await settle()
     guard await surface.actions == [.down] else { throw Failure("Explicit continuation did not navigate") }
     try await play("Scroll up", index: 13, auto: false, shortcut: true, cancel: true)

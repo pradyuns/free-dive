@@ -6,16 +6,20 @@ actor TestSurface: DesktopSurface {
     var actions = [DesktopStep]()
     var body = ""
     var document = 7
+    var title = "Untitled"
+    var identity = UUID()
     var position = 0.4
     var index = 1
     init(_ mode: Mode = .normal) { self.mode = mode }
 
     func inspect() -> DesktopState {
-        DesktopState(title: "Untitled", document: document, tabs: [4, 5, 6], selection: index, scrollbar: 10,
-                     position: position, emptyEditor: body.isEmpty ? 9 : nil)
+        DesktopState(title: title, document: document, tabs: [4, 5, 6], selection: index, scrollbar: 10,
+                     position: position, emptyEditor: body.isEmpty ? 9 : nil, windowIdentity: identity)
     }
 
-    func changeWindow() { document += 1 }
+    func changeWindow() { identity = UUID(); document += 1 }
+    func scrollByHand(_ value: Double) { position = value }
+    func changeTitle() { title = "Loaded"; document += 1 }
 
     func perform(_ step: DesktopStep, before: DesktopState, target: Double) throws {
         guard inspect() == before else { throw DesktopError.changed }
@@ -105,7 +109,7 @@ func checkDesktop(_ bridge: String) async throws {
     let pending = await speech.actions
     precondition(pending.isEmpty && model.proposal == "next tab")
     try await Task.sleep(for: .milliseconds(2))
-    model.useProposal()
+    model.useProposal(model.proposalID)
     try await settle()
     let approved = await speech.actions
     precondition(approved == [.next])
@@ -146,7 +150,7 @@ func checkDesktop(_ bridge: String) async throws {
     try await settle()
     let unapproved = await planning.actions
     precondition(model.proposal == "scroll down" && unapproved.isEmpty)
-    model.useProposal()
+    model.useProposal(model.proposalID)
     try await settle()
     let executed = await planning.actions
     precondition(executed == [.down] && model.proposal.isEmpty)
@@ -200,5 +204,32 @@ func checkDesktop(_ bridge: String) async throws {
     precondition(!log.contains("payload") && !log.contains("Alice") && !log.contains("scroll"))
     precondition(!log.contains("private request") && !log.contains("fake-key"))
     precondition(log.components(separatedBy: "stepVerified").count == 7)
+    let ordinary = TestSurface()
+    model.attach(ordinary, state: await ordinary.inspect(), kind: .safari)
+    try await run("Scroll down")
+    await ordinary.scrollByHand(0.72)
+    try await run("Scroll up")
+    guard await ordinary.actions == [.down, .up], let position = model.connection?.position,
+          abs(position - 0.57) < 0.0001 else { throw Failure("A manual scroll blocked a fresh command") }
+    await ordinary.changeTitle()
+    try await run("Next tab")
+    guard await ordinary.actions == [.down, .up, .next] else { throw Failure("Title change disconnected the window") }
+    await ordinary.changeWindow()
+    try await run("Previous tab")
+    guard await ordinary.actions == [.down, .up, .next], model.connection == nil else {
+        throw Failure("A fresh command followed a replacement window")
+    }
+
+    let proposed = TestSurface()
+    model.attach(proposed, state: await proposed.inspect(), kind: .safari)
+    model.accept("Next tab", for: model.turn, voice: true)
+    await proposed.changeTitle()
+    try await Task.sleep(for: .milliseconds(3))
+    model.useProposal(model.proposalID)
+    try await settle()
+    guard await proposed.actions.isEmpty, model.connection == nil else {
+        throw Failure("A reviewed proposal silently followed a page change")
+    }
+    print("Manual scroll, title change, stale preview and replacement window checks passed")
     print("Verified four ordered steps, cancellation, changed window, no-op, wrong readback, draft and privacy checks")
 }

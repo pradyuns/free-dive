@@ -112,11 +112,12 @@ struct DesktopPanel: View {
                 }
             }
             if !model.proposal.isEmpty {
+                let proposalID = model.proposalID
                 HStack {
                     Text(model.proposal).fontWeight(.medium)
                     Spacer()
                     Button("Discard") { model.stop() }
-                    Button("Run these steps") { model.useProposal() }.disabled(model.busy || model.connection == nil)
+                    Button("Run these steps") { model.useProposal(proposalID) }.disabled(model.busy || model.connection == nil)
                 }
             }
             if model.target.hasWindow && model.connection != nil {
