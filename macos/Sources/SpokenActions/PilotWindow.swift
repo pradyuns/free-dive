@@ -15,6 +15,7 @@ final class PilotWindow: NSObject, NSWindowDelegate, NSApplicationDelegate {
         window.isRestorable = false
         window.isReleasedWhenClosed = false
         window.delegate = self
+        model.pilotWindow = window
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -29,6 +30,9 @@ final class PilotWindow: NSObject, NSWindowDelegate, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
+        #if FD_LIVE_FIXTURES
+        LiveTrial.current?.configure(model, window: window)
+        #endif
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)

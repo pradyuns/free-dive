@@ -36,6 +36,10 @@ final class IntentBridge {
         child = pid
         try input.fileHandleForReading.close()
         try output.fileHandleForWriting.close()
+        // First launch can include macOS executable validation or Rosetta.
+        // Complete a bounded, content-free handshake *before* accepting a
+        // command. No user request is sent during startup or retried.
+        _ = try exchange("pilot-v1\n", expectsReply: true, startup: true)
     }
 
     deinit { close() }
@@ -66,9 +70,9 @@ final class IntentBridge {
         return try exchange("\(timestamp)\t\(text)\n", expectsReply: true)
     }
 
-    private func exchange(_ line: String, expectsReply: Bool) throws -> String {
+    private func exchange(_ line: String, expectsReply: Bool, startup: Bool = false) throws -> String {
         guard child != nil else { throw BridgeError.unavailable }
-        let deadline = DispatchTime.now() + .milliseconds(100)
+        let deadline = DispatchTime.now() + .milliseconds(startup ? 2_000 : 100)
         let writer = input.fileHandleForWriting.fileDescriptor
         let reader = output.fileHandleForReading.fileDescriptor
         do {
@@ -104,7 +108,7 @@ final class IntentBridge {
                 reply.append(contentsOf: buffer.prefix(n))
                 if reply.contains(10) {
                     guard reply.last == 10, let scope = String(data: reply.dropLast(), encoding: .utf8),
-                          ["hold", "cancel", "review", "prepare", "navigate"].contains(scope),
+                          (startup ? ["ready"] : ["hold", "cancel", "review", "prepare", "navigate"]).contains(scope),
                           DispatchTime.now() < deadline else { throw BridgeError.unavailable }
                     return scope
                 }

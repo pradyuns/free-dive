@@ -168,6 +168,23 @@ func run(_ mode: Mode, bridgePath: String) async throws {
 struct SpokenActions {
     @MainActor static func main() async {
         let args = CommandLine.arguments
+        #if FD_LIVE_FIXTURES
+        if args.count == 4, args[1] == "pilot-fixture", let tag = UUID(uuidString: args[3]),
+           let helper = Bundle.main.url(forAuxiliaryExecutable: "spoken_intent") {
+            do {
+                let trial = try LiveTrial(mode: args[2], tag: tag)
+                LiveTrial.current = trial
+                try launchPilot(path: helper.path)
+            } catch { print("Invalid fixture"); exit(1) }
+            return
+        }
+        #endif
+        if args.count == 2, args[1] == "pilot-access-check" {
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            let status = await PilotAccess.check()
+            for (name, state) in status.rows { print(name, state.rawValue) }
+            return
+        }
         if args.count == 2, let helper = Bundle.main.url(forAuxiliaryExecutable: "spoken_intent"),
            ["pilot-check", "pilot-audio-check"].contains(args[1]) {
             NSApplication.shared.setActivationPolicy(.prohibited)

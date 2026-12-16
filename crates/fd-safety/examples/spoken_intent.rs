@@ -37,6 +37,11 @@ fn main() -> io::Result<()> {
     for line in io::stdin().lock().lines() {
         let line = line?;
         // Only the host can emit this record. Transcript lines always begin with a timestamp.
+        if line == "pilot-v1" {
+            writeln!(output, "ready")?;
+            output.flush()?;
+            continue;
+        }
         if line == "new-target" {
             monitor = IntentMonitor::new(0);
             continue;

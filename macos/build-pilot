@@ -6,11 +6,22 @@ build=(swift build --package-path macos --product SpokenActions -j 4)
 if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]]; then
     build=(arch -arm64 "${build[@]}")
 fi
+if [[ "${FD_LIVE_FIXTURES:-0}" == 1 ]]; then
+    build+=(-Xswiftc -DFD_LIVE_FIXTURES)
+fi
 "${build[@]}"
-cargo build --offline --locked -p fd-safety --example spoken_intent
+rust=(cargo build --offline --locked -p fd-safety --example spoken_intent)
+cargo_dir="${CARGO_TARGET_DIR:-target}"
+if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]] &&
+    [[ "$(rustc -vV | awk '/^host:/ {print $2}')" != aarch64-apple-darwin ]] &&
+    [[ -d "$(rustc --target aarch64-apple-darwin --print target-libdir)" ]]; then
+    rust+=(--target aarch64-apple-darwin)
+    cargo_dir="$cargo_dir/aarch64-apple-darwin"
+fi
+"${rust[@]}"
 mkdir -p "$out/Contents/MacOS"
 cp "$("${build[@]}" --show-bin-path)/SpokenActions" "$out/Contents/MacOS/FreeDiveLocal"
-cp "${CARGO_TARGET_DIR:-target}/debug/examples/spoken_intent" "$out/Contents/MacOS/spoken_intent"
+cp "$cargo_dir/debug/examples/spoken_intent" "$out/Contents/MacOS/spoken_intent"
 cat > "$out/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>

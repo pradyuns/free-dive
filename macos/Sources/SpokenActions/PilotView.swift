@@ -5,6 +5,7 @@ struct PilotView: View {
     @ObservedObject var model: Pilot
     private let accent = Color(nsColor: .systemTeal)
     @FocusState private var typing: Bool
+    @State private var showAccess = false
 
     private var examples: [(String, String)] {
         switch model.target {
@@ -105,9 +106,10 @@ struct PilotView: View {
                 Toggle("Finish after a pause", isOn: $model.automaticFinish)
                     .disabled(model.busy).help("After Speak, finish one command after about 1.6 seconds of quiet. Review navigation before it runs.")
                 Spacer()
-                if model.automaticFinish {
-                    Text("Review steps after automatic finish").font(.caption).foregroundStyle(.secondary)
-                }
+                Toggle("Hold ⌃⌥Space to speak", isOn: Binding(
+                    get: { model.shortcutEnabled }, set: { model.setShortcut($0) }))
+                    .disabled(model.busy).help("Control–Option–Space brings Free Dive forward from another app. Only active until you quit.")
+
             }
             Divider()
             HStack {
@@ -117,6 +119,9 @@ struct PilotView: View {
                     Text("Logs omit speech, images and request text.").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button("This Mac") { showAccess.toggle() }
+                    .popover(isPresented: $showAccess) { PilotAccessPanel() }
+                    .disabled(model.busy)
                 Button(model.marked ? "Marked" : "Mark issue") { model.markIssue() }
                     .disabled(!model.logging || model.marked)
                 Button(model.logging ? "Show log" : "Log unavailable") {

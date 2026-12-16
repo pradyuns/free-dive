@@ -15,6 +15,10 @@ final class Pilot: ObservableObject {
     @Published private(set) var guidance: VisualGuidance?
     @Published var phrase = ""
     @Published var automaticFinish = false
+    @Published private(set) var shortcutEnabled = false
+    weak var pilotWindow: NSWindow?
+    private let shortcut = QuickShortcut()
+    private var shortcutTurn: Int?
     private var endedAutomatically = false
     @Published private(set) var connection: DesktopState?
     @Published private(set) var watching = false
@@ -62,6 +66,7 @@ final class Pilot: ObservableObject {
     }
 
     private enum Event: String {
+        case shortcutStart, shortcutRelease, shortcutAbandoned, shortcutUnavailable, actionComplete
         case focusLost, editing, selectedTarget, draftReady, composerRequested, composerUnavailable, autoEndpoint, previewOnly, routed, clarified
         case visualSearch, visualMatch, visualAmbiguous, visualMiss, visualLost
         case createRequested, createVerified, createDenied, createShared, createUncertain
@@ -107,12 +112,13 @@ final class Pilot: ObservableObject {
         if watching { stopVisual() }
         // A permission sheet can steal focus before capture starts. During
         // creation the single request may already be inside the other app.
-        guard !creating, !checkingAccess, hasPendingWork else { return }
+        guard !creating, (!checkingAccess || shortcutTurn != nil), hasPendingWork else { return }
         record(.focusLost)
         stop()
     }
 
     private func invalidate() {
+        shortcutTurn = nil
         handoff.cancel()
         draft = nil
         reviewID = nil
@@ -146,6 +152,7 @@ final class Pilot: ObservableObject {
     }
 
     func shutdown() {
+        shortcut.stop()
         stopVisual()
         invalidate()
         record(.closed)
@@ -275,13 +282,70 @@ final class Pilot: ObservableObject {
         }
     }
 
-    func listen() {
+    func setShortcut(_ enabled: Bool) {
+        guard enabled != shortcutEnabled else { return }
+        if !enabled {
+            shortcut.stop()
+            shortcutEnabled = false
+            if shortcutTurn != nil { stop() }
+            return
+        }
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            status = "Use Speak once to allow microphone access before turning on the shortcut."
+            record(.shortcutUnavailable)
+            return
+        }
+        do {
+            try shortcut.start(pressed: { [weak self] in self?.beginShortcut() },
+                               released: { [weak self] in self?.endShortcut() })
+            shortcutEnabled = true
+            status = "Hold Control–Option–Space and wait for Listening. Release to finish."
+        } catch {
+            shortcutEnabled = false
+            status = "Shortcut unavailable. Another app may already use it."
+            record(.shortcutUnavailable)
+        }
+    }
+
+    private func beginShortcut() {
+        guard shortcutEnabled, !busy, !creating, let window = pilotWindow else { return }
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            setShortcut(false)
+            status = "Microphone unavailable. The shortcut is off."
+            record(.shortcutUnavailable)
+            return
+        }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        listen(shortcut: true)
+    }
+
+    func endShortcut() {
+        guard shortcutTurn == turn else { return }
+        shortcutTurn = nil
+        if listening {
+            record(.shortcutRelease)
+            finish()
+        } else if busy {
+            stop()
+            status = "Released before listening started. Hold until you see Listening."
+            record(.shortcutAbandoned)
+        }
+    }
+
+    // The fixture can feed timed packets through the same code as capture.
+    // It is only supplied by the built-in test commands. No audio file path
+    // or caller-provided transcript is accepted by the application.
+    typealias Replay = @MainActor (Microphone) -> Void
+    func listen(shortcut: Bool = false, replay: Replay? = nil) {
         guard !creating else { return }
         invalidate()
         busy = true
         finalText = ""
         command = ""
         let token = turn
+        if shortcut { shortcutTurn = token; record(.shortcutStart) }
         checkingAccess = true
         status = "Checking on-device dictation…"
         record(.permission)
@@ -301,7 +365,10 @@ final class Pilot: ObservableObject {
                 return
             }
             status = "Checking microphone access…"
-            let allowed = await AVCaptureDevice.requestAccess(for: .audio)
+            let allowed: Bool
+            if replay != nil { allowed = true }
+            else if shortcut { allowed = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized }
+            else { allowed = await AVCaptureDevice.requestAccess(for: .audio) }
             guard turn == token else { return }
             checkingAccess = false
             guard allowed else {
@@ -310,7 +377,14 @@ final class Pilot: ObservableObject {
                 record(.denied)
                 return
             }
-            guard NSApp.keyWindow != nil else {
+            if shortcut && replay == nil {
+                let end = ContinuousClock.now + .milliseconds(400)
+                while (!NSApp.isActive || NSApp.keyWindow !== pilotWindow) && ContinuousClock.now < end {
+                    do { try await Task.sleep(for: .milliseconds(10)) } catch { return }
+                    guard turn == token, shortcutTurn == turn else { return }
+                }
+            }
+            guard replay != nil || (NSApp.isActive && pilotWindow != nil && NSApp.keyWindow === pilotWindow) else {
                 stop()
                 status = "Click Speak again when this window is active."
                 return
@@ -320,22 +394,24 @@ final class Pilot: ObservableObject {
             record(.starting)
             timeout(token, seconds: 8)
             let endpoint: (@MainActor @Sendable () -> Void)?
-            if automaticFinish {
+            if automaticFinish && !shortcut {
                 endpoint = { [weak self] in self?.finishIfCurrent(token) }
             } else { endpoint = nil }
             let mic = Microphone(onEndpoint: endpoint)
             microphone = mic
             var opening = true
             do {
-                try await mic.start()
+                if replay == nil { try await mic.start() }
                 opening = false
                 guard turn == token else { mic.cancel(); return }
                 startingMic = false
                 listening = true
                 record(.listening)
-                status = endpoint == nil ? "Listening on this Mac. Click Finish after speaking." :
+                status = shortcut ? "Listening on this Mac. Release the shortcut to finish." :
+                    endpoint == nil ? "Listening on this Mac. Click Finish after speaking." :
                     "Listening. Pause to finish or click Finish now."
                 timeout(token, seconds: 18)
+                replay?(mic)
                 let text = try await mic.recognize()
                 guard token == turn else { mic.cancel(); return }
                 guard !listening else { throw Failure("Recognition ended before Finish") }
@@ -384,6 +460,7 @@ final class Pilot: ObservableObject {
 
     func finish() {
         guard listening else { return }
+        shortcutTurn = nil
         listening = false
         status = "Finishing local dictation…"
         record(.released)
@@ -691,6 +768,7 @@ extension Pilot {
                 guard token == turn else { return }
                 connection = after
                 busy = false
+                record(.actionComplete)
             } catch { failed(error, token) }
         }
     }

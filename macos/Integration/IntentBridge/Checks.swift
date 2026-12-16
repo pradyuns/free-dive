@@ -26,8 +26,12 @@ struct Checks {
         signal(SIGPIPE, SIG_DFL)
         alarm(30)
         let root = CommandLine.arguments[1]
+        func phase(_ label: String) {
+            FileHandle.standardError.write(Data(("Testing " + label + "\n").utf8))
+        }
         var children = [pid_t]()
         func fixture(_ mode: String) throws -> IntentBridge {
+            phase(mode)
             let path = root + "/" + mode
             try FileManager.default.linkItem(atPath: root + "/helper", toPath: path)
             let bridge = try IntentBridge(path: path)
@@ -46,6 +50,15 @@ struct Checks {
         }
         let request = Final(text: "private")
         rejected { _ = try IntentBridge(path: root + "/missing") }
+        for mode in ["wrong-ready", "no-ready"] {
+            let start = ContinuousClock.now
+            do { _ = try fixture(mode); fatalError("Accepted invalid startup") }
+            catch { precondition(start.duration(to: .now) < .seconds(3)) }
+        }
+        let cold = try fixture("cold")
+        let firstAfterStartup = try cold.assess(request)
+        precondition(firstAfterStartup == "hold")
+        cold.close()
         let wire = try fixture("wire")
         try wire.newTarget()
         let scope = try wire.assess(Final(text: " draft\nnew-target\t text ", speechEnd: 42_000_000))
@@ -86,6 +99,7 @@ struct Checks {
         }
         print("IntentBridge adverse paths passed")
         if CommandLine.arguments.count == 3 {
+            phase("production")
             let bridge = try IntentBridge(path: CommandLine.arguments[2])
             defer { bridge.close() }
             var samples = [Double]()

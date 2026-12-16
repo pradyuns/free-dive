@@ -126,4 +126,5 @@ func checkAudioPilot(_ bridge: String) async throws {
     let repeated = await duplicate.failureReason()
     precondition(repeated == .gap)
     print("Missing and repeated audio refused")
+    try await checkVoiceRoutes(bridge, directory: dir)
 }

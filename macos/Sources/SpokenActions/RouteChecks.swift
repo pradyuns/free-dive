@@ -1,9 +1,24 @@
 import AppKit
 
 @MainActor
+private final class CheckedComposer: ComposeService {
+    var recipients: [String]?
+    var calls: [([String], String)] = []
+    func canPerform(withItems items: [Any]?) -> Bool { items?.count == 1 && items?.first is String }
+    func perform(withItems items: [Any]) {
+        calls.append((recipients ?? [], items.first as? String ?? ""))
+    }
+}
+
+@MainActor
 func checkUnifiedRequests(_ path: String) async throws {
     let log = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    let model = try Pilot(path: path, log: log)
+    let composer = CheckedComposer()
+    var services: [NSSharingService.Name] = []
+    let model = try Pilot(path: path, log: log, handoff: ComposeHandoff { name in
+        services.append(name)
+        return composer
+    })
     defer {
         model.shutdown()
         try? FileManager.default.removeItem(at: log)
@@ -21,16 +36,86 @@ func checkUnifiedRequests(_ path: String) async throws {
     try await request("Create a note saying Pick up bread")
     guard model.target == .notes, model.createsNew, model.pendingText == "Pick up bread",
           creations.isEmpty else { throw Failure("A first request must reach a Notes preview without any target selection") }
+    guard let stale = model.reviewID else { throw Failure("Missing note identity") }
     model.stop()
-    model.insertDraft(model.reviewID ?? UUID())
+    model.insertDraft(stale)
     guard creations.isEmpty else { throw Failure("A cancelled note was created") }
     try await request("Make a new document that says Meet me here")
     guard model.target == .textEdit, model.createsNew, model.pendingText == "Meet me here",
           creations.isEmpty else { throw Failure("Explicit document must replace the note target, never append") }
-    model.insertDraft(model.reviewID ?? UUID())
-    model.insertDraft(model.reviewID ?? UUID())
+    model.insertDraft(stale)
+    guard let current = model.reviewID, current != stale, creations.isEmpty else { throw Failure("Stale approval transfer") }
+    model.insertDraft(current)
+    model.insertDraft(current)
     try await Task.sleep(for: .milliseconds(20))
     guard creations.count == 1, creations.first?.0 == .textEdit, creations.first?.1 == "Meet me here" else {
         throw Failure("One document at the wrong destination or duplicated")
     }
+
+    let body = "Hello 👩‍💻"
+    let email = "Email alex@example.com saying " + body
+    try await request(email)
+    guard let first = model.draft, model.target == .compose, first.body.utf8.elementsEqual(body.utf8),
+          first.recipient == "alex@example.com", services.isEmpty else { throw Failure("Incorrect email preview") }
+    model.replaceCommand("") // A SwiftUI no-op write on losing first responder.
+    guard model.draft == first else { throw Failure("No-op field update discarded review") }
+    model.editRequest()
+    guard model.command == email, model.draft == nil else { throw Failure("Edit did not revoke draft") }
+    try await request(email)
+    guard let second = model.draft, second.id != first.id else { throw Failure("Identical replacement must have a fresh id") }
+    model.openComposer(first.id)
+    guard model.draft == second, composer.calls.isEmpty else { throw Failure("Old click transferred to replacement") }
+    model.openComposer(second.id)
+    model.openComposer(second.id)
+    guard services == [.composeEmail], composer.calls.count == 1, composer.calls[0].0 == [first.recipient],
+          composer.calls[0].1.utf8.elementsEqual(body.utf8), model.draft == nil else { throw Failure("Expected one exact email request") }
+    let sms = "Message +12025550124 saying All set"
+    try await request(sms)
+    guard let pending = model.draft else { throw Failure("Message missing") }
+    model.resignFocus()
+    model.openComposer(pending.id)
+    guard composer.calls.count == 1, model.draft == nil else { throw Failure("Lost focus with active composer") }
+    try await request(sms)
+    guard let ready = model.draft else { throw Failure("Expected message request") }
+    model.openComposer(ready.id)
+    guard services == [.composeEmail, .composeMessage], composer.calls.count == 2,
+          composer.calls[1].0 == ["+12025550124"], composer.calls[1].1 == "All set" else {
+        throw Failure("Unexpected message payload")
+    }
+    for invalid in ["Email Alice saying hi", "No, email alex@example.com saying hello", "Message +12025550124 saying hi no cancel",
+                    "Email alex@example.com saying hi\nBcc: extra@example.com", "Email alex@example.com saying ",
+                    "Message +12025550124 and +12025550125 saying hi", "Email alex@example.com saying hi\u{202e}test"] {
+        try await request(invalid)
+        guard model.draft == nil, !model.hasPendingWork, composer.calls.count == 2, model.sendCount == 0 else {
+            throw Failure("A malformed, ambiguous or retracted message reached review")
+        }
+    }
+    // Reversible speech only. No unapproved mail/message handoff or actions.
+    let linked = TestSurface()
+    model.choose(.home)
+    try await request("Go to the next tab in Safari")
+    guard model.target == .safari, model.proposal == "next tab", model.connection == nil else {
+        throw Failure("Targeted navigation skipped connection")
+    }
+    model.attach(linked, state: await linked.inspect(), kind: .safari)
+    // A second human request must be later than the original millisecond.
+    try await Task.sleep(for: .milliseconds(3))
+    model.useProposal()
+    try await Task.sleep(for: .milliseconds(30))
+    guard await linked.actions == [.next] else { throw Failure("Canonical navigation failed") }
+    try await request("Please scroll down twice in Safari")
+    try await Task.sleep(for: .milliseconds(30))
+    guard await linked.actions == [.next, .down, .down] else { throw Failure("Navigation count mismatch") }
+    for invalid in ["Don't scroll up", "scroll down twice then scroll up twice then scroll down",
+                    "Go to the next tap", "scroll down then no", "maybe scroll down in Safari"] {
+        try await request(invalid)
+        guard await linked.actions == [.next, .down, .down], model.proposal.isEmpty else {
+            throw Failure("Invalid phrase advanced navigation")
+        }
+    }
+    let logData = try String(contentsOf: log, encoding: .utf8).lowercased()
+    for secret in ["alex", "@", "+1202", "bread", "meet me", "all set", "hello", "👩", "untitled"] {
+        guard !logData.contains(secret) else { throw Failure("Unexpected draft content in log") }
+    }
+    print("Home routing, scope changes, stale approvals, exact unsent handoff and safety checks passed")
 }

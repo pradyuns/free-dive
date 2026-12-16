@@ -241,9 +241,14 @@ actor MacSurface: DesktopSurface {
         while let (node, path) = pending.popLast() {
             try Task.checkCancellation()
             visited += 1
-            guard visited <= 180, ContinuousClock.now < deadline,
-                  let role = read(node, "AXRole") as? String else { throw DesktopError.unavailable }
-            if !owned(node) {
+            guard visited <= 180, ContinuousClock.now < deadline else { throw DesktopError.unavailable }
+            let local = owned(node)
+            if !local {
+                guard kind == .safari, path == ["AXWindow", "AXSplitGroup", "AXTabGroup", "AXGroup"],
+                      AXUIElementSetMessagingTimeout(node, 0.08) == .success else { throw DesktopError.unavailable }
+            }
+            guard let role = read(node, "AXRole") as? String else { throw DesktopError.unavailable }
+            if !local {
                 let page = try pageBridge(node, root: root, path: path, role: role)
                 pending.append((page, path + [role]))
                 continue
