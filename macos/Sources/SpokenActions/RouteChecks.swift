@@ -77,6 +77,25 @@ func checkUnifiedRequests(_ path: String) async throws {
     guard model.target == .notes, model.createsNew, model.pendingText == "Pick up bread",
           creations.isEmpty else { throw Failure("A first request must reach a Notes preview without any target selection") }
     guard let stale = model.reviewID else { throw Failure("Missing note identity") }
+    model.replaceCommand("Change it to ")
+    model.insertDraft(stale)
+    guard model.reviewID == nil, creations.isEmpty else { throw Failure("Editing kept the old approval") }
+    model.replaceCommand("Change it to buy milk 👩‍💻")
+    try await Task.sleep(for: .milliseconds(3))
+    model.submit()
+    guard let changed = model.reviewID, changed != stale, model.createsNew, model.target == .notes,
+          model.pendingText == "buy milk 👩‍💻", creations.isEmpty else { throw Failure("Note correction lost its destination or text") }
+    model.insertDraft(stale)
+    try await request("Actually, make it  hello  ")
+    guard model.reviewID != nil, model.reviewID != changed, model.pendingText == " hello  ",
+          creations.isEmpty else { throw Failure("Correction did not preserve exact spacing") }
+    model.replaceCommand("Change it to something else")
+    model.resignFocus()
+    model.submit()
+    guard model.reviewID == nil, !model.hasPendingWork, creations.isEmpty else { throw Failure("Correction survived loss of focus") }
+    try await request("Create a note saying first draft")
+    try await request("Change it to something else, never mind")
+    guard !model.hasPendingWork, creations.isEmpty else { throw Failure("Withdrawn edit was staged") }
     model.stop()
     model.insertDraft(stale)
     guard creations.isEmpty else { throw Failure("A cancelled note was created") }
@@ -122,7 +141,48 @@ func checkUnifiedRequests(_ path: String) async throws {
           composer.calls[1].0 == ["+12025550124"], composer.calls[1].1 == "All set" else {
         throw Failure("Unexpected message payload")
     }
-    for invalid in ["Email Alice saying hi", "No, email alex@example.com saying hello", "Message +12025550124 saying hi no cancel",
+    try await request("Email Alice saying " + body)
+    guard let address = model.awaitingRecipient, address.name == "Alice",
+          address.body.utf8.elementsEqual(body.utf8), address.channel == .email, model.draft == nil else {
+        throw Failure("A name needs an exact address before review")
+    }
+    model.resolveRecipient(address.id, literal: "alex@example.com,other@example.com")
+    guard model.draft == nil, model.awaitingRecipient == address else { throw Failure("Allowed multiple recipients") }
+    model.resolveRecipient(address.id, literal: "alex@example.com")
+    guard let resolved = model.draft, resolved.recipient == "alex@example.com", resolved.id != address.id,
+          resolved.body.utf8.elementsEqual(body.utf8), model.awaitingRecipient == nil else {
+        throw Failure("Resolution lost the original text or recipient")
+    }
+    model.resolveRecipient(address.id, literal: "other@example.com")
+    guard model.draft == resolved else { throw Failure("Consumed address prompt changed the draft") }
+    try await request("Change the recipient to other@example.com")
+    model.openComposer(resolved.id)
+    guard let revised = model.draft, revised.recipient == "other@example.com", revised.id != resolved.id,
+          revised.body.utf8.elementsEqual(body.utf8), composer.calls.count == 2 else { throw Failure("Stale draft opened") }
+    try await request("Change it to \u{301}I can't wait")
+    model.openComposer(revised.id)
+    guard let last = model.draft, last.body.utf8.elementsEqual("\u{301}I can't wait".utf8),
+          last.recipient == "other@example.com", last.id != revised.id else { throw Failure("Edit changed recipient or normalized body") }
+    model.editRequest()
+    guard model.command.utf8.elementsEqual("Email other@example.com saying \u{301}I can't wait".utf8) else {
+        throw Failure("Edit restored the wrong version")
+    }
+    try await request("Text Alice saying hello")
+    guard let phone = model.awaitingRecipient else { throw Failure("Phone prompt missing") }
+    model.stop()
+    model.resolveRecipient(phone.id, literal: "+12025550124")
+    guard model.draft == nil, !model.hasPendingWork else { throw Failure("Cancelled prompt used") }
+    try await request("Message Alice saying hello")
+    try await request("Change it to call me tomorrow")
+    guard let currentPhone = model.awaitingRecipient, currentPhone.id != phone.id else { throw Failure("Prompt edit failed") }
+    model.resolveRecipient(phone.id, literal: "+12025550123")
+    model.resolveRecipient(currentPhone.id, literal: "+1-202-555-0124")
+    guard model.draft?.recipient == "+12025550124", model.draft?.body == "call me tomorrow" else { throw Failure("Wrong phone") }
+    model.resignFocus()
+    let expired = DraftRevision(request: .compose(resolved), expires: .now)
+    guard case .clarify = DraftRevision.parse("Change it to hi", prior: expired),
+          composer.calls.count == 2, services.count == 2 else { throw Failure("Expired draft or unauthorized handoff") }
+    for invalid in ["Email Alice and Bob saying hi", "No, email alex@example.com saying hello", "Message +12025550124 saying hi no cancel",
                     "Email alex@example.com saying hi\nBcc: extra@example.com", "Email alex@example.com saying ",
                     "Message +12025550124 and +12025550125 saying hi", "Email alex@example.com saying hi\u{202e}test"] {
         try await request(invalid)

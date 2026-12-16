@@ -1,6 +1,30 @@
 import SwiftUI
 import AppKit
 
+private struct RecipientPrompt: View {
+    @ObservedObject var model: Pilot
+    let request: ComposeRecipientRequest
+    @State private var literal = ""
+
+    var body: some View {
+        let email = request.channel == .email
+        Label("Who is \(request.name)?", systemImage: "person.crop.circle.badge.questionmark").font(.headline)
+        Text(verbatim: request.body).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        Text("This draft expires in 60 seconds. You’ll review the recipient and text together.").font(.caption).foregroundStyle(.secondary)
+        HStack {
+            TextField(email ? "Email address" : "International number beginning with +", text: $literal)
+                .textFieldStyle(.roundedBorder).accessibilityIdentifier("recipient")
+                .autocorrectionDisabled().onSubmit { resolve() }
+            Button("Discard") { model.stop() }
+            Button("Review draft") { resolve() }.buttonStyle(.borderedProminent).disabled(literal.isEmpty)
+        }
+    }
+
+    private func resolve() {
+        model.resolveRecipient(request.id, literal: literal)
+    }
+}
+
 struct DesktopPanel: View {
     @ObservedObject var model: Pilot
     @State private var key = ""
@@ -38,12 +62,14 @@ struct DesktopPanel: View {
                 help("safari", "Navigate Safari", "Go to the next tab in Safari")
                 help("envelope", "Prepare an unsent draft", "Email alex@example.com saying hello")
             } else if model.target == .compose {
-                if let draft = model.draft {
+                if let pending = model.awaitingRecipient {
+                    RecipientPrompt(model: model, request: pending).id(pending.id)
+                } else if let draft = model.draft {
                     Label(draft.channel == .email ? "Unsent email" : "Unsent message",
                           systemImage: draft.channel == .email ? "envelope" : "message").font(.headline)
                     Text(verbatim: "To  " + draft.recipient).textSelection(.enabled)
                     Text(verbatim: draft.body).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                    Text("Opens the system composer. Check its fields before sending. Review expires in 60 seconds.")
+                    Text("To revise, say “Change it to …” or “Change the recipient to …”. Review expires in 60 seconds.")
                         .font(.caption).foregroundStyle(.secondary)
                     HStack {
                         Button("Discard") { model.stop() }
@@ -53,7 +79,7 @@ struct DesktopPanel: View {
                     }
                 } else {
                     Label("Draft in Mail or Messages", systemImage: "square.and.pencil").font(.headline)
-                    Text("Give one email address or international number. Check the draft here, then finish it in the other app. Free Dive doesn’t press Send.")
+                    Text("Give a name, email address or international number. For a name, enter the exact address or number here. You control Send in the other app.")
                     Text("Example  ·  Message +12025550124 saying hello").foregroundStyle(.secondary)
                 }
             } else if model.target == .notes {
@@ -104,7 +130,7 @@ struct DesktopPanel: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let id = model.reviewID, !model.pendingText.isEmpty {
-                Text("Review expires in 30 seconds.").font(.caption)
+                Text("To revise, say “Change it to …”. Review expires in 30 seconds.").font(.caption).foregroundStyle(.secondary)
                 Text(verbatim: model.pendingText).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Discard") { model.stop() }

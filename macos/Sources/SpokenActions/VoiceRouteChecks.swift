@@ -67,6 +67,11 @@ func checkVoiceRoutes(_ bridge: String, directory: URL) async throws {
     guard pilot.target == .notes, pilot.createsNew, pilot.pendingText == "pick up coffee" else {
         throw Failure("Press-to-talk note outcome mismatch")
     }
+    guard let oldNote = pilot.reviewID else { throw Failure("Missing initial voice review") }
+    try await play("Change it to hello world", index: 14, auto: false)
+    pilot.insertDraft(oldNote)
+    guard pilot.target == .notes, pilot.createsNew, pilot.reviewID != nil, pilot.reviewID != oldNote,
+          pilot.pendingText == "hello world" else { throw Failure("Spoken note correction failed") }
     pilot.stop()
     try await play("Make a document saying hello world", index: 11, auto: false)
     guard pilot.target == .textEdit, pilot.createsNew, pilot.pendingText == "hello world" else {
@@ -85,6 +90,7 @@ func checkVoiceRoutes(_ bridge: String, directory: URL) async throws {
     guard await surface.actions == [.down], !pilot.hasPendingWork else { throw Failure("Focus change failed to abort") }
     let data = try String(contentsOf: events, encoding: .utf8)
     guard data.contains("autoEndpoint"), data.contains("shortcutRelease"), data.contains("shortcutAbandoned"),
+          data.contains("reviewInvalidated"), data.contains("editedDraft"),
           data.contains("actionComplete"), !data.contains("coffee"), !data.contains("hello world"),
           !data.contains("scroll down"), !data.contains("Untitled"), pilot.sendCount == 0 else {
         throw Failure("Voice diagnostics violated their contract")

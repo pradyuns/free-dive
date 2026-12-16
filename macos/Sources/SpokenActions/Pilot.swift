@@ -10,6 +10,8 @@ final class Pilot: ObservableObject {
     @Published var command = ""
     @Published private(set) var target: PilotTarget = .home
     @Published private(set) var draft: ComposeDraft?
+    @Published private(set) var awaitingRecipient: ComposeRecipientRequest?
+    private var editing: DraftRevision?
     @Published private(set) var reviewID: UUID?
     private let handoff: ComposeHandoff
     @Published private(set) var guidance: VisualGuidance?
@@ -74,6 +76,7 @@ final class Pilot: ObservableObject {
     }
 
     private enum Event: String {
+        case awaitingRecipient, recipientResolved, reviewInvalidated, editedDraft
         case shortcutPinned, shortcutUnbound, shortcutReturnRequested, proposalAccepted, shortcutStart, shortcutRelease, shortcutAbandoned, shortcutUnavailable, actionComplete
         case focusLost, editing, selectedTarget, draftReady, composerRequested, composerUnavailable, autoEndpoint, previewOnly, routed, clarified
         case visualSearch, visualMatch, visualAmbiguous, visualMiss, visualLost
@@ -106,13 +109,34 @@ final class Pilot: ObservableObject {
     }
 
     var hasPendingWork: Bool {
-        review || busy || draft != nil || !pendingText.isEmpty || !proposal.isEmpty
+        review || busy || draft != nil || awaitingRecipient != nil || editing != nil || !pendingText.isEmpty || !proposal.isEmpty
+    }
+
+    private var revision: DraftRevision? {
+        if let editing { return editing }
+        guard let insertUntil else { return nil }
+        let request: LocalRequest
+        if let draft { request = .compose(draft) }
+        else if let awaitingRecipient { request = .recipient(awaitingRecipient) }
+        else if reviewID != nil, !pendingText.isEmpty {
+            request = createsNew ? .create(target, pendingText) : .insert(pendingText)
+        } else { return nil }
+        return DraftRevision(request: request, expires: insertUntil)
     }
 
     func replaceCommand(_ text: String) {
         // macOS can write the unchanged value back on field resignation.
         guard !text.utf8.elementsEqual(command.utf8) else { return }
-        if hasPendingWork { record(.editing); stop() }
+        if editing == nil, hasPendingWork {
+            record(.editing)
+            if let prior = revision {
+                record(.reviewInvalidated)
+                invalidate()
+                editing = prior
+                expireReview(at: prior.expires)
+                status = "Previous review cleared. Type “Change it to …” or start a new request."
+            } else { stop() }
+        }
         command = text
     }
 
@@ -130,6 +154,8 @@ final class Pilot: ObservableObject {
         returnFocus = nil
         handoff.cancel()
         draft = nil
+        awaitingRecipient = nil
+        editing = nil
         reviewID = nil
         endedAutomatically = false
         proposal = ""
@@ -175,15 +201,17 @@ final class Pilot: ObservableObject {
 
     func submit() {
         guard !creating else { return }
+        let prior = revision
+        if prior != nil && editing == nil { record(.reviewInvalidated) }
         invalidate()
         record(.typed)
         let text = command
         command = ""
-        accept(text, for: turn)
+        accept(text, for: turn, prior: prior)
     }
 
     func accept(_ text: String, for token: Int, voice: Bool = false, reviewed: Bool = false,
-                origin: ShortcutWindow? = nil) {
+                origin: ShortcutWindow? = nil, prior: DraftRevision? = nil) {
         guard token == turn else { record(.stale); return }
         deadline?.cancel()
         microphone = nil
@@ -203,7 +231,8 @@ final class Pilot: ObservableObject {
                 target = .home
                 try bridge.newTarget()
             }
-            var request = LocalRequest.parse(text, target: target, connected: connection != nil)
+            let correction = target != .sample && origin == nil ? DraftRevision.parse(text, prior: prior) : nil
+            var request = correction ?? LocalRequest.parse(text, target: target, connected: connection != nil)
             if let origin, case .navigation(let explicit, let steps) = request {
                 guard let kind = origin.kind, origin.surface != nil,
                       explicit == nil || explicit == kind else {
@@ -222,6 +251,7 @@ final class Pilot: ObservableObject {
                 record(.clarified)
                 return
             }
+            if correction != nil { record(.editedDraft) }
             if let destination = request.destination, target != destination {
                 try bridge.newTarget()
                 stopVisual()
@@ -249,6 +279,11 @@ final class Pilot: ObservableObject {
                     stage(body, new: false)
                 case .compose(let draft) where scope == "prepare":
                     stageComposer(draft)
+                case .recipient(let pending) where scope == "prepare":
+                    awaitingRecipient = pending
+                    expireReview(at: .now + .seconds(60))
+                    status = "Enter the exact recipient. No Contacts lookup is used."
+                    record(.awaitingRecipient)
                 case .navigation(let kind, _) where scope == "navigate":
                     guard kind != nil else {
                         status = "Choose Safari or TextEdit, or name the app in your request."
@@ -384,6 +419,8 @@ final class Pilot: ObservableObject {
     typealias Replay = @MainActor (Microphone) -> Void
     func listen(shortcut: Bool = false, source: ShortcutWindow? = nil, replay: Replay? = nil) {
         guard !creating else { return }
+        let prior = source == nil ? revision : nil
+        if revision != nil && editing == nil { record(.reviewInvalidated) }
         invalidate()
         busy = true
         finalText = ""
@@ -480,7 +517,7 @@ final class Pilot: ObservableObject {
                 guard token == turn else { mic.cancel(); return }
                 guard !listening else { throw Failure("Recognition ended before Finish") }
                 record(.recognized)
-                accept(text, for: token, voice: true, origin: origin)
+                accept(text, for: token, voice: true, origin: origin, prior: prior)
             } catch {
                 guard turn == token else { return }
                 mic.cancel()
@@ -691,23 +728,39 @@ extension Pilot {
         record(.withheld)
     }
 
-    private func stageComposer(_ value: ComposeDraft) {
-        handoff.prepare(value)
-        draft = value
+    private func expireReview(at until: ContinuousClock.Instant) {
+        deadline?.cancel()
         let token = turn
-        let until = ContinuousClock.now + .seconds(60)
         insertUntil = until
         deadline = Task { [weak self] in
             do { try await Task.sleep(until: until, clock: .continuous) } catch { return }
-            guard let self, turn == token, draft?.id == value.id else { return }
+            guard let self, turn == token, insertUntil == until else { return }
             expireInsert()
         }
+    }
+
+    func resolveRecipient(_ id: UUID, literal: String) {
+        guard let pending = awaitingRecipient, pending.id == id, !busy, !creating, target == .compose else { return }
+        guard let insertUntil, .now < insertUntil else { expireInsert(); return }
+        guard let draft = pending.resolving(literal) else {
+            status = pending.channel == .email ? "Enter one complete email address." : "Enter one international number starting with +."
+            return
+        }
+        awaitingRecipient = nil
+        record(.recipientResolved)
+        stageComposer(draft)
+    }
+
+    private func stageComposer(_ value: ComposeDraft) {
+        handoff.prepare(value)
+        draft = value
+        expireReview(at: .now + .seconds(60))
         status = "Check the recipient and text. Opening a draft never presses Send."
         record(.draftReady)
     }
 
     func editRequest() {
-        let text = finalText
+        let text = revision?.editableText ?? finalText
         stop()
         command = text
         status = "Edit the request, then choose Run to review again."
@@ -736,14 +789,7 @@ extension Pilot {
         reviewID = UUID()
         createsNew = new
         pendingText = body
-        let token = turn
-        let until = ContinuousClock.now + .seconds(30)
-        insertUntil = until
-        deadline = Task { [weak self] in
-            do { try await Task.sleep(until: until, clock: .continuous) } catch { return }
-            guard let self, token == turn, insertUntil == until else { return }
-            expireInsert()
-        }
+        expireReview(at: .now + .seconds(30))
         status = new ? "Review the text before creating it in \(target.rawValue)." : "Check the draft before inserting it into the empty TextEdit window."
         record(.drafted)
     }

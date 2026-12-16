@@ -6,6 +6,7 @@ enum LocalRequest: Equatable {
     case create(PilotTarget, String)
     case insert(String)
     case compose(ComposeDraft)
+    case recipient(ComposeRecipientRequest)
     case navigation(PilotTarget?, [DesktopStep])
     case clarify(String)
     case cancel
@@ -40,6 +41,7 @@ enum LocalRequest: Equatable {
         switch request {
         case .create(_, let body), .insert(let body): return withdrew(body) ? .cancel : request
         case .compose(let draft): return withdrew(draft.body) ? .cancel : request
+        case .recipient(let pending): return withdrew(pending.body) ? .cancel : request
         default: return request
         }
     }
@@ -67,7 +69,9 @@ enum LocalRequest: Equatable {
         if let navigation = navigation(words, target: target) { return navigation }
         switch ComposeDraft.parse(text) {
         case .draft(let draft): return .compose(draft)
-        case .clarify(let hint): return .clarify(hint)
+        case .clarify(let hint):
+            if let pending = ComposeRecipientRequest.parse(text) { return .recipient(pending) }
+            return .clarify(hint)
         case .unrelated: return .other
         }
     }
@@ -115,7 +119,7 @@ enum LocalRequest: Equatable {
     var destination: PilotTarget? {
         switch self {
         case .create(let kind, _): kind
-        case .compose: .compose
+        case .compose, .recipient: .compose
         case .navigation(let kind, _): kind
         default: nil
         }
@@ -125,7 +129,7 @@ enum LocalRequest: Equatable {
         switch self {
         // A strictly parsed draft can request preparation only. Its bytes
         // are never interpreted as a second command or a send instruction.
-        case .create, .insert, .compose: "draft text"
+        case .create, .insert, .compose, .recipient: "draft text"
         case .navigation(_, let steps): steps.map(\.rawValue).joined(separator: " then ")
         default: original
         }

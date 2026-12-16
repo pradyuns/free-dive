@@ -73,6 +73,7 @@ struct PilotView: View {
                     TextField(model.target == .home ? "What would you like to do?" : examples[0].1,
                               text: Binding(get: { model.command }, set: { model.replaceCommand($0) }))
                         .textFieldStyle(.roundedBorder).focused($typing).onSubmit { run() }
+                        .accessibilityIdentifier("command")
                         .disabled(model.busy || model.creating)
                     Button("Run") { run() }.disabled(model.command.isEmpty || model.busy || model.creating)
                         .buttonStyle(.borderedProminent)

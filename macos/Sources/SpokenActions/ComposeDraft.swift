@@ -138,6 +138,11 @@ struct ComposeRecipientRequest: Equatable, Sendable {
     func resolving(_ literal: String) -> ComposeDraft? {
         ComposeDraft.resolved(channel: channel, recipient: literal, body: body)
     }
+
+    func replacingBody(_ body: String) -> Self? {
+        guard ComposeDraft.validBody(body) else { return nil }
+        return Self(channel: channel, name: name, body: body)
+    }
 }
 
 extension ComposeDraft {
