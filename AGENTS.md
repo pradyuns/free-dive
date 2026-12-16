@@ -26,7 +26,9 @@ Use this as a default. Adapt it to the risk and uncertainty of the change. No pa
 
 Run relevant checks and look for regressions. For consequential changes, seek an independent review when available and authorized. Ask what could go wrong while the tests still pass. Summarize the evidence, limitations and any unverified live behavior in the PR or handoff.
 
-For changes to the Mac app, validate the actual release bundle. The following checks use synthetic inputs.
+For Mac integration work, **test every supported workflow end to end on the final release bundle**. Follow the [release checklist](docs/MAC_HANDOFF.md#end-to-end-release-checks) regardless of which model or tools you use. Run authorized tests yourself, verify each destination, fix failures and rerun the suite. Record results and blockers on CHA-20. Keep simulated and live evidence separate. A skipped or unverified workflow stays open.
+
+Start with these synthetic checks.
 
 ```sh
 cargo test --offline --workspace --locked
