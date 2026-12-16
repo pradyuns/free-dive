@@ -169,6 +169,34 @@ actor MacSurface: DesktopSurface {
         return identities.count - 1
     }
 
+    // Safari 26 exposes its tab strip as a direct child of the window,
+    // separate from the AXTabGroup that hosts the page. Page-provided
+    // radio buttons and toolbars are never eligible for a tab switch.
+    private func safariStrip(_ node: AXUIElement, root: AXUIElement) throws -> [AXUIElement] {
+        guard let parent = child(node, "AXParent"), CFEqual(parent, root),
+              read(node, "AXSubrole") as? String == "AXOpaqueProviderList" else { return [] }
+        let entries = try elements(node, "AXChildren", required: true)
+        guard !entries.isEmpty, entries.count <= 64 else { throw DesktopError.unavailable }
+        for entry in entries {
+            guard read(entry, "AXRole") as? String == "AXRadioButton",
+                  read(entry, "AXSubrole") as? String == "AXTabButton",
+                  let strip = child(entry, "AXParent"), CFEqual(strip, node)
+            else { throw DesktopError.unavailable }
+        }
+        return entries
+    }
+
+    private func canPress(_ button: AXUIElement) -> Bool {
+        var enabled: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(button, "AXEnabled" as CFString, &enabled)
+        if status == .success { return enabled as? Bool == true }
+        guard status == .attributeUnsupported, kind == .safari,
+              read(button, "AXSubrole") as? String == "AXTabButton" else { return false }
+        var actions: CFArray?
+        return AXUIElementCopyActionNames(button, &actions) == .success &&
+            (actions as? [String])?.contains("AXPress") == true
+    }
+
     private func scan() throws -> DesktopState {
         let root = try root()
         guard window != nil else { throw DesktopError.window }
@@ -186,13 +214,24 @@ actor MacSurface: DesktopSurface {
             case "AXTextArea":
                 if kind == .textEdit { fields.append(node) }
                 continue
+            case "AXOpaqueProviderGroup" where kind == .safari:
+                let strip = try safariStrip(node, root: root)
+                if !strip.isEmpty { groups.append(strip) }
+                continue
             case "AXTabGroup":
-                let tabs = try elements(node, "AXTabs", required: true)
-                guard !tabs.isEmpty else { throw DesktopError.unavailable }
-                groups.append(tabs)
+                let tabs = try elements(node, "AXTabs", required: kind != .safari)
+                if !tabs.isEmpty { groups.append(tabs) }
+                else if kind != .safari { throw DesktopError.unavailable }
             case "AXScrollBar":
                 switch read(node, "AXOrientation") as? String {
-                case "AXVerticalOrientation": bars.append(node)
+                case "AXVerticalOrientation":
+                    if kind == .safari {
+                        guard let parent = child(node, "AXParent"),
+                              read(parent, "AXRole") as? String == "AXScrollArea" else { continue }
+                        let siblings = try elements(parent, "AXChildren", required: true)
+                        guard siblings.contains(where: { read($0, "AXRole") as? String == "AXWebArea" }) else { continue }
+                    }
+                    bars.append(node)
                 case "AXHorizontalOrientation": break
                 default: throw DesktopError.unavailable
                 }
@@ -260,7 +299,7 @@ actor MacSurface: DesktopSurface {
         guard try inspect() == before, try before.destination(step) == target else { throw DesktopError.changed }
         if step.tab {
             let button = identities[before.tabs[Int(target)]]
-            guard read(button, "AXEnabled") as? Bool == true else { throw DesktopError.unavailable }
+            guard canPress(button) else { throw DesktopError.unavailable }
             try confirm(button, in: before)
             guard AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
             else { throw DesktopError.unverified }
