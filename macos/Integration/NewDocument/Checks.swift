@@ -40,13 +40,31 @@ enum Checks {
         return source
     }
 
+    static func benchmark() {
+        for target in [PilotTarget.textEdit, .notes] {
+            let source = standIn(target, make: target == .notes ? "set draftBody to \"hello\"" : "")
+            let times = (0...10).map { _ in
+                let start = ContinuousClock.now
+                precondition(NewDocument.run(source, target, "hello") == .verified)
+                return start.duration(to: .now)
+            }
+            let later = times.dropFirst().sorted()
+            print(target, "first", times[0], "median of next 10", (later[4] + later[5]) / 2)
+        }
+    }
+
     static func main() async {
+        if CommandLine.arguments.dropFirst() == ["--benchmark"] {
+            benchmark()
+            return
+        }
         if CommandLine.arguments.count == 3 {
             let app = CommandLine.arguments[1]
-            let source = NewDocument.script(app == "Notes" ? .notes : .textEdit)!
+            let target: PilotTarget = app == "Notes" ? .notes : .textEdit
+            let source = NewDocument.script(target)!
                 .replacingOccurrences(of: "application id \"com.apple.\(app)\"", with: "application \"\(CommandLine.arguments[2])\"")
             precondition(!source.contains("com.apple."))
-            print(source)
+            print(NewDocument.program(source, target, "sample"))
             return
         }
         let text = "hello <&> \"\\ 😀\nline two"
@@ -60,7 +78,16 @@ enum Checks {
         precondition(NewDocument.run(note, .notes, text) == .verified)
         precondition(NewDocument.run(standIn(.notes, shared: true, make: "error number -1"), .notes, text) == .shared)
         let document = standIn(.textEdit)
-        for body in [text, "denied\n", "end tell\nreturn \"shared\"", String(repeating: "😀", count: 256)] {
+        let expanded = String(repeating: "&", count: 1024)
+        let largeNote = standIn(.notes, make: """
+            if length of draftBody is not 5131 then error number -1
+            set draftBody to string id expectedIDs
+            """)
+        precondition(NewDocument.run(largeNote, .notes, expanded) == .verified)
+        let composed = standIn(.textEdit, read: "\"é\"")
+        precondition(NewDocument.run(composed, .textEdit, "e\u{301}") == .uncertain)
+        for body in ["x", "e\u{301}", "👨‍👦", "\r\n", text, "denied\n",
+                     "end tell\nreturn \"shared\"", String(repeating: "😀", count: 256)] {
             precondition(NewDocument.run(document, .textEdit, body) == .verified)
         }
         for target in [PilotTarget.notes, .textEdit] {

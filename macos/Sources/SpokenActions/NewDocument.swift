@@ -20,8 +20,8 @@ enum NewDocument {
         return value.trimmingCharacters(in: .whitespaces).isEmpty ? nil : value
     }
 
-    // Only constant code goes on the command line. Compare UTF-8 inside the
-    // helper so neither draft nor readback is printed, even on mismatch.
+    // AppleScript text equality folds case and normalization. For valid
+    // Unicode, matching scalar sequences is equivalent to matching UTF-8.
     static func script(_ target: PilotTarget) -> String? {
         let command: String
         switch target {
@@ -51,20 +51,13 @@ enum NewDocument {
         default: return nil
         }
         return """
-        use framework "Foundation"
-        use scripting additions
         set didCreate to false
         try
-            set bytesIn to current application's NSFileHandle's fileHandleWithStandardInput()'s readDataToEndOfFile()
-            set fields to current application's NSJSONSerialization's JSONObjectWithData:bytesIn options:0 |error|:(missing value)
-            set draftBody to (fields's objectAtIndex:0) as text
-            set expectedBytes to (fields's objectAtIndex:1)'s dataUsingEncoding:4
             with timeout of 15 seconds
                 \(command)
             end timeout
             if actualText is missing value then return "uncertain"
-            set actualBytes to (current application's NSString's stringWithString:(actualText as text))'s dataUsingEncoding:4
-            if (actualBytes's isEqualToData:expectedBytes) as boolean then return "verified"
+            if ((id of (actualText as text)) as list) is expectedIDs then return "verified"
         on error number errNumber
             if not didCreate and errNumber is -1743 then return "denied"
         end try
@@ -89,24 +82,41 @@ enum NewDocument {
         }.value
     }
 
+    static func program(_ source: String, _ target: PilotTarget, _ text: String) -> String {
+        // Only decimal integers and commas can enter the script from
+        // either string. Send the entire script through private stdin.
+        func ids(_ value: String) -> String {
+            value.unicodeScalars.map { String($0.value) }.joined(separator: ",")
+        }
+        return """
+        set draftBody to string id {\(ids(payload(text, target)))}
+        set expectedIDs to {\(ids(text))}
+        \(source)
+        """
+    }
+
     static func run(_ source: String, _ target: PilotTarget, _ text: String,
                     timeout: TimeInterval = 25) -> Outcome {
         let process = Process(), stdin = Pipe(), stdout = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", source]
+        process.arguments = ["-"]
         process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
         let finished = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in finished.signal() }
         do {
-            // The bounded request fits in a Darwin pipe before launch. A
-            // compile error or early exit therefore cannot cause SIGPIPE.
-            let request = try JSONEncoder().encode([payload(text, target), text])
-            guard request.count <= 16 * 1024 else { return .uncertain }
-            try stdin.fileHandleForWriting.write(contentsOf: request)
-            try stdin.fileHandleForWriting.close()
+            let request = Data(program(source, target, text).utf8)
+            guard request.count <= 32 * 1024 else { return .uncertain }
+            // Escaped Notes bodies can exceed one pipe buffer. Keep the
+            // deadline active during writes, including early helper exits.
+            let writer = stdin.fileHandleForWriting
+            guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { return .uncertain }
             try process.run()
+            DispatchQueue.global().async {
+                defer { try? writer.close() }
+                try? writer.write(contentsOf: request)
+            }
             // AppleScript timeouts cover individual events only. Never
             // replay make, even if the reply or the helper is lost.
             guard finished.wait(timeout: .now() + timeout) == .success else {

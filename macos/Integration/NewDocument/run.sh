@@ -4,6 +4,10 @@ cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 swiftc -swift-version 6 -warnings-as-errors ../../Sources/SpokenActions/NewDocument.swift Checks.swift -o "$tmp/check"
+if [[ "${1:-}" == --benchmark ]]; then
+    "$tmp/check" --benchmark
+    exit
+fi
 # Compile against dictionary-only bundles with no executable or real app ID.
 for app in Notes TextEdit; do
     bundle="$tmp/Synthetic$app.app"
