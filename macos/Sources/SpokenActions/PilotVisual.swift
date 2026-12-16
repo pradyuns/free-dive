@@ -10,6 +10,7 @@ final class PilotVisual {
     private static let freshness: Duration = .milliseconds(750)
     private var generation = 0
     private var monitor: Task<Void, Never>?
+    private var guidance: VisualWatch?
     private var previous: SHA256.Digest?
     private var callback: (@MainActor (Bool) -> Void)?
 
@@ -19,11 +20,15 @@ final class PilotVisual {
         generation += 1
         monitor?.cancel()
         monitor = nil
+        guidance?.stop()
+        guidance = nil
         callback = nil
         previous = nil
     }
 
     func start(pid: pid_t, windowID: CGWindowID,
+               phrase: String? = nil,
+               onGuidance: @escaping @MainActor (VisualGuidance) -> Void = { _ in },
                validate: @escaping @MainActor () async -> Bool,
                onChange: @escaping @MainActor (Bool) -> Void) async throws {
         try Task.checkCancellation()
@@ -32,11 +37,13 @@ final class PilotVisual {
         callback = onChange
         do {
             guard #available(macOS 14.2, *), !Task.isCancelled,
-                  Self.valid(pid, windowID) else { throw Fault.unavailable }
+                  Self.valid(pid, windowID), await validate() else { throw Fault.unavailable }
+            try requireCurrent(session)
             let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
             guard session == generation, !Task.isCancelled,
                   let window = content.windows.first(where: {
                       $0.windowID == windowID && $0.owningApplication?.processID == pid &&
+                      $0.owningApplication?.bundleIdentifier == "com.apple.TextEdit" &&
                       $0.isOnScreen && $0.windowLayer == 0
                   }) else { throw Fault.unavailable }
 
@@ -44,7 +51,14 @@ final class PilotVisual {
             let size = window.frame.size
             guard size.width >= 1, size.height >= 1, size.width.isFinite, size.height.isFinite
             else { throw Fault.unavailable }
-            let scale = min(1, 640 / max(size.width, size.height))
+            if let query = phrase?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty {
+                guidance = VisualWatch(phrase: query, freshness: Self.freshness, validate: {
+                    guard await validate(), !Task.isCancelled else { return false }
+                    return Self.valid(pid, windowID)
+                }, publish: onGuidance, lost: { [weak self] in self?.lost(session) })
+            }
+            let scale = guidance == nil ? min(1, 640 / max(size.width, size.height))
+                                        : min(2, 1440 / max(size.width, size.height))
             let config = SCStreamConfiguration()
             config.width = max(1, Int(size.width * scale))
             config.height = max(1, Int(size.height * scale))
@@ -111,7 +125,11 @@ final class PilotVisual {
               await validate() else { throw Fault.unavailable }
         try requireCurrent(session)
         guard Self.valid(pid, id) else { throw Fault.unavailable }
-        try accept(Self.digest(image), session: session, age: began.duration(to: .now))
+        let hash = try Self.digest(image)
+        let changed = hash != previous
+        try accept(hash, session: session, age: began.duration(to: .now))
+        try requireCurrent(session)
+        if changed { guidance?.submit(image, began: began) }
     }
 
     // Normalize row padding and color format before comparing pixels.
