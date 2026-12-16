@@ -26,6 +26,7 @@ final class PilotVisual {
     func start(pid: pid_t, windowID: CGWindowID,
                validate: @escaping @MainActor () async -> Bool,
                onChange: @escaping @MainActor (Bool) -> Void) async throws {
+        try Task.checkCancellation()
         stop()
         let session = generation
         callback = onChange
@@ -52,15 +53,14 @@ final class PilotVisual {
             config.includeChildWindows = false
 
             // Establish a baseline before reporting successful startup.
-            guard await validate() else { throw Fault.unavailable }
-            try await sample(session, pid, windowID, filter, config)
+            try await sample(session, pid, windowID, filter, config, validate)
+            try requireCurrent(session)
             monitor = Task { [weak self] in
                 do {
                     while !Task.isCancelled {
                         try await Task.sleep(for: .milliseconds(150))
                         guard let self else { return }
-                        guard await validate() else { throw Fault.unavailable }
-                        try await self.sample(session, pid, windowID, filter, config)
+                        try await self.sample(session, pid, windowID, filter, config, validate)
                     }
                 } catch {
                     self?.lost(session)
@@ -86,9 +86,17 @@ final class PilotVisual {
             row[kCGWindowLayer as String] as? Int == 0
     }
 
+    private func requireCurrent(_ session: Int) throws {
+        guard generation == session, !Task.isCancelled else { throw Fault.unavailable }
+    }
+
     private func sample(_ session: Int, _ pid: pid_t, _ id: CGWindowID,
-                        _ filter: SCContentFilter, _ config: SCStreamConfiguration) async throws {
-        guard generation == session, !Task.isCancelled, Self.valid(pid, id) else { throw Fault.unavailable }
+                        _ filter: SCContentFilter, _ config: SCStreamConfiguration,
+                        _ validate: @MainActor () async -> Bool) async throws {
+        try requireCurrent(session)
+        guard await validate() else { throw Fault.unavailable }
+        try requireCurrent(session)
+        guard Self.valid(pid, id) else { throw Fault.unavailable }
         let began = ContinuousClock.now
         // ScreenCaptureKit may finish after cancellation or never return.
         let deadline = Task { [weak self] in
@@ -98,8 +106,11 @@ final class PilotVisual {
         }
         defer { deadline.cancel() }
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-        guard generation == session, !Task.isCancelled, Self.valid(pid, id),
-              image.width == config.width, image.height == config.height else { throw Fault.unavailable }
+        try requireCurrent(session)
+        guard image.width == config.width, image.height == config.height,
+              await validate() else { throw Fault.unavailable }
+        try requireCurrent(session)
+        guard Self.valid(pid, id) else { throw Fault.unavailable }
         try accept(Self.digest(image), session: session, age: began.duration(to: .now))
     }
 
@@ -118,7 +129,8 @@ final class PilotVisual {
     }
 
     private func accept(_ digest: SHA256.Digest, session: Int, age: Duration) throws {
-        guard session == generation, age <= Self.freshness else { throw Fault.unavailable }
+        try requireCurrent(session)
+        guard age <= Self.freshness else { throw Fault.unavailable }
         let old = previous
         previous = digest
         if let old, old != digest { callback?(true) }

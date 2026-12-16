@@ -19,6 +19,7 @@ actor MacSurface: DesktopSurface {
     let pid: pid_t
     let kind: PilotTarget
     private let app: AXUIElement
+    private let windowIdentity = UUID()
     private var window: AXUIElement?
     private var identities: [AXUIElement] = []
     private var deadline = ContinuousClock.now
@@ -36,10 +37,55 @@ actor MacSurface: DesktopSurface {
         return result
     }
 
-    private func unsaved(_ root: AXUIElement) -> Bool {
-        guard !Task.isCancelled, ContinuousClock.now < deadline else { return false }
-        var value: CFTypeRef?
-        return AXUIElementCopyAttributeValue(root, "AXDocument" as CFString, &value) == .noValue
+    // Only explicit absence can describe a leaf. A timeout or malformed array
+    // could hide a second candidate anywhere below this node.
+    static func elements(_ status: AXError, _ raw: CFTypeRef?, required: Bool = false) throws -> [AXUIElement] {
+        if !required && (status == .attributeUnsupported || status == .noValue) { return [] }
+        guard status == .success, let values = raw as? [AnyObject],
+              values.allSatisfy({ CFGetTypeID($0) == AXUIElementGetTypeID() }),
+              let nodes = values as? [AXUIElement] else { throw DesktopError.unavailable }
+        return nodes
+    }
+
+    private func elements(_ node: AXUIElement, _ key: String, required: Bool = false) throws -> [AXUIElement] {
+        try checkDeadline()
+        var raw: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(node, key as CFString, &raw)
+        return try Self.elements(status, raw, required: required)
+    }
+
+    private func checkDeadline() throws {
+        try Task.checkCancellation()
+        guard ContinuousClock.now < deadline else { throw DesktopError.unavailable }
+    }
+
+    private struct Document: Equatable {
+        let title: String
+        let location: String?
+        let unsaved: Bool
+
+        var fingerprint: Int {
+            var hash = Hasher()
+            hash.combine(title)
+            hash.combine(location)
+            hash.combine(unsaved)
+            return hash.finalize()
+        }
+    }
+
+    private func document(_ root: AXUIElement) throws -> Document {
+        guard let title = read(root, "AXTitle") as? String, !title.isEmpty else { throw DesktopError.changed }
+        var raw: CFTypeRef?
+        try checkDeadline()
+        let status = AXUIElementCopyAttributeValue(root, "AXDocument" as CFString, &raw)
+        switch status {
+        case .success:
+            guard let location = raw as? String else { throw DesktopError.changed }
+            return Document(title: title, location: location, unsaved: false)
+        case .noValue, .attributeUnsupported:
+            return Document(title: title, location: nil, unsaved: status == .noValue)
+        default: throw DesktopError.changed
+        }
     }
 
     private func child(_ node: AXUIElement, _ key: String) -> AXUIElement? {
@@ -61,7 +107,7 @@ actor MacSurface: DesktopSurface {
               let root = child(app, "AXMainWindow"), owned(root),
               read(root, "AXSubrole") as? String == "AXStandardWindow",
               read(root, "AXMinimized") as? Bool == false,
-              (read(root, "AXSheets") as? [AXUIElement] ?? []).isEmpty else { throw DesktopError.window }
+              try elements(root, "AXSheets").isEmpty else { throw DesktopError.window }
         if let window, !CFEqual(window, root) { throw DesktopError.changed }
         return root
     }
@@ -78,6 +124,7 @@ actor MacSurface: DesktopSurface {
     func visualID() throws -> CGWindowID {
         deadline = .now + .milliseconds(250)
         let root = try root()
+        guard window != nil else { throw DesktopError.window }
         var point = CGPoint.zero, size = CGSize.zero
         guard let p = read(root, "AXPosition"), let s = read(root, "AXSize"),
               CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID(),
@@ -93,8 +140,24 @@ actor MacSurface: DesktopSurface {
             else { return nil }
             return row[kCGWindowNumber as String] as? CGWindowID
         }
-        guard ids.count == 1 else { throw DesktopError.window }
+        guard ids.count == 1, ids[0] != kCGNullWindowID else { throw DesktopError.window }
+        _ = try self.root()
+        try checkDeadline()
         return ids[0]
+    }
+
+    static func matchesVisualScope(_ baseline: DesktopState, windowID: CGWindowID,
+                                   fresh: DesktopState, currentID: CGWindowID?) -> Bool {
+        windowID != kCGNullWindowID && currentID == windowID &&
+            baseline.windowIdentity != nil && fresh.sameScope(as: baseline)
+    }
+
+    func matchesVisualScope(_ baseline: DesktopState, windowID: CGWindowID) -> Bool {
+        guard kind == .textEdit, let fresh = try? inspect(),
+              Self.matchesVisualScope(baseline, windowID: windowID, fresh: fresh, currentID: try? visualID()),
+              let final = try? document(root()), final.title == baseline.title,
+              final.fingerprint == baseline.document else { return false }
+        return !Task.isCancelled && ContinuousClock.now < deadline
     }
 
     private func id(_ node: AXUIElement) throws -> Int {
@@ -109,6 +172,7 @@ actor MacSurface: DesktopSurface {
     private func scan() throws -> DesktopState {
         let root = try root()
         guard window != nil else { throw DesktopError.window }
+        let initial = try document(root)
         var pending = [root], visited = 0
         var bars = [AXUIElement](), fields = [AXUIElement](), groups = [[AXUIElement]]()
         while let node = pending.popLast() {
@@ -123,16 +187,21 @@ actor MacSurface: DesktopSurface {
                 if kind == .textEdit { fields.append(node) }
                 continue
             case "AXTabGroup":
-                if let tabs = read(node, "AXTabs") as? [AXUIElement], !tabs.isEmpty { groups.append(tabs) }
+                let tabs = try elements(node, "AXTabs", required: true)
+                guard !tabs.isEmpty else { throw DesktopError.unavailable }
+                groups.append(tabs)
             case "AXScrollBar":
-                if read(node, "AXOrientation") as? String == "AXVerticalOrientation" { bars.append(node) }
+                switch read(node, "AXOrientation") as? String {
+                case "AXVerticalOrientation": bars.append(node)
+                case "AXHorizontalOrientation": break
+                default: throw DesktopError.unavailable
+                }
                 continue
             default: break
             }
-            if let children = read(node, "AXChildren") as? [AXUIElement] {
-                guard children.count + pending.count + visited <= 180 else { throw DesktopError.unavailable }
-                pending.append(contentsOf: children)
-            }
+            let children = try elements(node, "AXChildren")
+            guard children.count + pending.count + visited <= 180 else { throw DesktopError.unavailable }
+            pending.append(contentsOf: children)
         }
         var tabs = [Int](), selected: Int?, bar: Int?, position: Double?, editor: Int?
         if groups.count == 1, let group = groups.first, group.count <= 64 {
@@ -140,11 +209,11 @@ actor MacSurface: DesktopSurface {
             var candidates = [Int]()
             for (i, tab) in group.enumerated() {
                 guard read(tab, "AXRole") as? String == "AXRadioButton",
-                      let value = read(tab, "AXValue") as? Int, (0...1).contains(value) else { break }
+                      let value = read(tab, "AXValue") as? Int, (0...1).contains(value) else { throw DesktopError.unavailable }
                 if value == 1 { active.append(i) }
                 candidates.append(try id(tab))
             }
-            if active.count == 1, candidates.count == group.count {
+            if active.count == 1, Set(candidates).count == group.count {
                 tabs = candidates
                 selected = active[0]
             }
@@ -155,16 +224,13 @@ actor MacSurface: DesktopSurface {
         }
         if kind == .textEdit, fields.count == 1, let node = fields.first,
            read(node, "AXNumberOfCharacters") as? Int == 0, read(node, "AXValue") as? String == "",
-           unsaved(root), read(node, "AXEnabled") as? Bool == true {
+           initial.unsaved, read(node, "AXEnabled") as? Bool == true {
             editor = try id(node)
         }
-        var fingerprint = Hasher()
-        let title = read(root, "AXTitle") as? String ?? ""
-        fingerprint.combine(title)
-        fingerprint.combine(read(root, "AXDocument") as? String)
-        _ = try self.root()
-        return DesktopState(title: title, document: fingerprint.finalize(), tabs: tabs, selection: selected,
-                            scrollbar: bar, position: position, emptyEditor: editor)
+        guard try document(self.root()) == initial else { throw DesktopError.changed }
+        try checkDeadline()
+        return DesktopState(title: initial.title, document: initial.fingerprint, tabs: tabs, selection: selected,
+                            scrollbar: bar, position: position, emptyEditor: editor, windowIdentity: windowIdentity)
     }
 
     func inspect() throws -> DesktopState {
@@ -172,11 +238,20 @@ actor MacSurface: DesktopSurface {
         return try scan()
     }
 
-    private func set(_ node: AXUIElement, _ attribute: String, _ value: CFTypeRef) throws {
+    // Attribute and writability queries can block while the user switches windows.
+    private func confirm(_ node: AXUIElement, in state: DesktopState) throws {
+        let current = try document(root())
+        guard current.title == state.title, current.fingerprint == state.document,
+              let parent = child(node, "AXWindow"), let window, CFEqual(parent, window),
+              owned(node) else { throw DesktopError.changed }
+        try checkDeadline()
+    }
+
+    private func set(_ node: AXUIElement, _ attribute: String, _ value: CFTypeRef, in state: DesktopState) throws {
         var writable = DarwinBoolean(false)
         guard AXUIElementIsAttributeSettable(node, attribute as CFString, &writable) == .success,
               writable.boolValue else { throw DesktopError.unavailable }
-        try Task.checkCancellation()
+        try confirm(node, in: state)
         guard AXUIElementSetAttributeValue(node, attribute as CFString, value) == .success
         else { throw DesktopError.unverified }
     }
@@ -186,11 +261,11 @@ actor MacSurface: DesktopSurface {
         if step.tab {
             let button = identities[before.tabs[Int(target)]]
             guard read(button, "AXEnabled") as? Bool == true else { throw DesktopError.unavailable }
-            try Task.checkCancellation()
+            try confirm(button, in: before)
             guard AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
             else { throw DesktopError.unverified }
         } else if let bar = before.scrollbar {
-            try set(identities[bar], "AXValue", NSNumber(value: target))
+            try set(identities[bar], "AXValue", NSNumber(value: target), in: before)
         } else { throw DesktopError.unavailable }
     }
 
@@ -203,8 +278,9 @@ actor MacSurface: DesktopSurface {
         guard let raw = read(editor, "AXSelectedTextRange"), CFGetTypeID(raw) == AXValueGetTypeID(),
               AXValueGetValue(raw as! AXValue, .cfRange, &range), range.location == 0, range.length == 0,
               read(editor, "AXNumberOfCharacters") as? Int == 0 else { throw DesktopError.notEmpty }
-        try set(editor, "AXSelectedText", text as CFString)
+        try set(editor, "AXSelectedText", text as CFString, in: before)
         deadline = .now + .milliseconds(150)
-        guard (try? root()) != nil, read(editor, "AXValue") as? String == text else { throw DesktopError.unverified }
+        guard read(editor, "AXValue") as? String == text,
+              (try? confirm(editor, in: before)) != nil else { throw DesktopError.unverified }
     }
 }

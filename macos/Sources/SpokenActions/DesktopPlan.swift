@@ -23,9 +23,17 @@ struct DesktopState: Equatable, Sendable {
     let position: Double?
     let emptyEditor: Int?
 
+    // One token per attached AX window. Control indices are local to that attachment.
+    var windowIdentity: UUID? = nil
+
+    func sameScope(as other: Self) -> Bool {
+        windowIdentity == other.windowIdentity && title == other.title && document == other.document &&
+            tabs == other.tabs && selection == other.selection
+    }
+
     func destination(_ step: DesktopStep) throws -> Double {
         if step.tab {
-            guard let selection, tabs.indices.contains(selection) else { throw DesktopError.unavailable }
+            guard Set(tabs).count == tabs.count, let selection, tabs.indices.contains(selection) else { throw DesktopError.unavailable }
             let next = selection + (step == .next ? 1 : -1)
             guard tabs.indices.contains(next) else { throw DesktopError.boundary }
             return Double(next)
@@ -37,9 +45,11 @@ struct DesktopState: Equatable, Sendable {
     }
 
     func verifies(_ step: DesktopStep, from before: Self, target: Double) -> Bool {
+        guard windowIdentity == before.windowIdentity, (try? before.destination(step)) == target else { return false }
+        // Selecting another tab can legitimately replace the document and its title.
         if step.tab { return tabs == before.tabs && selection == Int(target) }
         guard let position, let old = before.position else { return false }
-        return document == before.document && tabs == before.tabs && selection == before.selection &&
+        return sameScope(as: before) && (0...1).contains(position) &&
             scrollbar == before.scrollbar && abs(position - target) < min(0.015, abs(target - old) / 2)
     }
 }
@@ -72,12 +82,19 @@ enum DesktopPlan {
             let end = ContinuousClock.now + .milliseconds(450)
             while true {
                 try Task.checkCancellation()
-                let observed = try await surface.inspect()
+                let observed: DesktopState
+                do { observed = try await surface.inspect() }
+                catch {
+                    try Task.checkCancellation()
+                    throw DesktopError.unverified
+                }
+                try Task.checkCancellation()
+                guard ContinuousClock.now < end else { throw DesktopError.unverified }
                 if observed.verifies(step, from: state, target: target) {
                     state = observed
                     break
                 }
-                guard observed == state, ContinuousClock.now < end else { throw DesktopError.unverified }
+                guard observed == state else { throw DesktopError.unverified }
                 try await Task.sleep(for: .milliseconds(20))
             }
             try Task.checkCancellation()
