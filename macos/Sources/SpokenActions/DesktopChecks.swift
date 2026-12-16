@@ -126,6 +126,35 @@ func checkDesktop(_ bridge: String) async throws {
     try await Task.sleep(for: .milliseconds(40))
     let seen = await paused.actions
     precondition(seen == [.up] && !model.busy)
+    let planning = TestSurface()
+    model.choose(.safari)
+    model.attach(planning, state: await planning.inspect(), kind: .safari)
+    let synthetic: Pilot.Planner = { text, model, key in
+        try await PilotPlanner.plan(request: text, model: model, key: key) { _, stream in
+            let events = [
+                #"{"choices":[{"index":0,"delta":{"role":"assistant","content":"[\"scroll "}}]}"#,
+                #"{"choices":[{"index":0,"delta":{"content":"down\"]"},"finish_reason":"stop"}]}"#,
+                "[DONE]"
+            ]
+            for event in events {
+                for byte in ("data: " + event + "\n\n").utf8 { try stream.receive(byte) }
+            }
+        }
+    }
+    model.suggest("private request", apiModel: "fake/model", key: "fake-key", planner: synthetic)
+    try await settle()
+    let unapproved = await planning.actions
+    precondition(model.proposal == "scroll down" && unapproved.isEmpty)
+    model.useProposal()
+    try await settle()
+    let executed = await planning.actions
+    precondition(executed == [.down] && model.proposal.isEmpty)
+    model.suggest("private request", apiModel: "fake/model", key: "fake-key", planner: synthetic)
+    model.stop()
+    try await Task.sleep(for: .milliseconds(20))
+    let stopped = await planning.actions
+    precondition(stopped == executed && model.proposal.isEmpty)
+
     var creations = [(PilotTarget, String)]()
     model.createDocument = { kind, text in
         creations.append((kind, text))
@@ -168,6 +197,7 @@ func checkDesktop(_ bridge: String) async throws {
     precondition(!log.contains("coffee") && !log.contains("hello"))
     precondition(log.contains("unverified") && !log.contains("Untitled"))
     precondition(!log.contains("payload") && !log.contains("Alice") && !log.contains("scroll"))
-    precondition(log.components(separatedBy: "stepVerified").count == 6)
+    precondition(!log.contains("private request") && !log.contains("fake-key"))
+    precondition(log.components(separatedBy: "stepVerified").count == 7)
     print("Verified four ordered steps, cancellation, changed window, no-op, wrong readback, draft and privacy checks")
 }

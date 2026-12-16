@@ -540,7 +540,10 @@ extension Pilot {
         submit()
     }
 
-    func suggest(_ text: String, apiModel: String, key: String) {
+    typealias Planner = @Sendable (String, String, String) async throws -> [String]
+
+    func suggest(_ text: String, apiModel: String, key: String,
+                 planner: @escaping Planner = PilotPlanner.plan(request:model:key:)) {
         guard !text.isEmpty, text.utf8.count <= 1024, target != .sample, !key.isEmpty, !busy else { return }
         invalidate()
         let token = turn
@@ -551,7 +554,7 @@ extension Pilot {
         busy = true
         work = Task {
             do {
-                let actions = try await PilotPlanner.plan(request: text, model: apiModel, key: key)
+                let actions = try await planner(text, apiModel, key)
                 guard turn == token else { return }
                 proposal = actions.joined(separator: " then ")
                 busy = false
