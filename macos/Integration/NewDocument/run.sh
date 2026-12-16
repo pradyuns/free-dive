@@ -3,7 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-swiftc -swift-version 6 -warnings-as-errors ../../Sources/SpokenActions/NewDocument.swift Checks.swift -o "$tmp/check"
+swiftc -swift-version 6 -warnings-as-errors -DFD_LIVE_FIXTURES \
+    ../../Sources/SpokenActions/{NewDocument,TrialCleanup}.swift Checks.swift -o "$tmp/check"
 if [[ "${1:-}" == --benchmark ]]; then
     "$tmp/check" --benchmark
     exit
@@ -26,5 +27,9 @@ for app in Notes TextEdit; do
     fi
     "$tmp/check" "$app" "$bundle" > "$tmp/$app.applescript"
     osacompile -o "$tmp/$app.scpt" "$tmp/$app.applescript"
+    if [[ "$app" == Notes ]]; then
+        "$tmp/check" "$app" "$bundle" --trial > "$tmp/cleanup.applescript"
+        osacompile -o "$tmp/cleanup.scpt" "$tmp/cleanup.applescript"
+    fi
 done
 "$tmp/check"

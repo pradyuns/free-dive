@@ -50,6 +50,11 @@ enum NewDocument {
             """
         default: return nil
         }
+        // Notes may include a single paragraph terminator in plaintext
+        // for the outer <div>. No trimming, folding or matching prefixes.
+        let paragraph = target == .notes
+            ? "if actualIDs is (expectedIDs & {10}) then return \"verified\""
+            : ""
         return """
         set didCreate to false
         try
@@ -57,7 +62,9 @@ enum NewDocument {
                 \(command)
             end timeout
             if actualText is missing value then return "uncertain"
-            if ((id of (actualText as text)) as list) is expectedIDs then return "verified"
+            set actualIDs to ((id of (actualText as text)) as list)
+            if actualIDs is expectedIDs then return "verified"
+            \(paragraph)
         on error number errNumber
             if not didCreate and errNumber is -1743 then return "denied"
         end try

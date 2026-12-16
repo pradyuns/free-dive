@@ -58,10 +58,12 @@ enum Checks {
             benchmark()
             return
         }
-        if CommandLine.arguments.count == 3 {
+        if CommandLine.arguments.count == 3 || CommandLine.arguments.count == 4 {
             let app = CommandLine.arguments[1]
             let target: PilotTarget = app == "Notes" ? .notes : .textEdit
-            let source = NewDocument.script(target)!
+            let original = NewDocument.script(target)!
+            let trial = CommandLine.arguments.count == 4
+            let source = (trial ? TrialCleanup.instrument(original)! : original)
                 .replacingOccurrences(of: "application id \"com.apple.\(app)\"", with: "application \"\(CommandLine.arguments[2])\"")
             precondition(!source.contains("com.apple."))
             print(NewDocument.program(source, target, "sample"))
@@ -77,6 +79,9 @@ enum Checks {
             """)
         precondition(NewDocument.run(note, .notes, text) == .verified)
         precondition(NewDocument.run(standIn(.notes, shared: true, make: "error number -1"), .notes, text) == .shared)
+        let label = "Free Dive test " + UUID().uuidString
+        let formattedNote = standIn(.notes, read: "(string id expectedIDs) & linefeed")
+        precondition(NewDocument.run(formattedNote, .notes, label) == .verified)
         let document = standIn(.textEdit)
         let expanded = String(repeating: "&", count: 1024)
         let largeNote = standIn(.notes, make: """
@@ -96,7 +101,13 @@ enum Checks {
             precondition(NewDocument.run(lost, target, text) == .uncertain)
             let denied = standIn(target, make: "error number -1743")
             precondition(NewDocument.run(denied, target, text) == .denied)
-            for read in ["syntheticText of unrelatedItem", "missing value", "\"exact\" & linefeed",
+            // Notes returns the end-of-paragraph LF for a plain <div>.
+            // Match observed Notes formatting and keep TextEdit byte-exact.
+            let paragraph = standIn(target, read: "\"exact\" & linefeed")
+            precondition(NewDocument.run(paragraph, target, "exact") == (target == .notes ? .verified : .uncertain))
+            for read in ["syntheticText of unrelatedItem", "missing value", "\"exact\" & linefeed & linefeed",
+                         "\"exact\" & return", "\"exact \" & linefeed", "\"Exact\" & linefeed",
+                         "\"exa\" & linefeed & \"ct\"", "\"exac\" & linefeed",
                          "\"Exact\"", "\"exact\"\nerror number -1743", "\"exact\"\nerror number -1712"] {
                 precondition(NewDocument.run(standIn(target, read: read), target, "exact") == .uncertain)
             }

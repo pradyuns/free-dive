@@ -36,40 +36,11 @@ final class LiveTrial {
             if kind == .textEdit { return await NewDocument.create(kind, text) }
             // Inject only a postcondition. The real helper, creation,
             // target, readback and exact-byte comparison stay in place.
-            let marker = "if actualText is missing value then return \"uncertain\""
-            guard script.components(separatedBy: marker).count == 2 else { return .uncertain }
-            let cleanup = Self.noteCleanup
-            let instrumented = script.replacingOccurrences(of: marker, with: marker + "\n" + cleanup)
+            guard let instrumented = TrialCleanup.instrument(script) else { return .uncertain }
             return await Task.detached {
                 NewDocument.run(instrumented, kind, text)
             }.value
         }
     }
-
-    // No searching by name or "first item". The reference never leaves this
-    // request. Abort if the content, destination or sharing state has changed.
-    private static let noteCleanup = """
-    with timeout of 10 seconds
-        tell application id "com.apple.Notes"
-            set fixtureID to get id of createdItem
-            if shared of destinationFolder is not false then return "uncertain"
-            if shared of createdItem is not false then return "uncertain"
-            if password protected of createdItem is not false then return "uncertain"
-            if (count attachments of createdItem) is not 0 then return "uncertain"
-            if (id of container of createdItem) is not (id of destinationFolder) then return "uncertain"
-            set freshText to get plaintext of createdItem
-        end tell
-        if ((id of (freshText as text)) as list) is not expectedIDs then return "uncertain"
-        tell application id "com.apple.Notes"
-            if id of createdItem is not fixtureID then return "uncertain"
-            delete createdItem
-            repeat 10 times
-                if not (exists note id fixtureID of destinationFolder) then exit repeat
-                delay 0.15
-            end repeat
-            if exists note id fixtureID of destinationFolder then return "uncertain"
-        end tell
-    end timeout
-    """
 }
 #endif
