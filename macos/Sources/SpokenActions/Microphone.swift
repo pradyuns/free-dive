@@ -6,6 +6,19 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
     private let queue = DispatchQueue(label: "FreeDive.microphone")
     private let session = AVCaptureSession()
     private let packets = SpeechPackets()
+    private let notification: EndpointNotification?
+    private var endpoint: MicrophoneEndpoint?
+
+    init(onEndpoint: (@MainActor @Sendable () -> Void)? = nil) {
+        notification = onEndpoint.map(EndpointNotification.init)
+        endpoint = onEndpoint == nil ? nil : MicrophoneEndpoint()
+        super.init()
+    }
+
+    #if SPEECH_PACKET_CHECKS
+    var testPackets: AsyncThrowingStream<[Int16], Error> { packets.testPackets }
+    #endif
+
     private var tail = [Int16]()
     private var received = 0
     private var origin: CMTime?
@@ -102,9 +115,18 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
         received += samples.count
         tail += samples
         do {
+            var ready = false
             while tail.count >= 320 {
-                try packets.append(startNs: UInt64(received - tail.count) * 62500, samples: Array(tail.prefix(320)))
+                let start = UInt64(received - tail.count) * 62500
+                let packet = Array(tail.prefix(320))
+                try packets.append(startNs: start, samples: packet)
+                ready = endpoint?.push(packet, startNs: start) == true
                 tail.removeFirst(320)
+            }
+            // Consider the entire source buffer before notifying Pilot.
+            if ready, let notification {
+                endpoint = nil
+                DispatchQueue.main.async { notification.deliver() }
             }
         } catch SpeechPackets.Failure.overflow { fail(.overflow) }
         catch { fail(.packet) }
@@ -137,6 +159,7 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
     }
 
     func finish() {
+        notification?.cancel()
         queue.async {
             guard !self.closed else { return }
             self.closed = true
@@ -157,6 +180,7 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
     }
 
     func cancel() {
+        notification?.cancel()
         packets.cancel()
         queue.async {
             self.closed = true
