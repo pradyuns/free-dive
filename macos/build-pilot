@@ -1,38 +1,98 @@
 #!/bin/bash
+# Usage: macos/build-pilot [output.app] [--release]
 set -euo pipefail
 cd "$(dirname "$0")/.."
-out="${1:-$PWD/macos/.build/Free Dive Local.app}"
-build=(swift build --package-path macos --product SpokenActions -j 4)
-if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]]; then
-    build=(arch -arm64 "${build[@]}")
+out="$PWD/macos/.build/Free Dive Local.app"
+if [[ $# -gt 0 && $1 != --* ]]; then
+    out="${1:-$out}"
+    shift
 fi
-if [[ "${FD_LIVE_FIXTURES:-0}" == 1 ]]; then
+profile=debug
+if [[ $# == 1 && $1 == --release ]]; then
+    profile=release
+elif [[ $# != 0 ]]; then
+    echo "usage: macos/build-pilot [output.app] [--release]" >&2
+    exit 64
+fi
+if [[ $profile == release && ${FD_LIVE_FIXTURES:-0} != 0 ]]; then
+    echo "Release builds cannot enable FD_LIVE_FIXTURES" >&2
+    exit 64
+fi
+
+[[ $out == /* ]] || out="$PWD/$out"
+out=${out%/}
+identifier=app.freedive.localpilot
+if [[ -L $out || -e $out ]]; then
+    if [[ -L $out || ! -d $out || $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$out/Contents/Info.plist" 2>/dev/null) != "$identifier" ]]; then
+        echo "Refusing to replace an unrelated output: $out" >&2
+        exit 1
+    fi
+fi
+
+# Match Package.swift. Dictation is separately availability-gated on macOS 26.
+export MACOSX_DEPLOYMENT_TARGET=14.0
+revision=$(git rev-parse --verify HEAD)
+cpu=x86_64
+triple=x86_64-apple-darwin
+build=(swift build --package-path macos --product SpokenActions -c "$profile" -j 4)
+# A translated shell reports x86_64 even on Apple Silicon.
+if [[ $(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || true) == 1 ]]; then
+    cpu=arm64
+    triple=aarch64-apple-darwin
+    build=(/usr/bin/arch -arm64 "${build[@]}")
+fi
+if [[ ${FD_LIVE_FIXTURES:-0} == 1 ]]; then
     build+=(-Xswiftc -DFD_LIVE_FIXTURES)
 fi
-"${build[@]}"
-rust=(cargo build --offline --locked -p fd-safety --example spoken_intent)
 cargo_dir="${CARGO_TARGET_DIR:-target}"
-if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]] &&
-    [[ "$(rustc -vV | awk '/^host:/ {print $2}')" != aarch64-apple-darwin ]] &&
-    [[ -d "$(rustc --target aarch64-apple-darwin --print target-libdir)" ]]; then
-    rust+=(--target aarch64-apple-darwin)
-    cargo_dir="$cargo_dir/aarch64-apple-darwin"
+rust=(cargo build --offline --locked -p fd-safety --example spoken_intent
+      --target "$triple" --target-dir "$cargo_dir")
+if [[ $profile == release ]]; then
+    rust+=(--release)
 fi
+"${build[@]}"
+bin=$("${build[@]}" --show-bin-path)
 "${rust[@]}"
-mkdir -p "$out/Contents/MacOS"
-cp "$("${build[@]}" --show-bin-path)/SpokenActions" "$out/Contents/MacOS/FreeDiveLocal"
-cp "$cargo_dir/debug/examples/spoken_intent" "$out/Contents/MacOS/spoken_intent"
-cat > "$out/Contents/Info.plist" <<'PLIST'
+
+# Assemble beside the destination so a failed build leaves the previous app intact.
+parent=$(dirname "$out")
+mkdir -p "$parent"
+stage=$(mktemp -d "$parent/.build-pilot.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+contents="$stage/Pilot.app/Contents"
+mkdir -p "$contents/MacOS"
+install -m 755 "$bin/SpokenActions" "$contents/MacOS/FreeDiveLocal"
+install -m 755 "$cargo_dir/$triple/$profile/examples/spoken_intent" "$contents/MacOS/spoken_intent"
+for executable in "$contents"/MacOS/*; do
+    if [[ $(/usr/bin/lipo -archs "$executable") != "$cpu" ]]; then
+        echo "Expected a native $cpu executable: $executable" >&2
+        exit 1
+    fi
+done
+cat > "$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>FreeDiveLocal</string>
-<key>CFBundleIdentifier</key><string>app.freedive.localpilot</string>
+<key>CFBundleIdentifier</key><string>$identifier</string>
 <key>CFBundleName</key><string>Free Dive Local</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>CFBundleVersion</key><string>1</string>
-<key>NSAppleEventsUsageDescription</key><string>Create a new note or document only when you confirm the draft.</string>
-<key>NSMicrophoneUsageDescription</key><string>Transcribe a sample command locally after you select Speak. No audio is saved by Free Dive.</string>
+<key>FreeDiveRevision</key><string>$revision</string>
+<key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
+<key>NSAppleEventsUsageDescription</key><string>Optionally create a note in Notes or a document in TextEdit after you confirm the draft.</string>
+<key>NSMicrophoneUsageDescription</key><string>Transcribe your request on this Mac when you choose Speak or use the optional voice shortcut. Free Dive does not save audio.</string>
 </dict></plist>
 PLIST
-plutil -lint "$out/Contents/Info.plist"
+plutil -lint "$contents/Info.plist"
+if [[ -d $out ]]; then
+    mv "$out" "$stage/previous.app"
+fi
+if ! mv "$stage/Pilot.app" "$out"; then
+    if [[ -d $stage/previous.app ]]; then
+        trap - EXIT
+        mv "$stage/previous.app" "$out"
+    fi
+    exit 1
+fi
 echo "$out"
