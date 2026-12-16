@@ -9,6 +9,17 @@ struct Final {
 
 @main @MainActor
 struct Checks {
+    // Each helper mode is selected by argv[0]. Changing the executable's
+    // hard-link count under load led to intermittent SIGKILLs before the
+    // fixture could complete its handshake.
+    static func installFixture(root: String, at path: String) throws {
+        let binary = URL(fileURLWithPath: root).appendingPathComponent("helper").path
+        try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: binary)
+        var image = stat()
+        precondition(stat(binary, &image) == 0 && image.st_nlink == 1,
+                     "Fixture aliases must leave the executable's link count unchanged")
+    }
+
     static func bounded(_ body: () throws -> Void) rethrows {
         let start = ContinuousClock.now
         defer { precondition(start.duration(to: .now) < .milliseconds(350)) }
@@ -33,7 +44,7 @@ struct Checks {
         func fixture(_ mode: String) throws -> IntentBridge {
             phase(mode)
             let path = root + "/" + mode
-            try FileManager.default.linkItem(atPath: root + "/helper", toPath: path)
+            try installFixture(root: root, at: path)
             let bridge = try IntentBridge(path: path)
             // macOS may spend longer than the IPC budget validating a new
             // binary. Time each failure only after the fixture is running.

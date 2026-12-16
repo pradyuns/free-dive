@@ -394,6 +394,12 @@ func exercise(_ fixture: Fixture, _ process: Process, _ app: NSRunningApplicatio
     }
 
     try expect([[Event("opened", target)]])
+    _ = try wait(5, "E_COMMAND_READY") { () -> Bool? in
+        let controls = try ui()
+        guard controls.fields.count == 1, let field = controls.fields.first,
+              read(field, "AXEnabled") as? Bool == true else { return nil }
+        return true
+    }
     // Pin the command field before Connect adds the optional watch field.
     var commandField: AXUIElement?
     func command(_ controls: Controls) throws -> AXUIElement {

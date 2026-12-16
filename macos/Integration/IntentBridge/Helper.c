@@ -1,4 +1,4 @@
-// Each hard link selects one behavior. No external programs or descendants.
+// Each argv[0] alias selects one behavior. No external programs or descendants.
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>

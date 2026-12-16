@@ -269,11 +269,22 @@ func run(_ bundle: URL) throws {
     let text = "Free Dive test " + UUID().uuidString
     let request = "Create a document saying " + text
     let create = "Create document"
-    let initial = try controls()
-    guard initial.fields.count == 1, let field = initial.fields.first,
-          read(field, "AXValue") as? String == "", try initial.button(create) == nil,
-          let run = try initial.button("Run"), read(run, "AXEnabled") as? Bool == false,
-          app.isActive, AXUIElementSetAttributeValue(field, "AXValue" as CFString, request as CFString) == .success
+    let field = try wait(5, "E_FIELD_READY") { () -> AXUIElement? in
+        let initial = try controls()
+        guard initial.fields.count == 1, let field = initial.fields.first,
+              read(field, "AXEnabled") as? Bool == true else { return nil }
+        guard read(field, "AXValue") as? String == "", try initial.button(create) == nil,
+              let run = try initial.button("Run"), read(run, "AXEnabled") as? Bool == false,
+              app.isActive else { throw Failure("E_INITIAL_STATE") }
+        return field
+    }
+    if read(field, "AXFocused") as? Bool != true {
+        guard AXUIElementSetAttributeValue(field, "AXFocused" as CFString, kCFBooleanTrue) == .success
+        else { throw Failure("E_FOCUS") }
+        _ = try wait(2, "E_FOCUS_PENDING") { read(field, "AXFocused") as? Bool == true ? true : nil }
+    }
+    guard app.isActive, try controls().fields == [field], read(field, "AXValue") as? String == "",
+          AXUIElementSetAttributeValue(field, "AXValue" as CFString, request as CFString) == .success
     else { throw Failure("E_INPUT") }
     let submit = try wait(4, "E_BINDING") { () -> AXUIElement? in
         let ui = try controls()

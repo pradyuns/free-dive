@@ -3,7 +3,7 @@ import Foundation
 extension Checks {
     static func checkStartup(root: String, mode: String) async throws {
         let path = root + "/" + mode
-        func install() throws { try FileManager.default.linkItem(atPath: root + "/helper", toPath: path) }
+        func install() throws { try installFixture(root: root, at: path) }
         func records() -> [Substring] {
             let log = try? String(contentsOfFile: path + ".log", encoding: .utf8)
             return (log ?? "").split(separator: "\n")
@@ -76,7 +76,7 @@ extension Checks {
 
     static func checkRecovery(root: String, mode: String) throws {
         let path = root + "/" + mode
-        try FileManager.default.linkItem(atPath: root + "/helper", toPath: path)
+        try installFixture(root: root, at: path)
         let pilot = try PilotIntentBridge(path: path)
         defer { pilot.close() }
 
