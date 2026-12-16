@@ -25,7 +25,7 @@ struct ComposeDraft: Equatable, Sendable {
         return ComposeDraft(channel: channel, recipient: recipient, body: body)
     }
 
-    private static func validBody(_ body: String) -> Bool {
+    fileprivate static func validBody(_ body: String) -> Bool {
         guard body.utf8.count <= 1024, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         return body.unicodeScalars.allSatisfy {
             switch $0.value {
@@ -78,5 +78,67 @@ struct ComposeDraft: Equatable, Sendable {
         let body = source.substring(from: NSMaxRange(separator))
         guard accepts(recipient, for: channel), validBody(body) else { return help }
         return .draft(ComposeDraft(channel: channel, recipient: recipient, body: body))
+    }
+}
+
+/// A name is only a prompt for a literal recipient. It never identifies a destination.
+struct ComposeRecipientRequest: Equatable, Sendable {
+    let id = UUID()
+    let channel: ComposeChannel
+    let name: String
+    let body: String
+
+    private init(channel: ComposeChannel, name: String, body: String) {
+        self.channel = channel
+        self.name = name
+        self.body = body
+    }
+
+    // Longest first so "to" cannot become part of a name.
+    private static let prefixes: [(String, ComposeChannel)] = [
+        ("draft an email to ", .email), ("write an email to ", .email), ("compose an email to ", .email),
+        ("draft a message to ", .message), ("write a message to ", .message), ("compose a message to ", .message),
+        ("email to ", .email), ("message to ", .message),
+        ("email ", .email), ("message ", .message), ("text ", .message)
+    ]
+
+    private static let reserved: Set<String> = [
+        "a", "an", "the", "to", "from", "at", "dot", "plus", "and", "or", "also", "with", "both",
+        "cc", "bcc", "copy", "subject", "body", "reply", "forward", "all", "everyone", "everybody",
+        "group", "team", "me", "my", "us", "them", "him", "her", "you", "it", "someone", "anyone",
+        "email", "mail", "text", "sms", "message", "draft", "write", "compose", "saying",
+        "send", "sent", "deliver", "submit", "now", "please", "then", "only", "just",
+        "no", "not", "never", "dont", "do", "without", "but", "except", "instead", "actually",
+        "cancel", "stop", "wait", "pause", "nevermind", "wrong", "scratch", "delete", "discard"
+    ]
+
+    static func parse(_ text: String) -> ComposeRecipientRequest? {
+        guard text.utf8.count <= 1024 else { return nil }
+        // Split once at a UTF-16 offset, even when the payload starts with a combining mark.
+        let source = text as NSString
+        let separator = source.range(of: "(?i) saying ", options: .regularExpression)
+        guard separator.location != NSNotFound,
+              source.substring(with: separator).utf8.allSatisfy({ $0 < 128 }) else { return nil }
+        let header = source.substring(to: separator.location)
+        guard header.utf8.allSatisfy({ (32...126).contains($0) }) else { return nil }
+        let lower = header.lowercased()
+        guard let (prefix, channel) = prefixes.first(where: { lower.hasPrefix($0.0) }) else { return nil }
+        let name = String(header.dropFirst(prefix.count))
+        guard name.range(of: #"\A[A-Za-z]{2,32}(?: [A-Za-z]{2,32})?\z"#, options: .regularExpression) != nil,
+              name.lowercased().split(separator: " ").allSatisfy({ !reserved.contains(String($0)) }) else { return nil }
+        let body = source.substring(from: NSMaxRange(separator))
+        guard ComposeDraft.validBody(body) else { return nil }
+        return ComposeRecipientRequest(channel: channel, name: name, body: body)
+    }
+
+    func resolving(_ literal: String) -> ComposeDraft? {
+        ComposeDraft.resolved(channel: channel, recipient: literal, body: body)
+    }
+}
+
+extension ComposeDraft {
+    fileprivate static func resolved(channel: ComposeChannel, recipient: String, body: String) -> ComposeDraft? {
+        guard accepts(recipient, for: channel), validBody(body) else { return nil }
+        return ComposeDraft(channel: channel, recipient: recipient, body: body)
     }
 }
