@@ -1,7 +1,8 @@
 // swiftc -swift-version 6 macos/Tests/LiveSession.swift -o /tmp/LiveSession
 // /tmp/LiveSession --self-test
 // /tmp/LiveSession --app "$HOME/Applications/Free Dive Local.app"
-// Use an idle desktop with existing AX grants and no open TextEdit windows.
+// Use an idle desktop with existing AX grants. Any pre-existing TextEdit
+// windows are tracked by identity alone. Only a new, exact fixture is used.
 // No retries of actions. On uncertain ownership leave the fixture alone.
 import AppKit
 import ApplicationServices
@@ -253,6 +254,7 @@ let editorID = "com.apple.TextEdit"
 struct Fixture {
     let editor: NSRunningApplication
     let window: AXUIElement
+    let previous: Set<AXUIElement>
     let url: URL
     let file: FileHandle
     let content: String
@@ -261,7 +263,8 @@ struct Fixture {
         try verifyIdentity(url, file)
         let root = AXUIElementCreateApplication(editor.processIdentifier)
         guard NSRunningApplication.runningApplications(withBundleIdentifier: editorID) == [editor],
-              try windows(editor) == [window], try element(root, "AXMainWindow") == window,
+              !previous.contains(window), try Set(windows(editor)) == previous.union([window]),
+              try element(root, "AXMainWindow") == window,
               read(window, "AXSubrole") as? String == "AXStandardWindow",
               let path = read(window, "AXDocument") as? String, exactDocument(path, url)
         else { throw Failure("E_FIXTURE_CHANGED") }
@@ -296,7 +299,7 @@ struct Fixture {
         else { throw Failure("E_EDITED") }
         try check()
         guard AXUIElementPerformAction(close, "AXPress" as CFString) == .success else { throw Failure("E_CLOSE") }
-        _ = try wait(4, "E_STILL_OPEN") { try windows(editor).isEmpty ? true : nil }
+        _ = try wait(4, "E_STILL_OPEN") { try Set(windows(editor)) == previous ? true : nil }
         try removeOwned(url, file)
     }
 }
@@ -304,7 +307,7 @@ struct Fixture {
 func openFixture() throws -> Fixture {
     let existing = NSRunningApplication.runningApplications(withBundleIdentifier: editorID)
     guard existing.count <= 1 else { throw Failure("E_EDITORS") }
-    if let app = existing.first, try !windows(app).isEmpty { throw Failure("E_TEXTEDIT_IN_USE") }
+    let previous = try Set(existing.first.map(windows) ?? [])
     let url = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
         .appendingPathComponent("FreeDive-\(UUID().uuidString).txt")
     let content = String(repeating: "Free Dive scroll test\n", count: 500)
@@ -326,8 +329,10 @@ func openFixture() throws -> Fixture {
     return try wait(10, "E_NO_ISOLATED_FIXTURE") {
         guard !opener.isRunning, opener.terminationStatus == 0,
               let editor = NSRunningApplication.runningApplications(withBundleIdentifier: editorID).first,
-              let list = try? windows(editor), list.count == 1 else { return nil }
-        let fixture = Fixture(editor: editor, window: list[0], url: url, file: file, content: content)
+              existing.isEmpty || existing.first == editor,
+              let list = try? windows(editor), list.count == previous.count + 1,
+              let added = list.first(where: { !previous.contains($0) }) else { return nil }
+        let fixture = Fixture(editor: editor, window: added, previous: previous, url: url, file: file, content: content)
         guard (try? fixture.check()) != nil else { return nil }
         return fixture
     }
@@ -393,6 +398,15 @@ func exercise(_ fixture: Fixture, _ process: Process, _ app: NSRunningApplicatio
         print("Request", times.count + 1)
         let before = try ui()
         let original = try command(before)
+        // Connecting briefly disables the SwiftUI field. Reacquire its field
+        // editor before setting AXValue, just as a user would click to type.
+        if read(original, "AXFocused") as? Bool != true {
+            guard AXUIElementSetAttributeValue(original, "AXFocused" as CFString, kCFBooleanTrue) == .success
+            else { throw Failure("E_COMMAND_FOCUS") }
+            _ = try wait(2, "E_NOT_FOCUSED") {
+                read(original, "AXFocused") as? Bool == true ? true : nil
+            }
+        }
         guard try before.clearReview(),
               read(original, "AXValue") as? String == "", read(original, "AXEnabled") as? Bool == true,
               AXUIElementSetAttributeValue(original, "AXValue" as CFString, request.text as CFString) == .success
@@ -489,7 +503,7 @@ func run(_ bundle: URL) throws {
     guard AXIsProcessTrusted(), AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.5) == .success
     else { throw Failure("E_AX_GRANT") }
     let executable = bundle.appendingPathComponent("Contents/MacOS/FreeDiveLocal")
-    guard Bundle(url: bundle)?.executableURL?.standardizedFileURL == executable.standardizedFileURL,
+    guard Bundle(url: bundle)?.executableURL?.standardizedFileURL.path == executable.standardizedFileURL.path,
           FileManager.default.isExecutableFile(atPath: executable.path) else { throw Failure("E_BUNDLE") }
     let fixture = try openFixture()
     var cleanupAttempted = false
@@ -512,7 +526,7 @@ func run(_ bundle: URL) throws {
         if process.isRunning { process.terminate() }
         _ = try wait(5, "E_EXIT") { process.isRunning ? nil : true }
         if let (url, file) = output {
-            try removeOwned(url, file)
+            try verifyIdentity(url, file)
             output = nil
         }
     }
