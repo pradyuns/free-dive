@@ -186,11 +186,14 @@ struct SpokenActions {
             return
         }
         if args.count == 2, let helper = Bundle.main.url(forAuxiliaryExecutable: "spoken_intent"),
-           ["pilot-check", "pilot-audio-check"].contains(args[1]) {
+           ["pilot-check", "pilot-offline-check", "pilot-audio-check", "pilot-voice-matrix"].contains(args[1]) {
             NSApplication.shared.setActivationPolicy(.prohibited)
             do {
-                if args[1] == "pilot-check" { try await checkPilot(helper.path) }
-                else { try await checkAudioPilot(helper.path) }
+                switch args[1] {
+                case "pilot-audio-check": try await checkAudioPilot(helper.path)
+                case "pilot-voice-matrix": try await checkVoiceMatrix(helper.path)
+                default: try await checkPilot(helper.path, vision: args[1] == "pilot-check")
+                }
             } catch { print("Fixture failed:", error); exit(1) }
             return
         }

@@ -48,3 +48,4 @@ for binary in (main, helper):
 # Exercise the embedded helper both explicitly and via Bundle.main lookup.
 subprocess.run([main, "transcript", helper], check=True, timeout=60)
 subprocess.run([main, "pilot-window-check"], check=True, timeout=30)
+subprocess.run([main, "pilot-offline-check"], check=True, timeout=90)

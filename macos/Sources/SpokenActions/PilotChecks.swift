@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 @MainActor
-func checkPilot(_ bridge: String) async throws {
+func checkPilot(_ bridge: String, vision: Bool = true) async throws {
     let log = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: log) }
     let model = try Pilot(path: bridge, log: log)
@@ -63,7 +63,7 @@ func checkPilot(_ bridge: String) async throws {
     model.shutdown()
     try await checkDesktop(bridge)
     try await checkMicrophoneEndpoint()
-    try await PilotVisual.checkVision()
+    if vision { try await PilotVisual.checkVision() }
     try await checkUnifiedRequests(bridge)
     try await checkShortcutRouting(bridge)
     print("Connected workflow, interruption, stale result, one-shot approval and log checks passed")

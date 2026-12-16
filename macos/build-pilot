@@ -3,6 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out="$PWD/macos/.build/Free Dive Local.app"
+if [[ ${FD_LIVE_FIXTURES:-0} == 1 ]]; then
+    out="$PWD/macos/.build/Free Dive Fixture.app"
+fi
 if [[ $# -gt 0 && $1 != --* ]]; then
     out="${1:-$out}"
     shift
