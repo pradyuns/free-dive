@@ -201,7 +201,7 @@ struct SpokenActions {
         }
         if args.count == 3 && args[1] == "pilot-check" {
             do { try await checkPilot(args[2]) }
-            catch { print("Pilot check failed"); exit(1) }
+            catch { print("Pilot check failed", error); exit(1) }
             return
         }
         guard args.count == 3, let mode = Mode(rawValue: args[1]) else {

@@ -4,6 +4,7 @@ import Foundation
 /// reviewed destination cannot be changed by a phrase inside the payload.
 enum LocalRequest: Equatable {
     case create(PilotTarget, String)
+    case insert(String)
     case compose(ComposeDraft)
     case navigation(PilotTarget?, [DesktopStep])
     case clarify(String)
@@ -21,15 +22,35 @@ enum LocalRequest: Equatable {
         }
     }
 
+    // Distinguish "cancel my dentist appointment" (literal draft) from
+    // a trailing withdrawal of the current request. Never send payload text
+    // back into the authorization grammar.
+    static func withdrew(_ body: String) -> Bool {
+        let words = body.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
+        return ["never mind", "nevermind", "cancel", "cancel it", "cancel that", "scratch that",
+                "stop", "stop that", "no wait", "wait", "don t", "dont", "forget it", "forget that"]
+            .contains { words == $0 || words.hasSuffix(" " + $0) }
+    }
+
     static func parse(_ text: String, target: PilotTarget, connected: Bool) -> Self {
+        let request = classify(text, target: target, connected: connected)
+        switch request {
+        case .create(_, let body), .insert(let body): return withdrew(body) ? .cancel : request
+        case .compose(let draft): return withdrew(draft.body) ? .cancel : request
+        default: return request
+        }
+    }
+
+    private static func classify(_ text: String, target: PilotTarget, connected: Bool) -> Self {
         guard target != .sample else { return .other }
         guard accepts(text) else { return .clarify("Use one short request.") }
         var words = text.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        if words.hasSuffix(".") { words.removeLast() }
-        if ["stop", "cancel", "never mind", "nevermind", "pause", "wait"].contains(words) { return .cancel }
+        if words.hasSuffix(".") || words.hasSuffix("!") { words.removeLast() }
+        if ["stop", "stop that", "cancel", "cancel it", "cancel that", "scratch that", "never mind", "nevermind", "pause", "wait"].contains(words) { return .cancel }
         if words.hasPrefix("draft text ") {
             let destination: PilotTarget = target == .home ? .textEdit : target
-            if let body = NewDocument.body(text, target: destination, connected: connected) {
+            if let body = NewDocument.body(text, target: destination, connected: false) {
+                if destination == .textEdit, connected { return .insert(body) }
                 return .create(destination, body)
             }
             return .other
@@ -98,8 +119,9 @@ enum LocalRequest: Equatable {
 
     func assessment(_ original: String) -> String {
         switch self {
-        case .create(_, let body): "draft text " + body
-        case .compose(let draft): "draft text " + draft.body
+        // A strictly parsed draft can request preparation only. Its bytes
+        // are never interpreted as a second command or a send instruction.
+        case .create, .insert, .compose: "draft text"
         case .navigation(_, let steps): steps.map(\.rawValue).joined(separator: " then ")
         default: original
         }

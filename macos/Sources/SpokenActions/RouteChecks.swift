@@ -33,6 +33,30 @@ func checkUnifiedRequests(_ path: String) async throws {
         model.command = text
         model.submit()
     }
+    // The body of an explicit draft is data, even when the user describes
+    // a future task. Nothing here can give a draft permission to execute.
+    for body in ["buy milk", "send the invoice to Sam", "cancel my dentist appointment",
+                 "stop by the store", "call me tomorrow", "send it to Alex saying hello"] {
+        try await request("Create a note saying " + body)
+        guard model.target == .notes, model.createsNew, model.pendingText.utf8.elementsEqual(body.utf8),
+              model.reviewID != nil, creations.isEmpty, composer.calls.isEmpty, model.sendCount == 0 else {
+            throw Failure("Literal note payload was interpreted as an instruction: \(body)")
+        }
+        model.stop()
+    }
+    try await request("Email alex@example.com saying can you send the report")
+    guard model.draft?.body == "can you send the report", model.draft?.recipient == "alex@example.com",
+          model.sendCount == 0, services.isEmpty else { throw Failure("Inert email body changed scope") }
+    model.stop()
+    for held in ["Don't create a note saying x", "Create a note saying hello no cancel",
+                 "Write a note saying hello, scratch that", "Create a note saying hi. Actually, never mind.",
+                 "Email alex@example.com saying call me wait cancel that", "Maybe make a document saying x"] {
+        try await request(held)
+        guard !model.hasPendingWork, model.reviewID == nil, creations.isEmpty, composer.calls.isEmpty else {
+            throw Failure("A cancelled or negated request reached review")
+        }
+        model.stop()
+    }
     try await request("Create a note saying Pick up bread")
     guard model.target == .notes, model.createsNew, model.pendingText == "Pick up bread",
           creations.isEmpty else { throw Failure("A first request must reach a Notes preview without any target selection") }
@@ -112,6 +136,17 @@ func checkUnifiedRequests(_ path: String) async throws {
         guard await linked.actions == [.next, .down, .down], model.proposal.isEmpty else {
             throw Failure("Invalid phrase advanced navigation")
         }
+    }
+    for stop in ["cancel that", "Stop!", "never mind"] {
+        let probe = TestSurface()
+        model.attach(probe, state: await probe.inspect(), kind: .safari)
+        try await request("Scroll down")
+        try await Task.sleep(for: .milliseconds(25))
+        try await request(stop)
+        guard await probe.actions == [.down], !model.hasPendingWork else { throw Failure("Stop did work") }
+        try await request("Scroll up")
+        try await Task.sleep(for: .milliseconds(25))
+        guard await probe.actions == [.down, .up] else { throw Failure("Stop latched into the next request: \(stop)") }
     }
     let logData = try String(contentsOf: log, encoding: .utf8).lowercased()
     for secret in ["alex", "@", "+1202", "bread", "meet me", "all set", "hello", "👩", "untitled"] {

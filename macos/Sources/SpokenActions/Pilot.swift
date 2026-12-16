@@ -5,7 +5,7 @@ import Speech
 
 @MainActor
 final class Pilot: ObservableObject {
-    private let bridge: IntentBridge
+    private let bridge: PilotIntentBridge
     private let driver = Driver(Conversation(names: ["Alice", "Ben", "Sam", "Sam"]))
     @Published var command = ""
     @Published private(set) var target: PilotTarget = .home
@@ -61,7 +61,7 @@ final class Pilot: ObservableObject {
         let fd = open(log.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Failure("Cannot create log") }
         file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        bridge = try IntentBridge(path: path)
+        bridge = try PilotIntentBridge(path: path)
         record(.opened)
     }
 
@@ -149,6 +149,10 @@ final class Pilot: ObservableObject {
         invalidate()
         status = creating ? "Creation may already be underway. Check the destination." : "Stopped. No pending approval."
         record(.stopped)
+        // Cancel is terminal for this turn. A subsequent command gets a new
+        // monitor epoch, never the previous turn's permission or cancellation.
+        do { try bridge.newTarget() }
+        catch { record(.bridgeFailed) }
     }
 
     func shutdown() {
@@ -213,6 +217,8 @@ final class Pilot: ObservableObject {
                 switch request {
                 case .create(_, let body) where scope == "prepare":
                     stage(body, new: true)
+                case .insert(let body) where scope == "prepare" && target == .textEdit && connection?.emptyEditor != nil:
+                    stage(body, new: false)
                 case .compose(let draft) where scope == "prepare":
                     stageComposer(draft)
                 case .navigation(let kind, _) where scope == "navigate":
@@ -222,8 +228,6 @@ final class Pilot: ObservableObject {
                         return
                     }
                     routeDesktop(intent, scope: scope, isVoice: voice)
-                case .other where target.hasWindow:
-                    routeDesktop(text, scope: scope, isVoice: voice)
                 default:
                     status = "Held. Try a single, specific request. No action taken."
                     record(.withheld)
@@ -253,7 +257,7 @@ final class Pilot: ObservableObject {
                 status = "Held. Try the sample wording with Alice or Ben."
                 record(.withheld)
             }
-        } catch { status = "Local intent check failed. Restart the app."; record(.bridgeFailed) }
+        } catch { status = "Local intent check unavailable. Nothing ran. Try again in a moment."; record(.bridgeFailed) }
     }
 
     func approve() {
@@ -477,7 +481,7 @@ extension Pilot {
         surface = nil
         connection = nil
         do { try bridge.newTarget() }
-        catch { status = "Local intent check failed. Restart the app."; return }
+        catch { status = "Local intent check unavailable. Nothing ran. Try again in a moment."; return }
         target = destination
         phrase = ""
         finalText = ""
@@ -615,14 +619,6 @@ extension Pilot {
             }
             execute(steps)
             return
-        }
-        if target == .textEdit, scope == "prepare", text.lowercased().hasPrefix("draft text "),
-           connection?.emptyEditor != nil {
-            let body = String(text.dropFirst("draft text ".count))
-            if !body.trimmingCharacters(in: .whitespaces).isEmpty {
-                stage(body, new: false)
-                return
-            }
         }
         status = "Held. Try a listed command or request a navigation suggestion."
         record(.withheld)
