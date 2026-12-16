@@ -20,49 +20,55 @@ enum NewDocument {
         return value.trimmingCharacters(in: .whitespaces).isEmpty ? nil : value
     }
 
-    // Only constant code goes on the command line. Draft text travels down a private pipe.
-    static let input = """
-    use framework "Foundation"
-    use scripting additions
-    set bytesIn to current application's NSFileHandle's fileHandleWithStandardInput()'s readDataToEndOfFile()
-    set draftBody to (current application's NSString's alloc()'s initWithData:bytesIn encoding:4) as text
-
-    """
+    // Only constant code goes on the command line. Compare UTF-8 inside the
+    // helper so neither draft nor readback is printed, even on mismatch.
     static func script(_ target: PilotTarget) -> String? {
         let command: String
         switch target {
         case .notes:
             command = """
             tell application id "com.apple.Notes"
-                set destinationFolder to default folder of default account
+                set destinationFolder to get default folder of default account
                 if shared of destinationFolder is not false then return "shared"
-                set createdNote to make new note at destinationFolder with properties {body:draftBody}
-                set readback to plaintext of createdNote
-                show createdNote
+                set createdItem to make new note at destinationFolder with properties {body:draftBody}
+                set didCreate to true
+                if createdItem is missing value then return "uncertain"
+                set actualText to get plaintext of createdItem
+                show createdItem
                 activate
-                return "ok:" & readback
             end tell
             """
         case .textEdit:
             command = """
             tell application id "com.apple.TextEdit"
-                set createdDocument to make new document with properties {text:draftBody}
-                set readback to text of createdDocument as text
+                set createdItem to make new document with properties {text:draftBody}
+                set didCreate to true
+                if createdItem is missing value then return "uncertain"
+                set actualText to get text of createdItem
                 activate
-                return "ok:" & readback
             end tell
             """
         default: return nil
         }
-        return input + """
+        return """
+        use framework "Foundation"
+        use scripting additions
+        set didCreate to false
         try
+            set bytesIn to current application's NSFileHandle's fileHandleWithStandardInput()'s readDataToEndOfFile()
+            set fields to current application's NSJSONSerialization's JSONObjectWithData:bytesIn options:0 |error|:(missing value)
+            set draftBody to (fields's objectAtIndex:0) as text
+            set expectedBytes to (fields's objectAtIndex:1)'s dataUsingEncoding:4
             with timeout of 15 seconds
                 \(command)
             end timeout
+            if actualText is missing value then return "uncertain"
+            set actualBytes to (current application's NSString's stringWithString:(actualText as text))'s dataUsingEncoding:4
+            if (actualBytes's isEqualToData:expectedBytes) as boolean then return "verified"
         on error number errNumber
-            if errNumber is -1743 then return "denied"
-            return "uncertain"
+            if not didCreate and errNumber is -1743 then return "denied"
         end try
+        return "uncertain"
         """
     }
 
@@ -70,32 +76,49 @@ enum NewDocument {
         guard target == .notes else { return text }
         let escaped = text.replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\n", with: "<br>")
         return "<div>" + escaped + "</div>"
     }
 
     static func create(_ target: PilotTarget, _ text: String) async -> Outcome {
-        guard let source = script(target), !text.isEmpty, text.utf8.count <= 1024 else { return .uncertain }
+        guard let source = script(target), !text.isEmpty, text.utf8.count <= 1024,
+              !text.utf8.contains(0), !Task.isCancelled else { return .uncertain }
         return await Task.detached {
-            let process = Process(), stdin = Pipe(), stdout = Pipe()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            process.arguments = ["-e", source]
-            process.standardInput = stdin
-            process.standardOutput = stdout
-            process.standardError = FileHandle.nullDevice
-            do {
-                try process.run()
-                defer { try? stdin.fileHandleForWriting.close() }
-                try stdin.fileHandleForWriting.write(contentsOf: Data(payload(text, target).utf8))
-                try stdin.fileHandleForWriting.close()
-                let data = stdout.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-                guard process.terminationStatus == 0, let value = String(data: data, encoding: .utf8)
-                else { return .uncertain }
-                let result = value.trimmingCharacters(in: .newlines)
-                if result == "denied" { return .denied }
-                if result == "shared" { return .shared }
-                return result.utf8.elementsEqual(("ok:" + text).utf8) ? .verified : .uncertain
-            } catch { return .uncertain }
+            run(source, target, text)
         }.value
+    }
+
+    static func run(_ source: String, _ target: PilotTarget, _ text: String,
+                    timeout: TimeInterval = 25) -> Outcome {
+        let process = Process(), stdin = Pipe(), stdout = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", source]
+        process.standardInput = stdin
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
+        do {
+            // The bounded request fits in a Darwin pipe before launch. A
+            // compile error or early exit therefore cannot cause SIGPIPE.
+            let request = try JSONEncoder().encode([payload(text, target), text])
+            guard request.count <= 16 * 1024 else { return .uncertain }
+            try stdin.fileHandleForWriting.write(contentsOf: request)
+            try stdin.fileHandleForWriting.close()
+            try process.run()
+            // AppleScript timeouts cover individual events only. Never
+            // replay make, even if the reply or the helper is lost.
+            guard finished.wait(timeout: .now() + timeout) == .success else {
+                if process.isRunning { process.terminate() }
+                return .uncertain
+            }
+            guard process.terminationStatus == 0,
+                  let data = try stdout.fileHandleForReading.readToEnd(),
+                  let value = String(data: data, encoding: .utf8),
+                  value.last == "\n",
+                  let outcome = Outcome(rawValue: String(value.dropLast())) else { return .uncertain }
+            return outcome
+        } catch { return .uncertain }
     }
 }
