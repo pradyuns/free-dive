@@ -58,7 +58,8 @@ func launchPilot(path: String) throws {
         : FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/FreeDive/" + stream)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                              attributes: [.posixPermissions: 0o700])
-    let model = try Pilot(path: path, log: directory.appendingPathComponent(UUID().uuidString + ".jsonl"))
+    let model = try Pilot(path: path, log: directory.appendingPathComponent(UUID().uuidString + ".jsonl"),
+                          warmInBackground: !check)
     if check { try FileManager.default.removeItem(at: model.log); try FileManager.default.removeItem(at: directory) }
     let controller = PilotWindow(model: model)
     let menu = PilotMenu.make()

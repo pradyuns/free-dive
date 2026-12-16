@@ -49,6 +49,7 @@ final class Pilot: ObservableObject {
     @Published private(set) var review = false
     @Published private(set) var status = "Type a request or click Speak. Your microphone is off."
     @Published private(set) var busy = false
+    @Published private(set) var startingHelper = false
     @Published private(set) var startingMic = false
     @Published private(set) var listening = false
     @Published private(set) var checkingAccess = false
@@ -65,14 +66,27 @@ final class Pilot: ObservableObject {
     private let start = now()
     private var sequence = 0
 
-    init(path: String, log: URL, handoff: ComposeHandoff = ComposeHandoff()) throws {
+    init(path: String, log: URL, handoff: ComposeHandoff = ComposeHandoff(), warmInBackground: Bool = false) throws {
         self.handoff = handoff
         self.log = log
         let fd = open(log.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Failure("Cannot create log") }
         file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        bridge = try PilotIntentBridge(path: path)
+        if warmInBackground { bridge = PilotIntentBridge(starting: path) }
+        else { bridge = try PilotIntentBridge(path: path) }
         record(.opened)
+        if warmInBackground {
+            startingHelper = true
+            Task { [weak self, bridge] in
+                let ready = await bridge.waitForStartup()
+                guard let self, !Task.isCancelled else { return }
+                startingHelper = false
+                if !ready && turn == 0 {
+                    status = "The local intent check couldn’t start. No actions can run until it recovers."
+                    record(.bridgeFailed)
+                }
+            }
+        }
     }
 
     private enum Event: String {
@@ -390,7 +404,7 @@ final class Pilot: ObservableObject {
     }
 
     private func beginShortcut() {
-        guard shortcutEnabled, !busy, !creating, pilotWindow != nil else { return }
+        guard shortcutEnabled, !busy, !startingHelper, !creating, pilotWindow != nil else { return }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             setShortcut(false)
             status = "Microphone unavailable. The shortcut is off."

@@ -22,7 +22,7 @@ struct Checks {
         }
     }
 
-    static func main() throws {
+    static func main() async throws {
         signal(SIGPIPE, SIG_DFL)
         alarm(30)
         let root = CommandLine.arguments[1]
@@ -102,8 +102,19 @@ struct Checks {
             phase(mode)
             try checkRecovery(root: root, mode: mode)
         }
+        for mode in ["startup-ready", "startup-gated", "startup-close", "startup-missing",
+                     "startup-exit", "startup-invalid", "startup-timeout"] {
+            phase(mode)
+            try await checkStartup(root: root, mode: mode)
+        }
         if CommandLine.arguments.count == 3 {
             phase("production")
+            let pilot = PilotIntentBridge(starting: CommandLine.arguments[2])
+            defer { pilot.close() }
+            let ready = await pilot.waitForStartup()
+            precondition(ready)
+            let firstScope = try pilot.assess(Final(text: "draft text"))
+            precondition(firstScope == "prepare")
             let bridge = try IntentBridge(path: CommandLine.arguments[2])
             defer { bridge.close() }
             var samples = [Double]()

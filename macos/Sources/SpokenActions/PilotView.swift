@@ -40,6 +40,7 @@ struct PilotView: View {
     }
 
     private var activity: String {
+        if model.startingHelper { return "Starting local checks…" }
         if model.remote { return "OpenRouter" }
         if model.startingMic { return "Starting mic…" }
         if model.listening { return "Listening" }
@@ -67,7 +68,7 @@ struct PilotView: View {
             }
             Picker("Target", selection: Binding(get: { model.target }, set: { model.choose($0) })) {
                 ForEach(PilotTarget.allCases, id: \.self) { target in Text(target.rawValue).tag(target) }
-            }.pickerStyle(.segmented).labelsHidden().disabled(model.creating)
+            }.pickerStyle(.segmented).labelsHidden().disabled(model.creating || model.startingHelper)
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     TextField(model.target == .home ? "What would you like to do?" : examples[0].1,
@@ -84,7 +85,7 @@ struct PilotView: View {
                     #else
                     speak
                     #endif
-                }.controlSize(.large)
+                }.controlSize(.large).disabled(model.startingHelper)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         Text("Try").foregroundStyle(.secondary)
@@ -143,7 +144,7 @@ struct PilotView: View {
     }
 
     private func run() {
-        guard !model.command.isEmpty, !model.busy, !model.creating else { return }
+        guard !model.command.isEmpty, !model.busy, !model.creating, !model.startingHelper else { return }
         model.submit()
     }
 }

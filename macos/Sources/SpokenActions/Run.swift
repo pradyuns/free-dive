@@ -197,7 +197,12 @@ struct SpokenActions {
             } catch { print("Fixture failed:", error); exit(1) }
             return
         }
-        if args.count == 1 || (args.count == 2 && args[1] == "pilot-window-check"), let helper = Bundle.main.url(forAuxiliaryExecutable: "spoken_intent") {
+        if args.count == 1 || (args.count == 2 && args[1] == "pilot-window-check") {
+            // A damaged bundle should still show the local startup error.
+            guard let helper = Bundle.main.url(forAuxiliaryExecutable: "spoken_intent")
+                    ?? (Bundle.main.bundleURL.pathExtension == "app"
+                        ? Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/spoken_intent") : nil)
+            else { print("Missing local helper"); exit(1) }
             do { try launchPilot(path: helper.path) }
             catch { print("Cannot start local pilot"); exit(1) }
             return

@@ -3,6 +3,7 @@ import SwiftUI
 
 @MainActor
 func checkPilot(_ bridge: String, vision: Bool = true) async throws {
+    try await checkHelperLaunch(bridge)
     let log = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: log) }
     let model = try Pilot(path: bridge, log: log)
@@ -67,6 +68,25 @@ func checkPilot(_ bridge: String, vision: Bool = true) async throws {
     try await checkUnifiedRequests(bridge)
     try await checkShortcutRouting(bridge)
     print("Connected workflow, interruption, stale result, one-shot approval and log checks passed")
+}
+
+@MainActor
+private func checkHelperLaunch(_ path: String) async throws {
+    for healthy in [false, true] {
+        let log = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let pilot = try Pilot(path: healthy ? path : log.path + "-missing", log: log, warmInBackground: true)
+        defer { pilot.shutdown(); try? FileManager.default.removeItem(at: log) }
+        guard pilot.startingHelper else { throw Failure("Startup blocked the caller") }
+        let limit = ContinuousClock.now + .seconds(3)
+        while pilot.startingHelper && .now < limit { try await Task.sleep(for: .milliseconds(2)) }
+        guard !pilot.startingHelper, !pilot.hasPendingWork else { throw Failure("Startup failed to settle") }
+        pilot.command = "Create a note saying hello"
+        pilot.submit()
+        guard (pilot.pendingText == "hello") == healthy,
+              (pilot.reviewID != nil) == healthy, pilot.sendCount == 0 else {
+            throw Failure("First command did not respect helper readiness")
+        }
+    }
 }
 
 @MainActor

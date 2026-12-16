@@ -18,7 +18,14 @@ static int pilot(const char *path, const char *mode) {
     fseek(log, 0, SEEK_END);
     fprintf(log, "#%d\n", getpid());
     fflush(log);
-    if (generation == 2) {
+    const int startup = !strncmp(mode, "startup-", 8);
+    if (generation == 1 && startup) {
+        if (!strcmp(mode, "startup-exit")) return 1;
+        if (!strcmp(mode, "startup-invalid")) { printf("review\n"); for (;;) pause(); }
+        if (!strcmp(mode, "startup-timeout")) { for (;;) pause(); }
+        if (!strcmp(mode, "startup-gated") || !strcmp(mode, "startup-close"))
+            while (access(gate, F_OK)) usleep(1000);
+    } else if (generation == 2 && !startup) {
         if (!strcmp(mode, "pilot-retry")) return 1;
         while (access(gate, F_OK)) usleep(1000);
     }
@@ -26,7 +33,7 @@ static int pilot(const char *path, const char *mode) {
     while (fgets(line, sizeof line, stdin)) {
         fputs(line, log);
         fflush(log);
-        if (generation == 1) {
+        if (generation == 1 && !startup) {
             if (!strcmp(mode, "pilot-timeout")) { usleep(400000); printf("review\n"); }
             if (!strcmp(mode, "pilot-reset")) {
                 close(STDIN_FILENO);
@@ -48,7 +55,7 @@ int main(int argc, char **argv) {
     setbuf(stdout, NULL);
     char handshake[32];
     if (!fgets(handshake, sizeof handshake, stdin) || strcmp(handshake, "pilot-v1\n")) return 1;
-    if (!strncmp(mode, "pilot-", 6)) return pilot(argv[0], mode);
+    if (!strncmp(mode, "pilot-", 6) || !strncmp(mode, "startup-", 8)) return pilot(argv[0], mode);
     if (!strcmp(mode, "cold")) usleep(225000);
     if (!strcmp(mode, "wrong-ready")) { printf("review\n"); return 0; }
     if (!strcmp(mode, "no-ready")) { for (;;) pause(); }

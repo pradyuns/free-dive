@@ -1,6 +1,8 @@
 import Darwin
 import Foundation
 
+private let startupTimeout = DispatchTimeInterval.seconds(2)
+
 // Serial, synchronous use by the pilot and transcript runner.
 final class IntentBridge {
     private let input = Pipe()
@@ -74,7 +76,7 @@ final class IntentBridge {
 
     private func exchange(_ line: String, expectsReply: Bool, startup: Bool = false) throws -> String {
         guard child != nil else { throw BridgeError.unavailable }
-        let deadline = DispatchTime.now() + .milliseconds(startup ? 2_000 : 100)
+        let deadline = DispatchTime.now() + (startup ? startupTimeout : .milliseconds(100))
         let writer = input.fileHandleForWriting.fileDescriptor
         let reader = output.fileHandleForReading.fileDescriptor
         do {
@@ -158,7 +160,7 @@ private final class IntentChild: @unchecked Sendable {
     }
 }
 
-// One worker per failure. The lock transfers exclusive use of the completed
+// One worker per launch. The lock transfers exclusive use of the completed
 // bridge to the caller, even if the main actor hasn't yielded since failure.
 private final class IntentReplacement: @unchecked Sendable {
     enum State {
@@ -166,22 +168,48 @@ private final class IntentReplacement: @unchecked Sendable {
     }
     private let lock = NSLock()
     private var state = State.starting
+    private let settled = DispatchGroup()
+    private let deadline = DispatchTime.now() + startupTimeout
 
     init(path: String) {
-        DispatchQueue.global(qos: .userInitiated).async { [self] in
+        // Include scheduling and posix_spawn in the readiness bound. A process
+        // registered after timeout or cancellation must never become active.
+        settled.enter()
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        queue.asyncAfter(deadline: deadline) { [weak self] in self?.finish(nil) }
+        queue.async { [self] in
             guard case .starting = lock.withLock({ state }) else { return }
-            let bridge = try? IntentBridge(path: path, replacement: self)
-            lock.withLock {
-                if case .closed = state { bridge?.close() }
-                else { state = bridge.map(State.ready) ?? .failed }
+            finish(try? IntentBridge(path: path, replacement: self))
+        }
+    }
+
+    private func finish(_ bridge: IntentBridge?) {
+        lock.withLock {
+            switch state {
+            case .starting, .warming:
+                if let bridge, DispatchTime.now() < deadline {
+                    state = .ready(bridge)
+                } else {
+                    if case .warming(let process) = state { process.stop() }
+                    bridge?.close()
+                    state = .failed
+                }
+                settled.leave()
+            default: bridge?.close()
             }
+        }
+    }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            settled.notify(queue: .global(qos: .userInitiated)) { continuation.resume() }
         }
     }
 
     func register(_ process: IntentChild) {
         lock.withLock {
-            if case .closed = state { process.stop() }
-            else { state = .warming(process) }
+            if case .starting = state { state = .warming(process) }
+            else { process.stop() }
         }
     }
 
@@ -196,7 +224,8 @@ private final class IntentReplacement: @unchecked Sendable {
     func close() {
         lock.withLock {
             switch state {
-            case .warming(let process): process.stop()
+            case .starting: settled.leave()
+            case .warming(let process): process.stop(); settled.leave()
             case .ready(let bridge): bridge.close()
             default: break
             }
@@ -215,6 +244,26 @@ final class PilotIntentBridge {
     init(path: String) throws {
         self.path = path
         active = try IntentBridge(path: path)
+    }
+
+    // The app window can open even when this executable is unavailable.
+    // Synchronous callers and tests can still require a ready helper above.
+    init(starting path: String) {
+        self.path = path
+        replacement = IntentReplacement(path: path)
+    }
+
+    // Observe only the current launch. Never trigger a new one, queue user
+    // content or replay a request that arrived before the handshake.
+    func waitForStartup() async -> Bool {
+        guard let pending = replacement else { return active != nil }
+        await pending.wait()
+        guard !Task.isCancelled else { return false }
+        guard pending === replacement else { return active != nil }
+        guard case .ready(let bridge) = pending.take() else { return false }
+        active = bridge
+        replacement = nil
+        return true
     }
 
     deinit { replacement?.close() }
