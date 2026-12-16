@@ -44,5 +44,6 @@ import FreeDiveMacCore
         turn.cancel()
         precondition(!turn.released)
         print("Speech packet checks passed")
+        try await checkMicrophoneEndpoint()
     }
 }
