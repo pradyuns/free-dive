@@ -33,6 +33,10 @@ final class PilotWindow: NSObject, NSWindowDelegate, NSApplicationDelegate {
         #if FD_LIVE_FIXTURES
         LiveTrial.current?.configure(model, window: window)
         #endif
+        if ProcessInfo.processInfo.environment["FD_PILOT_UI_TEST"] != "1",
+           !CommandLine.arguments.contains("pilot-fixture") {
+            model.restoreShortcutPreference()
+        }
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)

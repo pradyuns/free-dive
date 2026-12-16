@@ -243,6 +243,7 @@ func run(_ bundle: URL) throws {
     let prior = NSWorkspace.shared.runningApplications.map(\.processIdentifier)
     let config = NSWorkspace.OpenConfiguration()
     config.createsNewApplicationInstance = true
+    config.environment = ["FD_PILOT_UI_TEST": "1"]
     config.promptsUserIfNeeded = false
     let launch = Launch()
     NSWorkspace.shared.openApplication(at: bundle, configuration: config) { app, error in

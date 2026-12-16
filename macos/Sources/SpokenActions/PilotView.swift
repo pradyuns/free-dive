@@ -118,7 +118,7 @@ struct PilotView: View {
                 Spacer()
                 Toggle("Hold ⌃⌥Space to speak", isOn: Binding(
                     get: { model.shortcutEnabled }, set: { model.setShortcut($0) }))
-                    .disabled(model.busy).help("Control–Option–Space brings Free Dive forward from another app. Only active until you quit.")
+                    .disabled(model.busy).help("Hold from Safari or TextEdit to use its current window. Free Dive remembers this setting. Spoken tab changes require review.")
 
             }
             Divider()

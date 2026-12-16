@@ -65,6 +65,7 @@ func checkPilot(_ bridge: String) async throws {
     try await checkMicrophoneEndpoint()
     try await PilotVisual.checkVision()
     try await checkUnifiedRequests(bridge)
+    try await checkShortcutRouting(bridge)
     print("Connected workflow, interruption, stale result, one-shot approval and log checks passed")
 }
 

@@ -66,10 +66,18 @@ struct PilotAccess: Sendable {
 struct PilotAccessPanel: View {
     @State private var snapshot: PilotAccess?
     @State private var refresh = 0
+    private func requestWindowAccess() {
+        // Only invoked from the user's explicit choice. Preflight stays silent.
+        // Value of kAXTrustedCheckOptionPrompt, imported as a mutable C global.
+        let key = "AXTrustedCheckOptionPrompt"
+        _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+        refresh += 1
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("This Mac").font(.title3.bold())
-            Text("Checks current access without starting the mic, reading a window or requesting permissions.")
+            Text("Checking status leaves your mic and windows alone. Buttons below open macOS settings or request access.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let snapshot {
                 ForEach(snapshot.rows, id: \.0) { name, state in
@@ -78,6 +86,11 @@ struct PilotAccessPanel: View {
                         Spacer()
                         Text(state.rawValue).foregroundStyle(state == .ready ? Color.green : Color.secondary)
                     }
+                }
+                if snapshot.accessibility != .ready {
+                    Button("Allow window control…") { requestWindowAccess() }
+                    Text("macOS will ask about Accessibility. This lets Free Dive scroll and switch tabs in the window you select.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             } else {
                 ProgressView().controlSize(.small)

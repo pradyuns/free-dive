@@ -125,11 +125,16 @@ actor MacSurface: DesktopSurface {
         return root
     }
 
-    func connect() throws -> DesktopState {
+    func pin() throws {
+        guard window == nil else { throw DesktopError.changed }
         guard AXIsProcessTrusted() else { throw DesktopError.permission }
         guard AXUIElementSetMessagingTimeout(app, 0.08) == .success else { throw DesktopError.unavailable }
         deadline = .now + .milliseconds(300)
         window = try root()
+    }
+
+    func connect() throws -> DesktopState {
+        try pin()
         return try inspect()
     }
 

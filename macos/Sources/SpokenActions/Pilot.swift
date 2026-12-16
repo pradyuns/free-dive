@@ -19,6 +19,11 @@ final class Pilot: ObservableObject {
     weak var pilotWindow: NSWindow?
     private let shortcut = QuickShortcut()
     private var shortcutTurn: Int?
+    private var returnFocus: (@MainActor () -> Void)?
+    private static let shortcutPreference = "EnableFreeDiveHoldToSpeak"
+    func restoreShortcutPreference() {
+        if UserDefaults.standard.bool(forKey: Self.shortcutPreference) { setShortcut(true) }
+    }
     private var endedAutomatically = false
     @Published private(set) var connection: DesktopState?
     @Published private(set) var watching = false
@@ -69,7 +74,7 @@ final class Pilot: ObservableObject {
     }
 
     private enum Event: String {
-        case proposalAccepted, shortcutStart, shortcutRelease, shortcutAbandoned, shortcutUnavailable, actionComplete
+        case shortcutPinned, shortcutUnbound, shortcutReturnRequested, proposalAccepted, shortcutStart, shortcutRelease, shortcutAbandoned, shortcutUnavailable, actionComplete
         case focusLost, editing, selectedTarget, draftReady, composerRequested, composerUnavailable, autoEndpoint, previewOnly, routed, clarified
         case visualSearch, visualMatch, visualAmbiguous, visualMiss, visualLost
         case createRequested, createVerified, createDenied, createShared, createUncertain
@@ -122,6 +127,7 @@ final class Pilot: ObservableObject {
 
     private func invalidate() {
         shortcutTurn = nil
+        returnFocus = nil
         handoff.cancel()
         draft = nil
         reviewID = nil
@@ -176,7 +182,8 @@ final class Pilot: ObservableObject {
         accept(text, for: turn)
     }
 
-    func accept(_ text: String, for token: Int, voice: Bool = false, reviewed: Bool = false) {
+    func accept(_ text: String, for token: Int, voice: Bool = false, reviewed: Bool = false,
+                origin: ShortcutWindow? = nil) {
         guard token == turn else { record(.stale); return }
         deadline?.cancel()
         microphone = nil
@@ -187,7 +194,25 @@ final class Pilot: ObservableObject {
         else { status = "Use one short request."; record(.withheld); return }
         let t = now()
         do {
-            let request = LocalRequest.parse(text, target: target, connected: connection != nil)
+            if origin != nil {
+                // A global shortcut must never fall back to a previously attached
+                // app, including a simulation or an old TextEdit document.
+                stopVisual()
+                connection = nil
+                surface = nil
+                target = .home
+                try bridge.newTarget()
+            }
+            var request = LocalRequest.parse(text, target: target, connected: connection != nil)
+            if let origin, case .navigation(let explicit, let steps) = request {
+                guard let kind = origin.kind, origin.surface != nil,
+                      explicit == nil || explicit == kind else {
+                    status = "No matching window at shortcut press. Connect the intended app to continue."
+                    record(.shortcutUnbound)
+                    return
+                }
+                request = .navigation(kind, steps)
+            }
             if case .cancel = request {
                 stop()
                 return
@@ -230,7 +255,20 @@ final class Pilot: ObservableObject {
                         record(.clarified)
                         return
                     }
-                    routeDesktop(intent, scope: scope, isVoice: voice, reviewed: reviewed)
+                    if let origin, let selected = origin.surface, let kind {
+                        busy = true
+                        work = Task {
+                            do {
+                                let state = try await selected.inspect()
+                                guard turn == token, !Task.isCancelled else { return }
+                                attach(selected, state: state, kind: kind)
+                                returnFocus = origin.restore
+                                routeDesktop(intent, scope: scope, isVoice: true, reviewed: false)
+                            } catch { failed(error, token) }
+                        }
+                    } else {
+                        routeDesktop(intent, scope: scope, isVoice: voice, reviewed: reviewed)
+                    }
                 default:
                     status = "Held. Try a single, specific request. No action taken."
                     record(.withheld)
@@ -294,6 +332,7 @@ final class Pilot: ObservableObject {
         if !enabled {
             shortcut.stop()
             shortcutEnabled = false
+            UserDefaults.standard.removeObject(forKey: Self.shortcutPreference)
             if shortcutTurn != nil { stop() }
             return
         }
@@ -306,6 +345,7 @@ final class Pilot: ObservableObject {
             try shortcut.start(pressed: { [weak self] in self?.beginShortcut() },
                                released: { [weak self] in self?.endShortcut() })
             shortcutEnabled = true
+            UserDefaults.standard.set(true, forKey: Self.shortcutPreference)
             status = "Hold Control–Option–Space and wait for Listening. Release to finish."
         } catch {
             shortcutEnabled = false
@@ -315,17 +355,14 @@ final class Pilot: ObservableObject {
     }
 
     private func beginShortcut() {
-        guard shortcutEnabled, !busy, !creating, let window = pilotWindow else { return }
+        guard shortcutEnabled, !busy, !creating, pilotWindow != nil else { return }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             setShortcut(false)
             status = "Microphone unavailable. The shortcut is off."
             record(.shortcutUnavailable)
             return
         }
-        if window.isMiniaturized { window.deminiaturize(nil) }
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate()
-        listen(shortcut: true)
+        listen(shortcut: true, source: ShortcutWindow.frontmost())
     }
 
     func endShortcut() {
@@ -345,7 +382,7 @@ final class Pilot: ObservableObject {
     // It is only supplied by the built-in test commands. No audio file path
     // or caller-provided transcript is accepted by the application.
     typealias Replay = @MainActor (Microphone) -> Void
-    func listen(shortcut: Bool = false, replay: Replay? = nil) {
+    func listen(shortcut: Bool = false, source: ShortcutWindow? = nil, replay: Replay? = nil) {
         guard !creating else { return }
         invalidate()
         busy = true
@@ -358,6 +395,26 @@ final class Pilot: ObservableObject {
         record(.permission)
         work = Task { [weak self] in
             guard let self, turn == token else { return }
+            var origin: ShortcutWindow?
+            if shortcut {
+                if let source {
+                    do { origin = try await source.pinned() }
+                    catch {
+                        guard token == turn else { return }
+                        stop()
+                        status = "The active app changed. Hold the shortcut again."
+                        return
+                    }
+                    guard token == turn, shortcutTurn == turn else { return }
+                    record(origin?.surface != nil ? .shortcutPinned : .shortcutUnbound)
+                }
+                if replay == nil {
+                    guard let window = pilotWindow else { stop(); return }
+                    if window.isMiniaturized { window.deminiaturize(nil) }
+                    window.makeKeyAndOrderFront(nil)
+                    NSApp.activate()
+                }
+            }
             var installed = false
             #if compiler(>=6.2)
             if #available(macOS 26, *) {
@@ -423,7 +480,7 @@ final class Pilot: ObservableObject {
                 guard token == turn else { mic.cancel(); return }
                 guard !listening else { throw Failure("Recognition ended before Finish") }
                 record(.recognized)
-                accept(text, for: token, voice: true)
+                accept(text, for: token, voice: true, origin: origin)
             } catch {
                 guard turn == token else { return }
                 mic.cancel()
@@ -477,14 +534,15 @@ final class Pilot: ObservableObject {
 }
 
 extension Pilot {
-    func choose(_ destination: PilotTarget) {
+    @discardableResult
+    func choose(_ destination: PilotTarget) -> Bool {
         if hasPendingWork { record(.selectedTarget) }
         stopVisual()
         invalidate()
         surface = nil
         connection = nil
         do { try bridge.newTarget() }
-        catch { status = "Local intent check unavailable. Nothing ran. Try again in a moment."; return }
+        catch { status = "Local intent check unavailable. Nothing ran. Try again in a moment."; record(.bridgeFailed); return false }
         target = destination
         phrase = ""
         finalText = ""
@@ -498,6 +556,7 @@ extension Pilot {
         case .sample: "Simulation only."
         }
         record(.detached)
+        return true
     }
 
     func connect() {
@@ -506,8 +565,7 @@ extension Pilot {
         // Only a local, unbound request can survive its first connection.
         // Never transfer a previously reviewed or cloud plan to another window.
         let prior = connection == nil && surface == nil ? proposal : ""
-        choose(kind)
-        guard target == kind else { return }
+        guard choose(kind) else { return }
         guard AXIsProcessTrusted() else { failed(DesktopError.permission, turn); return }
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: kind.bundle)
         guard apps.count == 1, let app = apps.first else { failed(DesktopError.window, turn); return }
@@ -782,6 +840,11 @@ extension Pilot {
                 connection = after
                 busy = false
                 record(.actionComplete)
+                if let restore = returnFocus {
+                    returnFocus = nil
+                    record(.shortcutReturnRequested)
+                    restore()
+                }
             } catch { failed(error, token) }
         }
     }
@@ -790,7 +853,9 @@ extension Pilot {
         guard id == proposalID, !busy, !creating, connection != nil, surface != nil,
               DesktopStep.parse(proposal) != nil else { return }
         let steps = proposal
+        let restore = returnFocus
         invalidate()
+        returnFocus = restore
         command = ""
         record(.proposalAccepted)
         accept(steps, for: turn, reviewed: true)
