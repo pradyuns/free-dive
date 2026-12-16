@@ -25,6 +25,16 @@ struct DesktopState: Equatable, Sendable {
 
     // One token per attached AX window. Control indices are local to that attachment.
     var windowIdentity: UUID? = nil
+    var scrollStep: Double? = nil
+
+    // Scrollbars expose a fraction of the scrollable range, which excludes
+    // the visible part. Leave a fifth of the previous viewport in sight.
+    static func pageStep(viewport: Double, content: Double) -> Double? {
+        guard viewport.isFinite, content.isFinite, viewport > 0, content > viewport else { return nil }
+        let fraction = 0.8 * viewport / (content - viewport)
+        guard fraction.isFinite, fraction > 0 else { return nil }
+        return min(1, fraction)
+    }
 
     func sameScope(as other: Self) -> Bool {
         windowIdentity == other.windowIdentity && title == other.title && document == other.document &&
@@ -38,9 +48,10 @@ struct DesktopState: Equatable, Sendable {
             guard tabs.indices.contains(next) else { throw DesktopError.boundary }
             return Double(next)
         }
-        guard let position, scrollbar != nil, (0...1).contains(position) else { throw DesktopError.unavailable }
-        let next = min(1, max(0, position + (step == .down ? 0.15 : -0.15)))
-        guard abs(next - position) > 0.001 else { throw DesktopError.boundary }
+        guard let position, scrollbar != nil, (0...1).contains(position),
+              let scrollStep, scrollStep > 0, scrollStep <= 1 else { throw DesktopError.unavailable }
+        let next = min(1, max(0, position + (step == .down ? scrollStep : -scrollStep)))
+        guard abs(next - position) > 0.00000001 else { throw DesktopError.boundary }
         return next
     }
 
@@ -50,7 +61,8 @@ struct DesktopState: Equatable, Sendable {
         if step.tab { return tabs == before.tabs && selection == Int(target) }
         guard let position, let old = before.position else { return false }
         return sameScope(as: before) && (0...1).contains(position) &&
-            scrollbar == before.scrollbar && abs(position - target) < min(0.015, abs(target - old) / 2)
+            scrollbar == before.scrollbar && scrollStep == before.scrollStep &&
+            abs(position - target) < min(0.015, abs(target - old) / 5)
     }
 }
 

@@ -27,6 +27,13 @@ func read(_ node: AXUIElement, _ key: String) -> CFTypeRef? {
   return value
 }
 
+func height(_ element: AXUIElement) -> Double? {
+  var size = CGSize.zero
+  guard let raw = read(element, "AXSize"), CFGetTypeID(raw) == AXValueGetTypeID(),
+        AXValueGetValue(raw as! AXValue, .cgSize, &size), size.height.isFinite,
+        size.height > 0 else { return nil }
+  return size.height
+}
 func element(_ node: AXUIElement, _ key: String) -> AXUIElement? {
   guard let value = read(node, key), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
   return (value as! AXUIElement)
@@ -109,7 +116,7 @@ struct Fixture {
   }
 
   // Only inspect native layout and numeric scrollbar state. Never enter web content.
-  func position(_ expected: Tabs) -> Double? {
+  func pageBar(_ expected: Tabs) -> AXUIElement? {
     guard tabs() == expected else { return nil }
     var pending = [window], bars = [AXUIElement]()
     var budget = 180
@@ -136,7 +143,19 @@ struct Fixture {
     }
     guard bars.count == 1, let number = read(bars[0], "AXValue") as? NSNumber,
       (0...1).contains(number.doubleValue), tabs() == expected else { return nil }
+    return bars[0]
+  }
+
+  func position(_ expected: Tabs) -> Double? {
+    guard let bar = pageBar(expected), let number = read(bar, "AXValue") as? NSNumber else { return nil }
     return number.doubleValue
+  }
+
+  func geometry(_ expected: Tabs) -> (viewport: Double, content: Double)? {
+    guard let bar = pageBar(expected), let parent = element(bar, "AXParent"),
+          let page = children(parent).first(where: { role($0) == "AXWebArea" }),
+          let visible = height(parent), let full = height(page), full > 2 * visible else { return nil }
+    return (visible, full)
   }
 
   func close() throws {
@@ -227,11 +246,15 @@ func exercise(_ fixture: Fixture, executable: URL) throws {
   }
   let initial = try wait("No unique Safari page scrollbar") { fixture.position(expected) }
   guard initial < 0.015 else { throw Failure("Fixture did not start at the top") }
-  for (command, target) in [("Scroll down", initial + 0.15), ("Scroll up", initial)] {
+  let dimensions = try wait("No visible Safari viewport") { fixture.geometry(expected) }
+  for (command, target) in [("Scroll down", 0.8 * dimensions.viewport), ("Scroll up", 0)] {
     try press(command)
     try run(command)
     _ = try wait("Unexpected Safari position after " + command) {
-      fixture.position(expected).flatMap { abs($0 - target) < 0.015 ? $0 : nil }
+      fixture.position(expected).flatMap {
+        let moved = ($0 - initial) * (dimensions.content - dimensions.viewport)
+        return abs(moved - target) < 0.03 * dimensions.viewport && moved < dimensions.viewport ? $0 : nil
+      }
     }
     print("PASS", command)
   }

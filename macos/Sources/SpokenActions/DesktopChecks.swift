@@ -14,7 +14,7 @@ actor TestSurface: DesktopSurface {
 
     func inspect() -> DesktopState {
         DesktopState(title: title, document: document, tabs: [4, 5, 6], selection: index, scrollbar: 10,
-                     position: position, emptyEditor: body.isEmpty ? 9 : nil, windowIdentity: identity)
+                     position: position, emptyEditor: body.isEmpty ? 9 : nil, windowIdentity: identity, scrollStep: 0.15)
     }
 
     func changeWindow() { identity = UUID(); document += 1 }

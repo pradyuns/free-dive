@@ -243,6 +243,25 @@ actor MacSurface: DesktopSurface {
         return page
     }
 
+    // Numeric AX geometry only. Never enter the web area or read its text.
+    private func pageStep(for bar: AXUIElement) -> Double? {
+        guard let area = child(bar, "AXParent"), owned(area),
+              read(area, "AXRole") as? String == "AXScrollArea",
+              let items = try? elements(area, "AXChildren", required: true) else { return nil }
+        let expected = kind == .safari ? "AXWebArea" : "AXTextArea"
+        let contents = items.filter { owned($0) && read($0, "AXRole") as? String == expected }
+        func height(_ item: AXUIElement) -> Double? {
+            var size = CGSize.zero
+            guard let raw = read(item, "AXSize"), CFGetTypeID(raw) == AXValueGetTypeID(),
+                  AXValueGetValue(raw as! AXValue, .cgSize, &size) else { return nil }
+            return size.height
+        }
+        guard contents.count == 1, let content = contents.first,
+              let parent = child(content, "AXParent"), CFEqual(parent, area),
+              let visible = height(area), let full = height(content) else { return nil }
+        return DesktopState.pageStep(viewport: visible, content: full)
+    }
+
     private func scan() throws -> DesktopState {
         let root = try root()
         guard window != nil else { throw DesktopError.window }
@@ -314,7 +333,10 @@ actor MacSurface: DesktopSurface {
                 selected = active[0]
             }
         }
-        if bars.count == 1, let node = bars.first, let n = read(node, "AXValue") as? NSNumber {
+        var scrollStep: Double?
+        if bars.count == 1, let node = bars.first, let n = read(node, "AXValue") as? NSNumber,
+           let delta = pageStep(for: node), (0...1).contains(n.doubleValue) {
+            scrollStep = delta
             bar = try id(node)
             position = n.doubleValue
         }
@@ -326,7 +348,8 @@ actor MacSurface: DesktopSurface {
         guard try document(self.root()) == initial else { throw DesktopError.changed }
         try checkDeadline()
         return DesktopState(title: initial.title, document: initial.fingerprint, tabs: tabs, selection: selected,
-                            scrollbar: bar, position: position, emptyEditor: editor, windowIdentity: windowIdentity)
+                            scrollbar: bar, position: position, emptyEditor: editor, windowIdentity: windowIdentity,
+                            scrollStep: scrollStep)
     }
 
     func inspect() throws -> DesktopState {
@@ -376,7 +399,7 @@ actor MacSurface: DesktopSurface {
               read(editor, "AXNumberOfCharacters") as? Int == 0 else { throw DesktopError.notEmpty }
         try set(editor, "AXSelectedText", text as CFString, in: before)
         deadline = .now + .milliseconds(150)
-        guard read(editor, "AXValue") as? String == text,
+        guard let actual = read(editor, "AXValue") as? String, actual.utf8.elementsEqual(text.utf8),
               (try? confirm(editor, in: before)) != nil else { throw DesktopError.unverified }
     }
 }

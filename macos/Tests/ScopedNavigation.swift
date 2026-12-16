@@ -10,7 +10,7 @@ private actor DelayedSurface: DesktopSurface {
         // Simulate a blocking read that returns the expected result too late.
         if dispatched > 0 { Thread.sleep(forTimeInterval: 0.5) }
         return DesktopState(title: "A", document: 7, tabs: [], selection: nil,
-                            scrollbar: 3, position: position, emptyEditor: nil)
+                            scrollbar: 3, position: position, emptyEditor: nil, scrollStep: 0.15)
     }
 
     func perform(_ step: DesktopStep, before: DesktopState, target: Double) {
@@ -50,9 +50,29 @@ enum ScopedNavigationChecks {
         let window = UUID()
         func state(_ title: String = "A", selection: Int = 0, position: Double = 0.5) -> DesktopState {
             DesktopState(title: title, document: 7, tabs: [1, 2], selection: selection,
-                         scrollbar: 3, position: position, emptyEditor: nil, windowIdentity: window)
+                         scrollbar: 3, position: position, emptyEditor: nil, windowIdentity: window, scrollStep: 0.15)
         }
         let before = state()
+        // A command should move most of a viewport, without skipping unseen
+        // content or claiming movement when the document fits in the window.
+        for (viewport, content) in [(807.0, 10_016.0), (354, 3_913), (700, 910), (700, 30_000_000)] {
+            var page = state(position: 0)
+            page.scrollStep = DesktopState.pageStep(viewport: viewport, content: content)
+            let fraction = try page.destination(.down)
+            let moved = fraction * (content - viewport)
+            guard abs(moved - min(0.8 * viewport, content - viewport)) < 0.001 else { throw Fault.checkFailed }
+            var result = DesktopState(title: page.title, document: page.document, tabs: page.tabs,
+                selection: page.selection, scrollbar: page.scrollbar, position: fraction, emptyEditor: nil,
+                windowIdentity: window, scrollStep: page.scrollStep)
+            guard result.verifies(.down, from: page, target: fraction),
+                  try result.destination(.up) == 0 else { throw Fault.checkFailed }
+            result.scrollStep = nil
+            guard !result.verifies(.down, from: page, target: fraction),
+                  (try? result.destination(.up)) == nil else { throw Fault.checkFailed }
+        }
+        for (v, c) in [(0.0, 4.0), (-10, 1), (40, 20), (1, 1), (20, .infinity), (.nan, 120)] {
+            guard DesktopState.pageStep(viewport: v, content: c) == nil else { throw Fault.checkFailed }
+        }
         guard MacSurface.matchesVisualScope(before, windowID: 4, fresh: state(position: 0.7), currentID: 4),
               !MacSurface.matchesVisualScope(before, windowID: 4, fresh: before, currentID: 5),
               !MacSurface.matchesVisualScope(before, windowID: 4, fresh: before, currentID: nil),

@@ -10,6 +10,13 @@ func read(_ node: AXUIElement, _ key: String) -> CFTypeRef? {
   guard AXUIElementCopyAttributeValue(node, key as CFString, &item) == .success else { return nil }
   return item
 }
+func height(_ element: AXUIElement) -> Double? {
+  var size = CGSize.zero
+  guard let raw = read(element, "AXSize"), CFGetTypeID(raw) == AXValueGetTypeID(),
+        AXValueGetValue(raw as! AXValue, .cgSize, &size), size.height.isFinite,
+        size.height > 0 else { return nil }
+  return size.height
+}
 func tree(_ node: AXUIElement, _ depth: Int = 0) -> [AXUIElement] {
   guard depth < 14 else { return [] }
   return [node]
@@ -173,6 +180,14 @@ func check() throws {
   }
   let initial = try position()
   guard initial == 0 else { throw CheckError("Initial scroll position must be zero") }
+  guard let node = read(try scrollbar(), "AXParent"), CFGetTypeID(node) == AXUIElementGetTypeID(),
+        let viewport = height(node as! AXUIElement), let field = tree(w).first(where: {
+          read($0, "AXRole") as? String == "AXTextArea"
+        }), let fullHeight = height(field), fullHeight > viewport * 2 else {
+    throw CheckError("Need a tall TextEdit fixture")
+  }
+  let range = fullHeight - viewport
+  let intended = min(0.8 * viewport, range)
   try press("Connect existing window")
   _ = try find("Disconnect")
   for action in ["Scroll down", "Scroll up"] {
@@ -191,8 +206,10 @@ func check() throws {
     _ = try find("Verified 1 of 1 steps.")
     let actual = try position()
     print(action, before, actual)
-    let expected = action == "Scroll down" ? initial + 0.15 : initial
-    guard abs(expected - actual) < 0.015 else { throw CheckError("Independent scroll mismatch") }
+    let moved = (actual - before) * range * (action == "Scroll down" ? 1 : -1)
+    guard abs(moved - intended) < 0.03 * viewport, moved < viewport else {
+      throw CheckError("Independent scroll mismatch")
+    }
   }
   if !speech {
     guard AXUIElementSetAttributeValue(try scrollbar(), "AXValue" as CFString, NSNumber(value: 0.42)) == .success,
@@ -201,7 +218,7 @@ func check() throws {
     _ = try position()
     try press("Run")
     _ = try find("Verified 1 of 1 steps.")
-    guard abs(try position() - 0.27) < 0.015 else { throw CheckError("Manual scroll broke the next command") }
+    guard abs((try position()) * range - max(0, 0.42 * range - intended)) < 0.03 * viewport else { throw CheckError("Manual scroll broke the next command") }
     print("Manual scroll followed by a fresh command passed")
   }
   print(speech ? "Paced synthetic speech to live TextEdit passed" : "Live TextEdit round trip passed")

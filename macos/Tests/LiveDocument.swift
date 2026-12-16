@@ -230,7 +230,9 @@ func run(_ bundle: URL) throws {
     let id = "app.freedive.localpilot"
     let executable = bundle.appendingPathComponent("Contents/MacOS/FreeDiveLocal")
     guard let package = Bundle(url: bundle), package.bundleIdentifier == id,
-          package.executableURL == executable, package.url(forAuxiliaryExecutable: "spoken_intent") != nil
+          package.executableURL?.resolvingSymlinksInPath().path == executable.path,
+          package.url(forAuxiliaryExecutable: "spoken_intent")?.resolvingSymlinksInPath().path
+              == bundle.appendingPathComponent("Contents/MacOS/spoken_intent").path
     else { throw Failure("E_BUNDLE") }
     let digest = try SHA256.hash(data: Data(contentsOf: executable))
     print("SHA256", digest.map { String(format: "%02x", $0) }.joined())
@@ -248,7 +250,7 @@ func run(_ bundle: URL) throws {
     }
     let app = try wait(8, "E_LAUNCH") { launch.get() }
     guard app.bundleIdentifier == id, app.bundleURL?.resolvingSymlinksInPath().path == bundle.path,
-          app.executableURL?.resolvingSymlinksInPath() == executable, !prior.contains(app.processIdentifier)
+          app.executableURL?.resolvingSymlinksInPath().path == executable.path, !prior.contains(app.processIdentifier)
     else { throw Failure("E_INSTANCE") }
     defer { if !app.isTerminated { app.terminate() } }
     let window = try wait(8, "E_START") { () -> AXUIElement? in
