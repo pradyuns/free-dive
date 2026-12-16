@@ -1,4 +1,6 @@
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 from pilot_report import main, report
@@ -21,7 +23,7 @@ class TestReport(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(report(lines[:2]+lines[3:]))
 
-    def timeline(self, *turns):
+    def timeline(self, *turns, totals=False):
         rows = []
         for turn, events in enumerate(turns):
             for entry in events.split():
@@ -29,7 +31,110 @@ class TestReport(unittest.TestCase):
                 i = len(rows)
                 rows.append(json.dumps(dict(v=3, seq=i, turn=turn, ms=i*10,
                                             event=event, target=target, text="secret")))
-        return list(report(rows))
+        return list(report(rows, totals=totals))
+
+    def test_shortcut_navigation_and_checked_proposal(self):
+        immediate, preview, accepted, missing = self.timeline(
+            "shortcutStart permission shortcutPinned starting listening shortcutRelease released recognized "
+            "routed@Safari navigate attached actionStart stepVerified actionComplete shortcutReturnRequested",
+            "shortcutStart shortcutPinned listening shortcutRelease released recognized navigate previewOnly",
+            "proposalAccepted navigate actionStart stepVerified actionComplete shortcutReturnRequested",
+            "proposalAccepted navigate")
+        for label in ["shortcut window pinned", "press to listening 40.0 ms", "mic start 10.0 ms",
+                      "dictation 10.0 ms", "recognition to action start 40.0 ms",
+                      "release to first step 70.0 ms", "focus return requested, unverified"]:
+            self.assertIn(label, immediate)
+        self.assertIn("release to outcome 40.0 ms", preview)
+        self.assertIn("preview only", preview)
+        self.assertNotIn("action complete", preview)
+        self.assertIn("proposal accepted", accepted)
+        self.assertIn("acceptance to first step 30.0 ms", accepted)
+        self.assertNotIn("release to", accepted)
+        self.assertIn("proposal outcome missing", missing)
+
+    def test_shortcut_without_window_can_still_draft(self):
+        draft, blocked, early, interrupted = self.timeline(
+            "shortcutStart shortcutUnbound listening shortcutRelease released recognized prepare drafted",
+            "shortcutStart shortcutPinned listening shortcutRelease released recognized shortcutUnbound",
+            "shortcutStart shortcutUnbound listening", "stopped shortcutAbandoned")
+        self.assertIn("no shortcut window", draft)
+        self.assertIn("release to outcome 40.0 ms", draft)
+        self.assertNotIn("navigation blocked", draft)
+        self.assertIn("shortcut navigation blocked", blocked)
+        self.assertIn("release to outcome 30.0 ms", blocked)
+        self.assertNotIn("missing", blocked + early)
+        self.assertIn("shortcut abandoned", interrupted)
+        no_result, = self.timeline("shortcutStart shortcutUnbound listening")
+        self.assertIn("shortcut release missing", no_result)
+
+    def test_recipient_and_edits_distinguish_a_review_from_an_effect(self):
+        pending, invalidated, resolved, incomplete, unrelated = self.timeline(
+            "released recognized prepare awaitingRecipient",
+            "typed prepare drafted editing reviewInvalidated",
+            "typed prepare editedDraft awaitingRecipient recipientResolved draftReady composerRequested",
+            "typed prepare awaitingRecipient recipientResolved", "typed prepare draftReady")
+        self.assertIn("awaiting recipient", pending)
+        self.assertIn("release to outcome 30.0 ms", pending)
+        self.assertNotIn("draft intent only", pending)
+        self.assertIn("review invalidated", invalidated)
+        self.assertIn("draft edited", resolved)
+        self.assertIn("recipient resolved", resolved)
+        self.assertIn("recipient wait 10.0 ms", resolved)
+        self.assertIn("composer requested, unverified", resolved)
+        self.assertIn("draft review missing", incomplete)
+        self.assertNotIn("recipient wait", unrelated)
+        self.assertNotIn("sent", resolved + incomplete)
+
+    def test_totals_only_count_verified_work(self):
+        *turns, totals = self.timeline(
+            "typed actionStart stepVerified stepVerified actionComplete",
+            "permission listening released recognized actionStart stepVerified actionFailed",
+            "stepVerified actionComplete createVerified insertVerified",
+            "typed prepare drafted createRequested createVerified",
+            "typed prepare drafted confirmedInsert insertVerified",
+            "typed prepare draftReady reviewInvalidated",
+            "typed prepare draftReady composerRequested", "createRequested", totals=True)
+        for label in ["typed 5", "voice 1", "verified steps 3", "navigation completed 1",
+                      "creations verified 1", "inserts verified 1", "reviews invalidated 1",
+                      "composer requests (unverified) 1", "incomplete turns 2"]:
+            self.assertIn(label, totals)
+        self.assertNotIn("sent", totals)
+        self.assertIn("outcome unknown", turns[-1])
+        self.assertNotIn("secret", "".join(turns) + totals)
+
+    def test_missing_stages_do_not_borrow_a_later_result(self):
+        typed, mic, plan, completed, summary = self.timeline(
+            "typed navigate", "permission starting", "planStart",
+            "typed prepare drafted createRequested createVerified", totals=True)
+        self.assertIn("typed outcome missing", typed)
+        self.assertIn("voice startup incomplete", mic)
+        self.assertIn("planner outcome missing", plan)
+        self.assertIn("review to creation request 10.0 ms", completed)
+        self.assertIn("incomplete turns 3", summary)
+        interrupted = self.timeline("typed cancel", "stopped", "permission", "inputFailed", totals=True)
+        self.assertIn("incomplete turns 0", interrupted[-1])
+        self.assertFalse(any("missing" in line for line in interrupted))
+
+    def test_cli_separates_synthetic_and_personal_logs(self):
+        with TemporaryDirectory() as tmp, patch("pilot_report.Path.home", return_value=Path(tmp)):
+            logs = Path(tmp) / "Library/Logs/FreeDive"
+            for name, event in [("Pilot", "flagged"), ("PilotTests", "shortcutPinned")]:
+                directory = logs / name
+                directory.mkdir(parents=True)
+                (directory / "secret.jsonl").write_text(json.dumps(
+                    dict(seq=0, turn=0, event=event, ms=0, text="secret")))
+            (directory / "wrong.jsonl").symlink_to(logs / "Pilot/secret.jsonl")
+            for args, expected, excluded in [([], "FLAGGED", "window pinned"),
+                                              (["--tests"], "window pinned", "FLAGGED")]:
+                with patch("builtins.print") as output:
+                    main(args)
+                    text = output.call_args[0][0]
+                    self.assertIn(expected, text)
+                    self.assertNotIn(excluded, text)
+                    self.assertNotIn("secret", text)
+            (directory / "secret.jsonl").unlink()
+            with self.assertRaises(SystemExit):
+                main(["--tests"])
 
     def test_steps_reset_and_partial_failure(self):
         first, later, partial = self.timeline(
