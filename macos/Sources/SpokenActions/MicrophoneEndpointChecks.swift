@@ -1,4 +1,8 @@
 import Foundation
+#if SPEECH_PACKET_CHECKS
+import CoreMedia
+import FreeDiveMacCore
+#endif
 
 @MainActor
 func checkMicrophoneEndpoint() async throws {
@@ -76,6 +80,66 @@ func checkMicrophoneEndpoint() async throws {
     while let packet = try await iterator.next() { received += packet }
     guard calls == 2, received == pcm + Array(repeating: 0, count: 317 + 7 * 320)
     else { throw Failure("Endpoint replay changed audio or notification count") }
+    try await checkReleaseTail()
     #endif
     print("Auto-Finish waveform, pause, onset and cancellation checks passed")
 }
+
+#if SPEECH_PACKET_CHECKS
+@MainActor
+private func checkReleaseTail() async throws {
+    // A complete callback was waiting when Finish was pressed. Two more
+    // callbacks reach the delegate queue while the source is stopping.
+    // The release splits the second of those callbacks, halfway into sample
+    // 799. Only complete samples 0...798 are inside the recording.
+    let mic = Microphone()
+    let original = (0..<1024).map { Int16($0 + 1) }
+    mic.replay(Array(original[0..<511]), offset: 0)
+    mic.finishForTesting(at: CMTime(value: 1599, timescale: 32_000)) {
+        mic.replay(Array(original[511..<604]), offset: 511)
+        mic.replay(Array(original[604..<924]), offset: 604)
+        mic.replay(Array(original[924..<1024]), offset: 924)
+    }
+    mic.finish()
+    var received = [Int16]()
+    for try await packet in mic.testPackets { received += packet }
+    guard received == Array(original.prefix(799)) + Array(repeating: 0, count: 161 + 7 * 320)
+    else { throw Failure("Release dropped queued speech or retained post-release audio") }
+
+    let interrupted = Microphone()
+    interrupted.replay(Array(original.prefix(100)), offset: 0)
+    interrupted.finishForTesting(at: CMTime(value: 900, timescale: 16_000)) {
+        interrupted.replay(Array(original[100..<900]), offset: 100)
+        interrupted.cancel()
+    }
+    do {
+        for try await _ in interrupted.testPackets {}
+        throw Failure("Cancellation during shutdown produced a successful release")
+    } catch SpeechPackets.Failure.cancelled {}
+
+    // A timestamp discontinuity in the last callback invalidates the prefix.
+    for offset in [620, 900] {
+        let broken = Microphone()
+        broken.replay(Array(original.prefix(511)), offset: 0)
+        broken.finishForTesting(at: CMTime(value: 799, timescale: 16_000)) {
+            broken.replay(Array(original[offset...]), offset: offset)
+        }
+        do {
+            for try await _ in broken.testPackets {}
+            throw Failure("Released a known truncated turn")
+        } catch SpeechPackets.Failure.cancelled {}
+        guard await broken.failureReason() == .gap else { throw Failure("Lost the tail gap diagnosis") }
+    }
+
+    // A stopped source may never send another callback. Don't mistake a
+    // prefix followed by an extended device stall for a complete turn.
+    let stalled = Microphone()
+    stalled.replay(Array(original.prefix(511)), offset: 0)
+    stalled.finishForTesting(at: CMTime(value: 511 + 5120, timescale: 16_000)) {}
+    do {
+        for try await _ in stalled.testPackets {}
+        throw Failure("Released stale audio after a source stall")
+    } catch SpeechPackets.Failure.cancelled {}
+    guard await stalled.failureReason() == .gap else { throw Failure("Lost the source stall diagnosis") }
+}
+#endif

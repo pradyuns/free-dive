@@ -39,6 +39,13 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
     }
 
     private var closed = false
+    // Only the release boundary crosses queues. The caller stamps Finish
+    // immediately on the same clock as AVCaptureOutput presentation times.
+    private let finishLock = NSLock()
+    private var captureClock: CMClock?
+    private var finishRequested = false
+    private var cancelled = false
+    private var cutoff: CMTime?
 
     func start() async throws {
         try await withCheckedThrowingContinuation { (result: CheckedContinuation<Void, Error>) in
@@ -58,6 +65,11 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
                     output.setSampleBufferDelegate(self, queue: self.queue)
                     self.session.startRunning()
                     guard self.session.isRunning else { throw Failure("Start failed") }
+                    guard let clock = self.session.synchronizationClock else {
+                        self.session.stopRunning()
+                        throw Failure("No microphone clock")
+                    }
+                    self.finishLock.withLock { self.captureClock = clock }
                     result.resume()
                 } catch { result.resume(throwing: error) }
             }
@@ -78,8 +90,9 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
     }
 
     private func ingest(_ buffer: CMSampleBuffer) {
-        guard !closed else { return }
-        let n = CMSampleBufferGetNumSamples(buffer)
+        let (isCancelled, end) = finishLock.withLock { (cancelled, cutoff) }
+        guard !closed, !isCancelled else { return }
+        var n = CMSampleBufferGetNumSamples(buffer)
         guard (1...8192).contains(n), let desc = CMSampleBufferGetFormatDescription(buffer),
               let fmt = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee,
               fmt.mFormatID == kAudioFormatLinearPCM, fmt.mSampleRate == 16000,
@@ -87,6 +100,22 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
               fmt.mFormatFlags & kAudioFormatFlagIsSignedInteger != 0,
               fmt.mFormatFlags & (kAudioFormatFlagIsFloat | kAudioFormatFlagIsBigEndian) == 0
         else { fail(.format); return }
+        let time = CMSampleBufferGetPresentationTimeStamp(buffer)
+        if let end {
+            guard time.isNumeric, end.isNumeric, time.epoch == end.epoch else { fail(.clock); return }
+            let remaining = CMTimeConvertScale(CMTimeSubtract(end, time), timescale: 16_000,
+                                               method: .roundTowardNegativeInfinity)
+            guard remaining.isNumeric else { fail(.clock); return }
+            if remaining.value <= 0 {
+                // A callback beyond Finish can expose a missing earlier buffer.
+                if let previous, CMTimeSubtract(end, previous.time).seconds * 16_000 > Double(previous.count + 16) {
+                    fail(.gap)
+                }
+                return
+            }
+            // A buffer straddling Finish is clipped before copying any PCM.
+            n = min(n, Int(remaining.value))
+        }
         // The backing block may have alignment padding beyond the reported frames.
         var samples = [Int16](repeating: 0, count: n)
         let status = samples.withUnsafeMutableBytes { bytes in
@@ -95,7 +124,7 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
             return CMSampleBufferCopyPCMDataIntoAudioBufferList(buffer, at: 0, frameCount: Int32(n), into: &list)
         }
         guard status == noErr else { fail(.copy); return }
-        consume(samples, at: CMSampleBufferGetPresentationTimeStamp(buffer))
+        consume(samples, at: time)
     }
 
     private func consume(_ samples: [Int16], at time: CMTime) {
@@ -159,27 +188,70 @@ final class Microphone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
     }
 
     func finish() {
-        notification?.cancel()
-        queue.async {
-            guard !self.closed else { return }
-            self.closed = true
-            self.session.stopRunning()
-            guard self.received > 0 else { self.fail(.noAudio); return }
-            let padded = ((self.received + 319) / 320 + 7) * 320
-            var offset = self.received - self.tail.count
-            do {
-                while offset < padded {
-                    let block = self.tail + [Int16](repeating: 0, count: 320 - self.tail.count)
-                    try self.packets.append(startNs: UInt64(offset) * 62500, samples: block)
-                    self.tail.removeAll()
-                    offset += 320
-                }
-                try self.packets.release(expectedSamples: padded)
-            } catch { self.fail(.packet) }
+        finish(at: nil) {
+            if self.session.isRunning { self.session.stopRunning() }
         }
     }
 
+    #if SPEECH_PACKET_CHECKS
+    func finishForTesting(at time: CMTime, whileStopping: @escaping @Sendable () -> Void) {
+        finish(at: time, stop: whileStopping)
+    }
+    #endif
+
+    private func finish(at replayTime: CMTime?, stop: @escaping @Sendable () -> Void) {
+        guard finishLock.withLock({
+            guard !finishRequested, !cancelled else { return false }
+            finishRequested = true
+            cutoff = captureClock.map { CMClockGetTime($0) } ?? replayTime
+            return true
+        }) else { return }
+        notification?.cancel()
+        queue.async {
+            guard !self.closed else { return }
+            if let clock = self.captureClock {
+                guard self.session.isRunning, self.session.synchronizationClock === clock,
+                      self.cutoff?.isNumeric == true else { self.fail(.clock); return }
+            }
+            stop()
+            // stopRunning is synchronous. Place the release behind all
+            // callbacks queued by the source during shutdown. A normal file
+            // replay has no pending device callbacks and ends right here.
+            if self.cutoff == nil { self.releasePackets() }
+            else { self.queue.async { self.releasePackets() } }
+        }
+    }
+
+    private func releasePackets() {
+        guard !closed, fault == nil, !finishLock.withLock({ cancelled }) else { return }
+        closed = true
+        guard received > 0, let previous else { fail(.noAudio); return }
+        if let cutoff {
+            guard cutoff.isNumeric, cutoff.epoch == previous.time.epoch else { fail(.clock); return }
+            // Bound an unreported device stall using ListeningDelivery's
+            // 320 ms watchdog. Unseen sub-buffer hardware latency remains
+            // unknowable, so never infer additional PCM from elapsed time.
+            let distance = CMTimeSubtract(cutoff, previous.time).seconds * 16_000 - Double(previous.count)
+            guard (-16..<5120).contains(distance) else { fail(.gap); return }
+        }
+        // Padding is finalization silence only. It never increases the
+        // measured audio count or substitutes for a known missing callback.
+        let padded = ((received + 319) / 320 + 7) * 320
+        var offset = received - tail.count
+        do {
+            while offset < padded {
+                let block = tail + [Int16](repeating: 0, count: 320 - tail.count)
+                try packets.append(startNs: UInt64(offset) * 62500, samples: block)
+                tail.removeAll()
+                offset += 320
+            }
+            try packets.release(expectedSamples: padded)
+        } catch SpeechPackets.Failure.overflow { fail(.overflow) }
+        catch { fail(.packet) }
+    }
+
     func cancel() {
+        finishLock.withLock { cancelled = true }
         notification?.cancel()
         packets.cancel()
         queue.async {
