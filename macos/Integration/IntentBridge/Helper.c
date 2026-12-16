@@ -4,6 +4,42 @@
 #include <string.h>
 #include <unistd.h>
 
+// Record every launch and request, including any accidental retries.
+static int pilot(const char *path, const char *mode) {
+    char logPath[4096], gate[4096];
+    snprintf(logPath, sizeof logPath, "%s.log", path);
+    snprintf(gate, sizeof gate, "%s.go", path);
+    FILE *log = fopen(logPath, "a+");
+    if (!log) return 1;
+    rewind(log);
+    char line[8192];
+    int generation = 1;
+    while (fgets(line, sizeof line, log)) if (line[0] == '#') ++generation;
+    fseek(log, 0, SEEK_END);
+    fprintf(log, "#%d\n", getpid());
+    fflush(log);
+    if (generation == 2) {
+        if (!strcmp(mode, "pilot-retry")) return 1;
+        while (access(gate, F_OK)) usleep(1000);
+    }
+    printf("ready\n");
+    while (fgets(line, sizeof line, stdin)) {
+        fputs(line, log);
+        fflush(log);
+        if (generation == 1) {
+            if (!strcmp(mode, "pilot-timeout")) { usleep(400000); printf("review\n"); }
+            if (!strcmp(mode, "pilot-reset")) {
+                close(STDIN_FILENO);
+                printf("hold\n");
+                for (;;) pause();
+            }
+            return 1;
+        }
+        if (strcmp(line, "new-target\n")) printf("prepare\n");
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 1) return 1;
     const char *mode = strrchr(argv[0], '/') + 1;
@@ -12,6 +48,7 @@ int main(int argc, char **argv) {
     setbuf(stdout, NULL);
     char handshake[32];
     if (!fgets(handshake, sizeof handshake, stdin) || strcmp(handshake, "pilot-v1\n")) return 1;
+    if (!strncmp(mode, "pilot-", 6)) return pilot(argv[0], mode);
     if (!strcmp(mode, "cold")) usleep(225000);
     if (!strcmp(mode, "wrong-ready")) { printf("review\n"); return 0; }
     if (!strcmp(mode, "no-ready")) { for (;;) pause(); }

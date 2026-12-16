@@ -98,6 +98,10 @@ struct Checks {
             precondition(kill(pid, 0) == -1 && errno == ESRCH)
         }
         print("IntentBridge adverse paths passed")
+        for mode in ["pilot-exit", "pilot-timeout", "pilot-reset", "pilot-close", "pilot-retry"] {
+            phase(mode)
+            try checkRecovery(root: root, mode: mode)
+        }
         if CommandLine.arguments.count == 3 {
             phase("production")
             let bridge = try IntentBridge(path: CommandLine.arguments[2])

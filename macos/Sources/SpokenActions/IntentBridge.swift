@@ -5,10 +5,14 @@ import Foundation
 final class IntentBridge {
     private let input = Pipe()
     private let output = Pipe()
-    private var child: pid_t?
+    private var child: IntentChild?
     private enum BridgeError: Error { case unavailable }
 
-    init(path: String) throws {
+    convenience init(path: String) throws {
+        try self.init(path: path, replacement: nil)
+    }
+
+    fileprivate init(path: String, replacement: IntentReplacement?) throws {
         let writer = input.fileHandleForWriting.fileDescriptor
         let reader = output.fileHandleForReading.fileDescriptor
         guard !path.utf8.contains(0),
@@ -33,7 +37,9 @@ final class IntentBridge {
         var pid: pid_t = 0
         guard posix_spawn(&pid, executable, &actions, &attributes, [executable, nil], [nil]) == 0
         else { throw BridgeError.unavailable }
-        child = pid
+        let process = IntentChild(pid)
+        child = process
+        replacement?.register(process)
         try input.fileHandleForReading.close()
         try output.fileHandleForWriting.close()
         // First launch can include macOS executable validation or Rosetta.
@@ -45,15 +51,11 @@ final class IntentBridge {
     deinit { close() }
 
     func close() {
-        guard let pid = child else { return }
+        guard let process = child else { return }
         child = nil
         try? input.fileHandleForWriting.close()
         try? output.fileHandleForReading.close()
-        // The helper has no persistent state to flush. Never wait on the UI.
-        kill(pid, SIGKILL)
-        DispatchQueue.global().async {
-            while waitpid(pid, nil, 0) < 0 && errno == EINTR {}
-        }
+        process.stop()
     }
 
     func newTarget() throws {
@@ -133,5 +135,126 @@ final class IntentBridge {
             return
         }
         throw BridgeError.unavailable
+    }
+}
+
+// A cancelled startup can stop the child without closing file descriptors
+// under the worker's poll/read. Only the first stop may signal the PID.
+private final class IntentChild: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pid: pid_t?
+
+    init(_ pid: pid_t) { self.pid = pid }
+
+    func stop() {
+        lock.withLock {
+            guard let pid else { return }
+            self.pid = nil
+            kill(pid, SIGKILL)
+            DispatchQueue.global().async {
+                while waitpid(pid, nil, 0) < 0 && errno == EINTR {}
+            }
+        }
+    }
+}
+
+// One worker per failure. The lock transfers exclusive use of the completed
+// bridge to the caller, even if the main actor hasn't yielded since failure.
+private final class IntentReplacement: @unchecked Sendable {
+    enum State {
+        case starting, warming(IntentChild), ready(IntentBridge), failed, closed
+    }
+    private let lock = NSLock()
+    private var state = State.starting
+
+    init(path: String) {
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            guard case .starting = lock.withLock({ state }) else { return }
+            let bridge = try? IntentBridge(path: path, replacement: self)
+            lock.withLock {
+                if case .closed = state { bridge?.close() }
+                else { state = bridge.map(State.ready) ?? .failed }
+            }
+        }
+    }
+
+    func register(_ process: IntentChild) {
+        lock.withLock {
+            if case .closed = state { process.stop() }
+            else { state = .warming(process) }
+        }
+    }
+
+    func take() -> State {
+        lock.withLock {
+            let result = state
+            if case .ready = result { state = .closed }
+            return result
+        }
+    }
+
+    func close() {
+        lock.withLock {
+            switch state {
+            case .warming(let process): process.stop()
+            case .ready(let bridge): bridge.close()
+            default: break
+            }
+            state = .closed
+        }
+    }
+}
+
+@MainActor
+final class PilotIntentBridge {
+    private let path: String
+    private var active: IntentBridge?
+    private var replacement: IntentReplacement?
+    private enum Failure: Error { case unavailable }
+
+    init(path: String) throws {
+        self.path = path
+        active = try IntentBridge(path: path)
+    }
+
+    deinit { replacement?.close() }
+
+    func close() {
+        active?.close()
+        active = nil
+        replacement?.close()
+        replacement = nil
+    }
+
+    func newTarget() throws {
+        try perform { try $0.newTarget() }
+    }
+
+    func assess(_ final: Final) throws -> String {
+        try perform { try $0.assess(final) }
+    }
+
+    private func perform<T>(_ exchange: (IntentBridge) throws -> T) throws -> T {
+        if let replacement {
+            switch replacement.take() {
+            case .ready(let bridge):
+                active = bridge
+                self.replacement = nil
+            case .failed:
+                // Retry startup only on fresh demand. Discard this call too.
+                self.replacement = IntentReplacement(path: path)
+                throw Failure.unavailable
+            default:
+                throw Failure.unavailable
+            }
+        }
+        guard let active else { throw Failure.unavailable }
+        do { return try exchange(active) }
+        catch {
+            active.close()
+            self.active = nil
+            replacement = IntentReplacement(path: path)
+            throw error
+        }
     }
 }
