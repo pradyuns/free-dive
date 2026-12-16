@@ -17,6 +17,7 @@ final class Pilot: ObservableObject {
     @Published private(set) var remote = false
     private var surface: (any DesktopSurface)?
     private let visual = PilotVisual()
+    private var watchGeneration = 0
     private var visualWork: Task<Void, Never>?
     @Published private(set) var createsNew = false
     @Published private(set) var creating = false
@@ -354,6 +355,7 @@ extension Pilot {
     }
 
     func stopVisual() {
+        watchGeneration += 1
         visualWork?.cancel()
         visualWork = nil
         visual.stop()
@@ -365,6 +367,8 @@ extension Pilot {
     func toggleVisual() {
         if watching { stopVisual(); return }
         guard let mac = surface as? MacSurface, let baseline = connection, target == .textEdit else { return }
+        watchGeneration += 1
+        let generation = watchGeneration
         watching = true
         record(.watchOn)
         visualWork = Task {
@@ -375,14 +379,15 @@ extension Pilot {
                     guard let fresh = try? await mac.inspect() else { return false }
                     return fresh.document == baseline.document && fresh.selection == baseline.selection
                 }) { [weak self] changed in
-                    guard let self else { return }
+                    guard let self, generation == watchGeneration else { return }
                     if changed { changes += 1 }
                     else { stopVisual(); status = "Window observation stopped. Check scope and Screen Recording permission." }
                 }
                 try await Task.sleep(for: .seconds(30))
+                guard generation == watchGeneration, !Task.isCancelled else { return }
                 stopVisual()
             } catch {
-                guard !Task.isCancelled else { return }
+                guard generation == watchGeneration, !Task.isCancelled else { return }
                 stopVisual()
                 status = "Couldn’t watch this window. Check Screen Recording permission."
             }

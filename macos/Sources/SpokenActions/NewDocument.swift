@@ -4,13 +4,17 @@ enum NewDocument {
     enum Outcome: String { case verified, denied, shared, uncertain }
 
     static func body(_ request: String, target: PilotTarget, connected: Bool) -> String? {
-        let prefixes: [String]
+        let noun: String
         switch target {
-        case .notes: prefixes = ["create a note saying ", "make a note saying ", "new note ", "draft text "]
-        case .textEdit: prefixes = ["create a document saying ", "make a document saying ", "new document "]
-            + (connected ? [] : ["draft text "])
+        case .notes: noun = "note"
+        case .textEdit: noun = "document"
         default: return nil
         }
+        var prefixes = ["create a ", "make a ", "create a new ", "make a new ", "new "].flatMap { start in
+            [" saying ", " that says ", " with the text "].map { start + noun + $0 }
+        }
+        prefixes.append("new " + noun + " ")
+        if target == .notes || !connected { prefixes.append("draft text ") }
         guard let prefix = prefixes.first(where: { request.lowercased().hasPrefix($0) }) else { return nil }
         let value = String(request.dropFirst(prefix.count))
         return value.trimmingCharacters(in: .whitespaces).isEmpty ? nil : value

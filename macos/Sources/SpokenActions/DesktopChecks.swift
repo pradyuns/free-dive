@@ -132,6 +132,13 @@ func checkDesktop(_ bridge: String) async throws {
         return .verified
     }
     model.choose(.notes)
+    try await run("Make a note that says Pick up coffee")
+    precondition(model.pendingText == "Pick up coffee" && creations.isEmpty, "Natural note wording failed")
+    model.stop()
+    precondition(NewDocument.body("New note saying Meet Alex", target: .notes, connected: false) == "Meet Alex")
+    precondition(NewDocument.body("Create a new document with the text Hello", target: .textEdit, connected: false) == "Hello")
+    precondition(NewDocument.body("Create a note saying Hello", target: .textEdit, connected: false) == nil)
+    precondition(NewDocument.body("Draft text Hello", target: .textEdit, connected: true) == nil)
     let noteBody = "hello & <b>world</b>"
     precondition(NewDocument.payload(noteBody, .notes) == "<div>hello &amp; &lt;b&gt;world&lt;/b&gt;</div>")
     try await run("Create a note saying " + noteBody)
