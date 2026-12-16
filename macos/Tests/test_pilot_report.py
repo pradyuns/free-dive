@@ -15,6 +15,7 @@ class TestReport(unittest.TestCase):
         self.assertIn("FLAGGED", first)
         self.assertNotIn("verified", first)
         self.assertIn("creation 10.0 ms", second)
+        self.assertNotIn("unknown", second)
         self.assertNotIn("private", first + second)
         with self.assertRaises(ValueError):
             list(report(lines[:2]+lines[3:]))

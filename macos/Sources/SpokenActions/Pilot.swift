@@ -64,7 +64,7 @@ final class Pilot: ObservableObject {
 
     private func record(_ event: Event, audioFault: Microphone.Fault? = nil, desktopFault: DesktopError? = nil) {
         guard logging else { return }
-        var row: [String: Any] = ["v": 2, "seq": sequence, "turn": turn, "ms": ms(now()-start),
+        var row: [String: Any] = ["v": 3, "target": target.rawValue, "seq": sequence, "turn": turn, "ms": ms(now()-start),
             "event": event.rawValue, "revision": driver.ui.revision, "simulatedSends": sendCount]
         if let desktopFault { row["desktopFault"] = String(describing: desktopFault) }
         if let audioFault { row["audioFault"] = audioFault.rawValue }
@@ -376,8 +376,7 @@ extension Pilot {
                 let id = try await mac.visualID()
                 try Task.checkCancellation()
                 try await visual.start(pid: mac.pid, windowID: id, validate: {
-                    guard let fresh = try? await mac.inspect() else { return false }
-                    return fresh.document == baseline.document && fresh.selection == baseline.selection
+                    await mac.matchesVisualScope(baseline, windowID: id)
                 }) { [weak self] changed in
                     guard let self, generation == watchGeneration else { return }
                     if changed { changes += 1 }

@@ -22,6 +22,9 @@ struct DesktopPanel: View {
             if model.target == .notes {
                 Label("New Apple Note", systemImage: "note.text").font(.headline)
                 Text("Uses your default Notes folder and may sync to your account. Existing notes stay untouched.")
+            } else if model.createsNew {
+                Label("New TextEdit document", systemImage: "doc.badge.plus").font(.headline)
+                Text("Create a new unsaved document. No Accessibility access needed.")
             } else {
                 HStack {
                     Label(capabilities, systemImage: model.connection == nil ? "link.badge.plus" : "link")
@@ -40,7 +43,7 @@ struct DesktopPanel: View {
                                 NSWorkspace.shared.open(url)
                             }
                         }
-                        Button("Connect") { model.connect() }.buttonStyle(.borderedProminent).disabled(model.busy)
+                        Button(model.target == .textEdit ? "Connect existing window" : "Connect") { model.connect() }.buttonStyle(.borderedProminent).disabled(model.busy)
                     }
                 }
                 if let window = model.connection {

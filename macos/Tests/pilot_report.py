@@ -28,6 +28,8 @@ def report(lines):
             raise ValueError()
         previous = ms
         times, notes = groups.setdefault(t, ({}, []))
+        if not times and row.get("target") in ("Sample", "Notes", "TextEdit", "Safari"):
+            notes.append(row["target"])
         times.setdefault(event, ms)
         if event in OUTCOMES:
             notes.append(OUTCOMES[event])
@@ -37,6 +39,13 @@ def report(lines):
         if event == "flagged":
             notes.append("FLAGGED")
     for turn, (times, notes) in groups.items():
+        if "drafted" in times and "prepare" in times:
+            notes.remove(OUTCOMES["prepare"])
+        if "createRequested" in times and any(e in times for e in
+                ("createVerified", "createDenied", "createShared", "createUncertain")):
+            notes.remove(OUTCOMES["createRequested"])
+        if "insertVerified" in times and "confirmedInsert" in times:
+            notes.remove(OUTCOMES["confirmedInsert"])
         if not notes:
             continue
         for start, end, label in [
