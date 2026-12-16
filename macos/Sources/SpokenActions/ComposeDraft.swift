@@ -25,6 +25,10 @@ struct ComposeDraft: Equatable, Sendable {
         return ComposeDraft(channel: channel, recipient: recipient, body: body)
     }
 
+    func replacingRecipient(_ literal: String) -> ComposeDraft? {
+        Self.resolved(channel: channel, recipient: literal, body: body)
+    }
+
     fileprivate static func validBody(_ body: String) -> Bool {
         guard body.utf8.count <= 1024, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         return body.unicodeScalars.allSatisfy {
@@ -76,8 +80,8 @@ struct ComposeDraft: Equatable, Sendable {
         }
         let recipient = String(header[header.index(after: space)...])
         let body = source.substring(from: NSMaxRange(separator))
-        guard accepts(recipient, for: channel), validBody(body) else { return help }
-        return .draft(ComposeDraft(channel: channel, recipient: recipient, body: body))
+        guard let draft = resolved(channel: channel, recipient: recipient, body: body) else { return help }
+        return .draft(draft)
     }
 }
 
@@ -138,7 +142,15 @@ struct ComposeRecipientRequest: Equatable, Sendable {
 
 extension ComposeDraft {
     fileprivate static func resolved(channel: ComposeChannel, recipient: String, body: String) -> ComposeDraft? {
-        guard accepts(recipient, for: channel), validBody(body) else { return nil }
-        return ComposeDraft(channel: channel, recipient: recipient, body: body)
+        // Dictation may group a complete international number with dashes.
+        // Never add a country code, join separate addresses, or guess digits.
+        var literal = recipient
+        if channel == .message,
+           recipient.range(of: #"\A\+[1-9][0-9]{0,2}(?:-[0-9]{1,5}){2,5}\z"#,
+                           options: .regularExpression) != nil {
+            literal = recipient.replacingOccurrences(of: "-", with: "")
+        }
+        guard accepts(literal, for: channel), validBody(body) else { return nil }
+        return ComposeDraft(channel: channel, recipient: literal, body: body)
     }
 }

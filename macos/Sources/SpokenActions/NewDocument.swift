@@ -10,13 +10,18 @@ enum NewDocument {
         case .textEdit: noun = "document"
         default: return nil
         }
-        var prefixes = ["create a ", "make a ", "create a new ", "make a new ", "new "].flatMap { start in
+        var starts = ["create a ", "make a ", "write a ", "create a new ", "make a new ", "new "]
+        if target == .notes { starts.append("take a ") }
+        var prefixes = starts.flatMap { start in
             [" saying ", " that says ", " with the text "].map { start + noun + $0 }
         }
         prefixes.append("new " + noun + " ")
         if target == .notes || !connected { prefixes.append("draft text ") }
-        guard let prefix = prefixes.first(where: { request.lowercased().hasPrefix($0) }) else { return nil }
-        let value = String(request.dropFirst(prefix.count))
+        let source = request as NSString
+        let lower = request.lowercased() as NSString
+        guard let prefix = prefixes.first(where: { lower.hasPrefix($0) }),
+              source.substring(to: prefix.utf16.count).utf8.allSatisfy({ $0 < 128 }) else { return nil }
+        let value = source.substring(from: prefix.utf16.count)
         return value.trimmingCharacters(in: .whitespaces).isEmpty ? nil : value
     }
 

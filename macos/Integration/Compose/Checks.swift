@@ -34,6 +34,15 @@ enum Checks {
         precondition(email.channel == .email && email.recipient == "alex@example.com" && email.body == "Hi there")
         precondition(message.channel == .message && message.recipient == "+14155550123" && message.body == "Meet at five")
         precondition(parse("Text +442079460123 saying hey").channel == .message)
+        let spoken = parse("Message +1-202-555-0124 saying café")
+        precondition(spoken.channel == .message && spoken.recipient == "+12025550124" && spoken.body == "café")
+        for invalid in ["+1-202--555-0124", "+1-202-555-0124-", "+1-202-555-0124-+1-202-555-0123",
+                        "+12025550124-12025550123", "+1-202-555-0124 ext 5", "+1-202-555-0124,5",
+                        "+1-202A555-0124", "+1-202-555-0124;body=oops"] {
+            guard case .clarify = ComposeDraft.parse("Text " + invalid + " saying hello") else {
+                fatalError("Invalid phone formatting reached a draft")
+            }
+        }
         precondition(parse("EMAIL A.B+tag@Example.co.uk SAYING ok").recipient == "A.B+tag@Example.co.uk")
         for text in ["Open Notes", "Draft text tomorrow", "Select all text", "Create a new document saying hi"] {
             precondition(ComposeDraft.parse(text) == .unrelated)

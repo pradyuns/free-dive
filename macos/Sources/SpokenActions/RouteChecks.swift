@@ -36,7 +36,8 @@ func checkUnifiedRequests(_ path: String) async throws {
     // The body of an explicit draft is data, even when the user describes
     // a future task. Nothing here can give a draft permission to execute.
     for body in ["buy milk", "send the invoice to Sam", "cancel my dentist appointment",
-                 "stop by the store", "call me tomorrow", "send it to Alex saying hello"] {
+                 "stop by the store", "call me tomorrow", "send it to Alex saying hello",
+                 "I can't wait", "see you at the bus stop", "please don't stop", "we should wait"] {
         try await request("Create a note saying " + body)
         guard model.target == .notes, model.createsNew, model.pendingText.utf8.elementsEqual(body.utf8),
               model.reviewID != nil, creations.isEmpty, composer.calls.isEmpty, model.sendCount == 0 else {
@@ -56,6 +57,21 @@ func checkUnifiedRequests(_ path: String) async throws {
             throw Failure("A cancelled or negated request reached review")
         }
         model.stop()
+    }
+    for requestText in ["Please create a note saying try this", "Take a note saying try this",
+                        "Write a note that says try this", "Please make a new note saying try this"] {
+        try await request(requestText)
+        guard model.target == .notes, model.pendingText == "try this", creations.isEmpty
+        else { throw Failure("A natural draft failed to reach review") }
+        model.stop()
+    }
+    guard LocalRequest.parse("Scroll down and scroll up", target: .textEdit, connected: true)
+            == .navigation(.textEdit, [.down, .up]) else { throw Failure("Paired scroll not recognized") }
+    for value in ["Scroll down and send this", "Scroll down and no scroll up", "Scroll down and then stop",
+                  "Scroll down in Safari and scroll up in TextEdit", "Please don't create a note saying hi"] {
+        if case .navigation = LocalRequest.parse(value, target: .home, connected: false) {
+            throw Failure("Mixed instruction became a command")
+        }
     }
     try await request("Create a note saying Pick up bread")
     guard model.target == .notes, model.createsNew, model.pendingText == "Pick up bread",

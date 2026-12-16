@@ -27,9 +27,12 @@ enum LocalRequest: Equatable {
     // back into the authorization grammar.
     static func withdrew(_ body: String) -> Bool {
         let words = body.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
-        return ["never mind", "nevermind", "cancel", "cancel it", "cancel that", "scratch that",
-                "stop", "stop that", "no wait", "wait", "don t", "dont", "forget it", "forget that"]
-            .contains { words == $0 || words.hasSuffix(" " + $0) }
+        let withdrawals = ["never mind", "nevermind", "cancel", "cancel it", "cancel that", "scratch that",
+                           "stop that", "no wait", "no stop", "forget it", "forget that"]
+        if withdrawals.contains(where: { words == $0 || words.hasSuffix(" " + $0) }) { return true }
+        // A terminal phrase like "bus stop" or "I can't wait" is literal.
+        return body.range(of: #"(?i)(?:\A|[.!?,…]\s*)(?:stop|wait|don['’]?t)[.!?]*\s*\z"#,
+                          options: .regularExpression) != nil
     }
 
     static func parse(_ text: String, target: PilotTarget, connected: Bool) -> Self {
@@ -41,9 +44,10 @@ enum LocalRequest: Equatable {
         }
     }
 
-    private static func classify(_ text: String, target: PilotTarget, connected: Bool) -> Self {
+    private static func classify(_ raw: String, target: PilotTarget, connected: Bool) -> Self {
         guard target != .sample else { return .other }
-        guard accepts(text) else { return .clarify("Use one short request.") }
+        guard accepts(raw) else { return .clarify("Use one short request.") }
+        let text = raw.lowercased().hasPrefix("please ") ? String(raw.dropFirst(7)) : raw
         var words = text.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
         if words.hasSuffix(".") || words.hasSuffix("!") { words.removeLast() }
         if ["stop", "stop that", "cancel", "cancel it", "cancel that", "scratch that", "never mind", "nevermind", "pause", "wait"].contains(words) { return .cancel }
@@ -70,7 +74,6 @@ enum LocalRequest: Equatable {
 
     private static func navigation(_ words: String, target: PilotTarget) -> Self? {
         var command = words
-        if command.hasPrefix("please ") { command.removeFirst("please ".count) }
         var destination: PilotTarget?
         for (name, kind) in [("safari", PilotTarget.safari), ("textedit", .textEdit), ("text edit", .textEdit)] {
             if command.hasSuffix(" in " + name) {
@@ -86,6 +89,7 @@ enum LocalRequest: Equatable {
             if destination != nil { break }
         }
         let phrases = command.replacingOccurrences(of: " and then ", with: " then ")
+            .replacingOccurrences(of: " and ", with: " then ")
             .replacingOccurrences(of: ", then ", with: " then ").components(separatedBy: " then ")
         guard (1...4).contains(phrases.count) else { return nil }
         var steps: [DesktopStep] = []
