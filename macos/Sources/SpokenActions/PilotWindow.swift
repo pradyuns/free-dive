@@ -154,8 +154,9 @@ func launchPilot(path: String) throws {
     let app = NSApplication.shared
     let check = CommandLine.arguments.contains("pilot-window-check")
     app.setActivationPolicy(check ? .prohibited : .regular)
+    let stream = ProcessInfo.processInfo.environment["FD_PILOT_UI_TEST"] == "1" ? "PilotTests" : "Pilot"
     let directory = check ? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        : FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/FreeDive/Pilot")
+        : FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/FreeDive/" + stream)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                              attributes: [.posixPermissions: 0o700])
     let model = try Pilot(path: path, log: directory.appendingPathComponent(UUID().uuidString + ".jsonl"))

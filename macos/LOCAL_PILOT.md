@@ -48,3 +48,7 @@ done
 ```
 
 The window check runs without showing the window. The controller check exercises correction, cancellation, stale callbacks, duplicate approvals and log privacy. The audio check generates temporary synthetic clips, feeds synthetic Core Media buffers with 0.25 ms timestamp jitter through the capture reader, checks two sample outcomes and a simulated desktop scroll and rejects missing or repeated buffers. The pilot allows up to 1 ms of clock jitter plus 200 ppm cumulative drift. Sub-millisecond loss can be indistinguishable from jitter. The synthetic test never opens the microphone. Time starts at explicit Finish and ends at local controller readback, excluding speaking, physical device buffering, rendering and approval.
+
+## Live UI regression test
+
+Run `swift macos/Tests/LivePilot.swift` on a Mac with the updated pilot installed under ~/Applications and an Accessibility-authorized runner. This opt-in test brings real windows forward. Leave the controls alone while it runs. It starts a separate pilot process, tests sample cancellation and Notes and TextEdit previews, then scrolls a unique temporary file in TextEdit down and back. It checks the file URL and scrollbar position independently, closes the fixture on a clean run and terminates only its own pilot. If the window changes, the fixture may be left open. Test logs go to ~/Library/Logs/FreeDive/PilotTests. It never approves creation, opens the microphone or submits cloud requests. Accessibility access inherited from the runner does not establish permission for a Finder launch.
