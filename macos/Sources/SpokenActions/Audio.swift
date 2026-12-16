@@ -132,11 +132,11 @@ struct DictationClip {
     let endNs: UInt64
     let decodeMs: Double
 
-    init(_ text: String, directory: URL, index: Int) throws {
+    init(_ text: String, directory: URL, index: Int, voice: String = "Samantha") throws {
         let url = directory.appendingPathComponent("\(index).wav")
         let say = Process()
         say.executableURL = URL(fileURLWithPath: "/usr/bin/say")
-        say.arguments = ["-v", "Samantha", "-o", url.path, "--data-format=LEI16@16000", text]
+        say.arguments = ["-v", voice, "-o", url.path, "--data-format=LEI16@16000", text]
         try say.run()
         say.waitUntilExit()
         guard say.terminationStatus == 0 else { throw Failure("say failed") }
