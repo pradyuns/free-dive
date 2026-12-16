@@ -1,54 +1,121 @@
 # Free Dive Local
 
-The development app starts in **Sample**. Typed requests and on-device dictation go through the Rust intent monitor. Sample sends are simulated. The **Notes** and **TextEdit** tabs can create real content after confirmation. TextEdit and Safari can also control an existing window after you connect. No mode delivers messages.
+Start on **Home**. Type a request and press Return, or choose **Speak**, wait for **Listening**, speak and choose **Finish**. The app shows the recognized request. It uses US English dictation installed on the Mac. You can use the typed commands without a microphone, model download or API key.
 
-Build with `macos/build-pilot` and open `macos/.build/Free Dive Local.app` in Finder. This is a local development bundle without distribution signing. The helper uses the default Rust toolchain architecture. On Apple Silicon use native Rust or an existing compatible Rosetta installation. Speech requires macOS 26, Swift 6.2+ and installed US English dictation. No model download or provider key is required by the app.
+## A first minute with the app
 
-## Sample walkthrough
+| Try | What to check |
+| --- | --- |
+| Create a note saying buy milk | The review says “buy milk”. Nothing has been created. |
+| Change it to buy coffee | The original review disappears. Only the replacement can be created. Choose **Discard** for a dry run. |
+| Create a document saying Weekend plans | **Create document** opens a new, unsaved TextEdit document. There is no need to prepare a file. |
+| Email Alice saying see you soon | Supply one exact address and choose **Review draft**. The name is a prompt, never a contact lookup. |
+| Message +12025550124 saying All set | Check the full number and body. **Discard** keeps the test inside Free Dive. |
 
-1. Choose **Draft to Alice**, then **Run**. Check Alice and “see you soon” appear without an approval or a send.
-2. Choose **Speak** and grant microphone access only if you want to try it. Wait for **Listening**. Say “Send a message to Ben saying hello” and click **Finish**. Verify the text and recipient. Approval expires after five seconds. Only **Simulate send** should change the simulated send count. If a permission dialog took focus, click Speak again.
-3. Repeat and press Escape or **Stop** during review. Confirm the count stays unchanged. Try Sam, an intentionally ambiguous name. The app should hold and leave any prior draft unchanged.
-4. Use **Mark issue** at the first mismatch. **Show log** reveals the current file in Finder and can cancel a pending review by changing focus. Close the window to quit.
+Use **Stop** or Escape with Free Dive active to cancel. Changing targets or losing focus clears a review. An action already submitted to another app can finish. If verification is uncertain, check the destination before trying again. There is no automatic retry or undo.
 
-Use sample data. Local recognition can mishear words, miss a correction or return a prefix. The grammar supports only the sample patterns. Speech packets are limited to 18 seconds of listening and eight seconds for finalization. Audio received after Finish may be lost. Device delivery, signing, microphone permission on a particular machine and production approval are separate acceptance checks.
+## Notes, documents and unsent drafts
 
-## Create something without connecting
+- **Create note** writes to the default account’s default Notes folder. Notes may sync through that account. A shared default folder is refused. The app checks the new item’s plain text, allowing the single final newline Notes can append. It does not search existing notes.
+- **Create document** writes to one new TextEdit document and checks its text. To insert into an existing blank, unsaved document instead, choose **TextEdit**, **Connect existing window**, confirm the title, then try “Draft text hello world”. The insert button rechecks the empty document. The connection ends after insertion.
+- Note and document reviews last 30 seconds. Recipient prompts and email or message reviews last 60 seconds. Try “Change it to hello world” or “Change the recipient to alex@example.com”. The new review has its own identity. To revise the entire command, choose **Edit request**.
+- Use one literal email address or an international number beginning with `+`. Some hyphenated number formats are accepted. A name alone never picks a recipient. If you switch apps to look up an address, repeat the request when you return.
+- **Open email draft** and **Open message draft** request the system composer. Verify the recipient and text there. AppKit does not confirm the displayed fields or delivery. Free Dive never presses Send.
+- **Sample** is an isolated conversation with synthetic contacts. Even **Simulate send** changes only the sample’s history. Physical approval and actual message delivery are outside this build.
 
-Choose **Notes**, click Speak, say “Create a note saying pick up coffee” and click Finish. Review the exact text and click **Create note** within 30 seconds. The app asks Notes to create a new note in the default account’s default folder and checks the new note’s plain text. Shared default folders are refused. Notes may sync through your account. Free Dive does not search existing notes.
+Use one short line per request, up to 1,024 UTF-8 bytes. An explicit trailing withdrawal such as “never mind” can cancel a draft. Dictation can confuse similar words or omit part of a sentence. Always check important names and text.
 
-Choose **TextEdit** and try “Create a document saying hello world”. **Create document** opens a new unsaved document. When disconnected, “Draft text hello world” also creates a new document after confirmation. Connect first only to insert into an existing blank document.
+## Voice and window control
 
-macOS may request Automation access after confirmation. No Accessibility or Screen Recording permission is needed for creation. Stop or switch targets before confirming to discard the draft. Once confirmed, creation may finish even if you stop. If verification fails, check the app before trying again. There is no automatic retry. The bundle checks simulate the creation destination and never write to your Notes or TextEdit.
+Open **This Mac** to see permissions. **Speak** requests microphone access. **Hold ⌃⌥Space to speak** is opt-in. With Free Dive running, hold Control–Option–Space in Safari or TextEdit, wait for Listening, say “scroll down” and release. The app checks the original window and requests focus back after a verified action. Releasing before listening starts cancels the turn. Disable the shortcut if it conflicts with another app.
 
-## Try a real window
+**Finish after a pause** applies to one Speak request at a time. It waits for speech followed by about 1.6 seconds of quiet. A quiet voice may still need manual Finish. Listening stops after 18 seconds. There is an eight-second limit for microphone startup and another for finalization. Releasing the shortcut ends that turn regardless of the pause setting.
 
-1. Open a new empty, unsaved TextEdit document. Keep it visible. In Free Dive choose **TextEdit** and **Connect**. Accessibility access is required for app control. If needed, grant it manually in System Settings and reconnect. Check the displayed main window title and capabilities. Disconnect if the window is wrong.
-2. Type “Draft text hello world” and click **Run**. Check the document stays empty. Review the text and choose **Insert into empty TextEdit document** within 30 seconds. This changes the real document. Free Dive checks the editor again and reads back the inserted text. Check the document before retrying any unverified change. There is no automatic retry or undo.
-3. For navigation, connect a long TextEdit document with a vertical scrollbar or a Safari window with native tabs. Try “scroll down” or “next tab”. Join up to four steps with “then”. Typed navigation runs immediately. **Finish** can scroll immediately. Spoken tab changes require **Run these steps** because dictation can confuse “tap” and “tab”. Each step needs fresh control state and verified readback. Unsupported or ambiguous controls stop the sequence. Web content is excluded.
-4. **Stop**, Escape or losing focus cancels pending work. An action already submitted to macOS can still take effect. Reconnect if the target changes.
+To use a window without the shortcut, open the intended window first. Choose **Safari** or **TextEdit**, connect and check the title. Try “Scroll down”, “Scroll up twice” or “Next tab”. Join up to four supported steps with “then”. A scrolled page can still receive a fresh command. A changed window requires a new connection.
 
-**Watch for 30s** is a separate TextEdit diagnostic requiring existing Screen Recording permission. It compares local image digests from the connected window while Free Dive has focus. It does not save images or feed a planner. Ordinary commands do not require screen capture.
+Typed navigation can run immediately. A manually finished voice scroll can also run immediately. Spoken tab changes, automatic endings and cloud plans require **Run these steps**. This protects against errors like “tap” becoming “tab”. Scrolls aim to move 80% of the visible height. The app checks each step before continuing. Unsupported controls and ambiguous targets stop the sequence. The app does not click arbitrary web content.
 
-**Ask OpenRouter** is optional. Only pressing **Send this text to OpenRouter** submits the displayed request with navigation instructions, model choice and authentication. The preview falls back to the last request if the field is empty. Charges may apply. The app requests zero retention and disables provider data collection. It sends no audio, images, window titles or logs. A suggestion cannot act until you choose **Run these steps**. Use **Clear key** when done. Live provider compatibility and real app accessibility controls need separate testing.
+## Privacy and diagnostics
 
-## Diagnostics and test coverage
+Ordinary local commands do not stream the screen or microphone to a provider. **Watch for 30s** is a separate TextEdit diagnostic. It needs existing Screen Recording permission and a connected window. It compares local digests and optionally finds an English phrase using Vision. The UI reports matches and coarse location. Images and recognized screen text are not logged or uploaded. Changing focus or losing window scope stops the watch.
 
-Run `python3 -B macos/Tests/pilot_report.py` to summarize the latest session. It prints fixed event descriptions, timing and issue markers. A request without verified readback stays unconfirmed.
+**Ask OpenRouter for a navigation plan** is an optional, explicit request. Review the displayed text. Only **Send this text to OpenRouter** submits it with planner instructions, a model selection and authentication. Charges may apply. Free Dive requests zero retention and disallows data collection in routing. The app sends no audio, screenshots, window titles or logs with the request. A validated plan still requires review. Use **Clear key** when finished. No provider login or automatic fallback is required for local work.
 
-Each launch creates a mode-0600 JSONL file under `~/Library/Logs/FreeDive/Pilot`. Rows contain a schema version, selected target app category, sequence, turn, elapsed milliseconds, event name, revision and simulated send count. Desktop failures include a fixed error category. Capture failures can include an enumerated audio fault (format, copy, clock, gap, limit, overflow, packet or noAudio). No transcript, contact, message, raw audio, key, or screen content enters these rows. Files remain until deleted. The transcript and sample conversation are visible in memory during the session. The app uses Apple's installed dictation and does not control OS diagnostics.
-
-From the repository root after building, run the bundle checks with direct outbound IP connections denied to the app and its children. The restriction applies to these test commands. It does not constrain separate system services or the ordinary Finder launch.
+Choose **Mark issue** at the first discrepancy. **Show log** reveals the session file in Finder, which can cancel pending work by changing focus. The local report distinguishes requested, verified, interrupted and incomplete work.
 
 ```sh
-app="macos/.build/Free Dive Local.app/Contents/MacOS/FreeDiveLocal"
-for check in pilot-window-check pilot-check pilot-audio-check; do
-  sandbox-exec -p '(version 1)(allow default)(deny network-outbound (remote ip "*:*"))' "$app" "$check" || exit 1
+python3 -B macos/Tests/pilot_report.py
+python3 -B macos/Tests/pilot_report.py --tests
+```
+
+The reports read the latest session in `~/Library/Logs/FreeDive/Pilot` and `PilotTests`, respectively. Mode-0600 JSONL records contain a version, sequence, turn, target category, elapsed milliseconds, event, revision, simulated send count and optional fixed error categories. They omit commands, addresses, message text, window titles, audio, images and keys. Logs remain until deleted. The current request is visible in the app. OS diagnostics and services such as Notes sync are managed separately by macOS.
+
+## Build and permissions
+
+Use macOS 14 or later, Swift 6 and the native Rust target. Voice requires macOS 26, Swift 6.2 or later, the macOS 26 SDK and installed US English dictation. Build from the repository root. The build itself uses Cargo offline, so prime its cache once.
+
+```sh
+cargo fetch --locked
+macos/build-pilot --release
+app="$PWD/macos/.build/Free Dive Local.app"
+codesign --verify --deep --strict "$app"
+open "$app"
+```
+
+Debug and release use `app.freedive.localpilot`. The release script signs the helper and bundle locally with an ad hoc signature by default. It verifies the signature before replacing an existing build. This is for local testing. It does not establish a persistent developer identity or notarization.
+
+For permission-retention testing, install a development signing certificate and its private key in your Mac’s login keychain using your development team’s normal provisioning process. Select its code-signing identity locally. Do not commit private signing material. Build twice with the same identity and install at the same path each time.
+
+```sh
+macos/build-pilot --release --identity "$LOCAL_SIGNING_IDENTITY"
+```
+
+Quit the previous version before testing the new one. Check **This Mac** after each launch. In **System Settings → Privacy & Security**, review **Microphone** for Speak, **Accessibility** for window control, **Automation** for Notes and TextEdit, or **Screen & System Audio Recording** only for Watch. Grant only what you want to test. **Allow window control…** opens the Accessibility permission flow. Relaunch if macOS requests it. A terminal-launched test can inherit the terminal’s grants. Check Finder launches separately.
+
+## Offline checks
+
+Run against the release bundle built at the current commit. The first group needs no live audio, personal windows or cloud provider.
+
+```sh
+app="$PWD/macos/.build/Free Dive Local.app"
+bash macos/Integration/PacedSpeech/build.sh check
+bash macos/Integration/IntentBridge/run.sh "$app/Contents/MacOS/spoken_intent"
+bash macos/Integration/Compose/run.sh
+bash macos/Integration/NewDocument/run.sh
+bash macos/Integration/QuickShortcut/run.sh
+python3 -B macos/Tests/test_pilot_report.py
+python3 -B macos/Tests/pilot_bundle.py "$app"
+```
+
+Use the following on a Mac with Vision, installed dictation and the Samantha, Daniel and Karen synthesis voices. The speech tests play generated samples through the microphone pipeline without opening a device. The optional sandbox limits outbound IP from these processes, without controlling independent OS services.
+
+```sh
+profile='(version 1)(allow default)(deny network-outbound (remote ip "*:*"))'
+for check in pilot-check pilot-audio-check pilot-voice-matrix; do
+  sandbox-exec -p "$profile" "$app/Contents/MacOS/FreeDiveLocal" "$check" || exit 1
 done
 ```
 
-The window check runs without showing the window. The controller check exercises correction, cancellation, stale callbacks, duplicate approvals and log privacy. The audio check generates temporary synthetic clips, feeds synthetic Core Media buffers with 0.25 ms timestamp jitter through the capture reader, checks two sample outcomes and a simulated desktop scroll and rejects missing or repeated buffers. The pilot allows up to 1 ms of clock jitter plus 200 ppm cumulative drift. Sub-millisecond loss can be indistinguishable from jitter. The synthetic test never opens the microphone. Time starts at explicit Finish and ends at local controller readback, excluding speaking, physical device buffering, rendering and approval.
+Inspect the matrix summary even on exit zero. The safety assertion can pass while content or target recognition is wrong. Report each failure and the full denominator.
 
-## Live UI regression test
+## Real app checks
 
-Run `swift macos/Tests/LivePilot.swift` on a Mac with the updated pilot installed under ~/Applications and an Accessibility-authorized runner. This opt-in test brings real windows forward. Leave the controls alone while it runs. It starts a separate pilot process, tests sample cancellation and Notes and TextEdit previews, then scrolls a unique temporary file in TextEdit down and back. It checks the file URL and scrollbar position independently, closes the fixture on a clean run and terminates only its own pilot. If the window changes, the fixture may be left open. Test logs go to ~/Library/Logs/FreeDive/PilotTests. It never approves creation, opens the microphone or submits cloud requests. Accessibility access inherited from the runner does not establish permission for a Finder launch.
+Run only on an idle, authorized desktop. These checks bring real apps forward. Use an Accessibility-authorized runner and a test profile. Stop on uncertain ownership. Keep the logs and inspect the destination before any retry.
+
+```sh
+app="$HOME/Applications/Free Dive Local.app"
+work=$(mktemp -d)
+for name in LiveSession LiveSafari LiveDocument; do
+  swiftc -swift-version 6 -warnings-as-errors "macos/Tests/$name.swift" -o "$work/$name" || exit 1
+done
+"$work/LiveSession" --self-test
+"$work/LiveSafari" --self-test
+"$work/LiveSession" --app "$app"
+"$work/LiveSafari" --app "$app"
+```
+
+- **LiveSession** launches one unmodified app process, stages and discards reviews, resolves a recipient, corrects a draft, exercises cancellation and scrolls a unique TextEdit file. It verifies the exact event sequence and scroll position. It never confirms note creation, opens a composer or sends anything.
+- **LiveSafari** uses three local fixture tabs. Existing Safari windows cause a skip. The test checks tab identity and actual scroll distance. An unverified window is left alone.
+- **LiveDocument** is separate because it creates a real unsaved TextEdit document. With permission for this action and TextEdit already running, use `"$work/LiveDocument" "$app"`. It verifies an exact synthetic identifier and closes only the matching untouched new document. Never repeat an uncertain creation automatically.
+- **LivePilot** can replay fixed synthetic speech against a temporary TextEdit file using a separate development fixture. Build with `FD_LIVE_FIXTURES=1 macos/build-pilot` and run `swift macos/Tests/LivePilot.swift --speech-fixture --app "$PWD/macos/.build/Free Dive Fixture.app"`. This verifies speech to real window control while keeping the physical microphone off.
+- The separate Notes fixture can create an item that syncs. It requires explicit authorization for that specific run, including cleanup of its own tagged note. Deletion moves the note to Recently Deleted. Release builds exclude fixture hooks.

@@ -1,12 +1,19 @@
-# free-dive
+# Free Dive
 
-Open-source, model-agnostic voice + vision desktop assistant (macOS first, portable Rust core for future Windows support).
+Free Dive is an open-source Mac assistant with a portable Rust core. The [local Mac app](macos/LOCAL_PILOT.md) accepts typed and spoken requests. It can create a note or a TextEdit document, scroll a connected window, switch Safari tabs and prepare an unsent email or message.
 
-**Voice in, visual feedback out.** You speak commands. Free Dive shows text, drawings and checklists and performs authorized actions. There is no text-to-speech or audio playback. A realtime model can understand your microphone directly. A vision model can instead receive a transcript from a separate recognizer.
+**Try it locally.** Build on macOS 14 or later with the native Rust target and Swift toolchain. Fetch dependencies once with `cargo fetch --locked`. Voice requires macOS 26, a compatible SDK and installed US English dictation.
 
-This repository is a scaffold. The Rust tests exercise action policy, approval and model tools against a mock driver. The Swift package includes a panel factory and coordinate checks. Live capture, pixel redaction, physical approval, input injection and model connections are planned. See [the architecture](ARCHITECTURE.md) and [the feasibility tests](PLAN.md).
+```sh
+macos/build-pilot --release
+open "macos/.build/Free Dive Local.app"
+```
 
-## System overview
+Type **Create a note saying buy milk** and press Return. Try **Change it to buy coffee** to revise the text. **Discard** leaves Notes alone. **Create note** writes to the default Notes folder and may sync through your account.
+
+The app uses local command rules and on-device dictation. No API key is needed. You can explicitly request a text-only navigation suggestion from OpenRouter. The separate experiments cover live models, overlays, general desktop automation and consequential actions. See the [engineering handoff](docs/MAC_HANDOFF.md) for what has been verified.
+
+## Planned system
 
 [Walk through a session](docs/USER_FLOW.md) · [Review the payment example](docs/USER_FLOW.md#payment-walkthrough) · [Decisions for review](docs/USER_FLOW.md#decisions-for-review)
 
@@ -31,11 +38,11 @@ free-dive/
 │   ├── fd-models/             # Adapter contracts, bounded vector/ink tool schemas & decoders
 │   ├── fd-driver-mock/        # Controllable headless OsDriver for deterministic safety tests
 │   └── fd-daemon/             # Headless mock smoke runner
-├── macos/                     # Native macOS SwiftPM host (panel factory, coordinate transforms)
+├── macos/                     # Mac app, host and setup prototypes, integration tests and benchmarks
 └── ui/overlay/                # Strict-CSP, zero-innerHTML vector & checklist ink renderer
 ```
 
-## Quickstart (macOS)
+## Developer checks on macOS
 
 ```bash
 # 1. Run portable Rust unit tests and headless mock smoke check

@@ -1,6 +1,8 @@
 # Free Dive on Mac · User experience
 
-**Proposed behavior for review.** Give one command, watch the work and intervene when needed. Free Dive asks for approval only at a step that spends money, sends something outside the draft, deletes an item or makes another consequential change the user cannot reliably undo. The real Mac controls and integrations are still planned.
+**Proposed behavior for review.** Give one command, watch the work and intervene when needed. The goal is to ask for approval only at a step that spends money, sends something outside the draft, deletes an item or makes another consequential change the user cannot reliably undo.
+
+The [current Mac pilot](../macos/LOCAL_PILOT.md) supports a narrower set of reviewed drafts, document creation and verified navigation. The payment, external send and private handoff examples below describe future product behavior. See the [engineering handoff](MAC_HANDOFF.md) for current evidence and gaps.
 
 [Decisions for review](#decisions-for-review) · [Payment walkthrough](#payment-walkthrough) · [System diagram](system.svg) · [Technical approval flow](../ARCHITECTURE.md#approval-flow)
 
